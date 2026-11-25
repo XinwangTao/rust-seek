@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.7.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.8.0-brightgreen)
 
 ---
 
@@ -266,6 +266,30 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
 - **缓存临时文件自清理**覆盖目录下所有 `*.tmp`（原来只认缓存自己的临时文件）。
 - 实测：v5.7.0 安装版启动预热完成后稳态 **磁盘 0.9%（峰值 2%）、队列 0.03**，
   后台维护不再出现「磁盘 100%」。
+
+### 搜索正确性（v5.8.0）
+
+- **目录也进索引条目表**（缓存格式 v7）：以前只把文件写进 `items`，目录仅进 `dirs`
+  表（供增量判断），于是整盘/单盘按文件名搜索**永远搜不到文件夹**——而走遍历的
+  路径能找到，两条路径结果集分叉。现在目录与遍历口径一致，`size` 恒为 0，
+  最高位当「这是目录」标记（不把 32 字节的 `Item` 撑大）；MCP 结果带 `is_dir`，
+  GUI 用 📁 图标；带后缀筛选（`exts` / GUI 类型下拉）时目录不参与匹配。
+- **「有未发布变更」标记**：写者把变更应用进内存后写 `dirty-since` 时间戳，
+  发布成功才清掉。只读读者拿它和缓存快照的 `built_unix` 比，就知道
+  「写者活着 ≠ 缓存是新的」——快照之后有没发布的增删改名时，零命中不再当权威结论
+  （写者定时发布有 120s 下限，以前这段时间读者会静默回「没有」）。
+- **兜底遍历有界**：索引完整但可能过期的零命中，MCP 侧整盘兜底遍历限 20 秒
+  （原来 60 秒），超时如实返回 `timed_out` / `index_stale`；要绝对最新可显式
+  `fresh:true` + 更大 `budget_ms`。
+- **无 BOM 的 UTF-16 文本**（PowerShell 重定向输出、`reg query` / `typeperf` /
+  `wmic` 的产物、部分 .log/.csv）不再被判成二进制：按「奇数位大量 0」嗅探 LE/BE
+  再解码，整类文件从「搜什么都是 0 命中」变成可搜。
+- **单文件匹配条数上限 500**：全命中的超大日志以前会把每条匹配都挂上下文行，
+  内存能到 GB 级；现在收集阶段就封顶（调用方默认只要 5 条/文件）。
+- 实测：安装版本索引条目 2,152,090 → 2,607,235（+455k 目录），
+  `search_files{pattern:"^cache$",roots:["F:/"]}` 68ms 返回 5 个 `is_dir:true` 目录；
+  新建目录在写者发布后可从索引命中，删除后同一发布周期内消失。
+
 
 ### 变更日志（v5.0.0）
 

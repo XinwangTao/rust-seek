@@ -1036,11 +1036,16 @@ impl App {
                             break;
                         }
                         let path = std::path::Path::new(&h.path);
-                        let Some(result) =
+                        let Some(mut result) =
                             search_filename_meta_path(path, &re, match_path, || Some((h.size, h.modified())))
                         else {
                             continue;
                         };
+                        // 索引 v7 起目录也是搜索结果条目：给文件夹单独图标，
+                        // 否则会被当成「未知扩展名文件」显示（大小 0 已自动不显示）。
+                        if h.is_dir {
+                            result.icon = "📁";
+                        }
                         if tx.send(SearchMsg::Result(result)).is_err() {
                             break;
                         }

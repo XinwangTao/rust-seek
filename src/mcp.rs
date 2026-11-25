@@ -219,6 +219,8 @@ fn files_index_result(
             json!({
                 "path": h.path,
                 "size": h.size,
+                // 目录也是搜索结果（索引 v7 起目录进条目表）；size 恒为 0
+                "is_dir": h.is_dir,
                 "modified": h.modified().map(fmt_time),
             })
         })
@@ -370,8 +372,19 @@ fn run_search_files(args: &Value) -> Result<String, String> {
     // 索引不完整时这次遍历是「补齐」而不是「整机搜索」：默认 10s 通常走不完
     // 整盘（实测 ~40s），调用方没显式给 budget_ms 时放宽到 60s，宁可慢也别漏。
     // fresh=true 是显式要求「跳过索引、拿最新全量」，同样必须放宽，否则 10s 就截断。
+    //
+    // 例外：索引**完整但可能过期**（快照之后有没发布的变更 / 写者异常）导致的零命中，
+    // 兜底遍历只是为了找刚建的文件，整盘 60s 代价太大。这里限到 20s 并如实返回
+    // timed_out/index_stale —— 调用方要绝对最新可以显式 fresh:true + 更大 budget。
+    let stale_zero_hit = seed
+        .as_ref()
+        .map_or(false, |(hits, _, _, stale)| *stale && hits.is_empty());
     let walk_budget_ms = if !budget_explicit && (seed.is_some() || fresh || is_drive_query) {
-        60_000u128
+        if stale_zero_hit && is_drive_query {
+            20_000u128
+        } else {
+            60_000u128
+        }
     } else {
         budget_ms
     };
@@ -386,6 +399,7 @@ fn run_search_files(args: &Value) -> Result<String, String> {
             hg.push(json!({
                 "path": h.path,
                 "size": h.size,
+                "is_dir": h.is_dir,
                 "modified": h.modified().map(fmt_time),
             }));
         }
@@ -434,6 +448,7 @@ fn run_search_files(args: &Value) -> Result<String, String> {
         guard.push(json!({
             "path": hit.path,
             "size": hit.file_size,
+            "is_dir": info.is_dir,
             "modified": hit.modified.map(fmt_time),
         }));
         let full = guard.len() >= max_results;

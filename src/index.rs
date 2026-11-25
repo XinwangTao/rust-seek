@@ -41,7 +41,12 @@ const MAX_CACHE_AGE_SECS: u64 = 7 * 24 * 3600;
 /// 抖动目录剪枝。旧缓存里含这些条目，必须整体作废重扫一次。
 /// 目录 mtime 不变 ⇒ 里面没有增删改名 ⇒ 整棵子树可以整段复用，增量刷新不用重扫全盘。
 /// 旧版本缓存因 MAGIC 不匹配自动作废，重新建一次即可。
-const MAGIC: &[u8; 8] = b"RSKIDX\x06\x00";
+/// 缓存格式 v7：**目录也进条目表**（此前只有文件进 items，目录只进 dirs 表）。
+/// 后果修复：单盘/整机按文件名搜索时，文件夹名永远 0 命中（GUI 标题却写着
+/// 「文件/文件夹」）；走遍历的路径能找到目录，走索引的找不到，两条路径结果集分叉。
+/// 目录没有有意义的大小，用 `size` 最高位当「这是目录」标记 —— 不把 32 字节的
+/// Item 撑大（7.6M 条时多一个字段就是 +60MB 内存 + 缓存膨胀）。
+const MAGIC: &[u8; 8] = b"RSKIDX\x07\x00";
 /// v5：水位并入缓存；v4：没有水位。都能读，但只有 v6 的条目/目录块是 8 字节对齐的，
 /// 能直接 mmap 成切片零拷贝查询；v4/v5 载入后按老路复制一份。
 const MAGIC_V5: &[u8; 8] = b"RSKIDX\x05\x00";
@@ -52,6 +57,68 @@ const HDR: usize = 56;
 /// v5 在 56 字节头后多一个 usn_count，末尾跟若干 24 字节水位记录
 const HDR_V5: usize = HDR + 8;
 const USN_BYTES: usize = 24;
+
+/// 内容代数前进：顺带把「有未发布变更」标记落盘。
+///
+/// 只读读者靠缓存文件看世界，而写者定时发布有 120s 下限。于是「写者活着」不代表
+/// 「缓存是新的」：刚建/改名的目录在缓存里还看不到，读者零命中就会静默回「没有」
+/// （产品规则禁止的假阴性）。标记写成时间戳，读者拿它和缓存的 `built_unix` 比，
+/// 就知道「快照之后还有没发布的变更」。
+fn bump_content_gen() {
+    CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+    mark_dirty_pending();
+}
+
+fn dirty_marker_path() -> Option<PathBuf> {
+    cache_path().map(|p| p.with_file_name("dirty-since"))
+}
+
+/// 写「有未发布变更」标记。同一秒只写一次：系统一直有变更时别把它变成写盘热点。
+fn mark_dirty_pending() {
+    static LAST_WRITE: AtomicU64 = AtomicU64::new(0);
+    let now = now_unix();
+    let last = LAST_WRITE.load(Ordering::Relaxed);
+    if now <= last {
+        return;
+    }
+    if LAST_WRITE
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(path) = dirty_marker_path() {
+        let _ = std::fs::write(&path, now.to_string());
+    }
+}
+
+fn clear_dirty_pending() {
+    if let Some(path) = dirty_marker_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `marker` 时间戳是否晚于快照建立时刻（纯函数，便于单测）。
+/// 标记内容允许是 `<unix>` 或 `<unix> <pid>`（后者便于排障）。
+fn dirty_marker_newer_than(marker_text: &str, built_unix: u64) -> bool {
+    let marker = marker_text
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    marker > 0 && marker > built_unix
+}
+
+/// 当前缓存快照之后是否还有写者已应用、但还没发布出去的变更。
+fn dirty_after_snapshot() -> bool {
+    let Some(path) = dirty_marker_path() else { return false };
+    let Ok(text) = std::fs::read_to_string(&path) else { return false };
+    let built = {
+        let guard = lock();
+        guard.as_ref().map_or(0, |ix| ix.built_unix)
+    };
+    dirty_marker_newer_than(&text, built)
+}
 
 /// 把偏移补到 8 字节对齐：条目/目录块要能直接当 `&[Item]` 用，起点必须对齐。
 fn pad8(off: usize) -> usize {
@@ -106,8 +173,25 @@ struct Item {
     path_len: u32,
     name_off: u32,
     name_len: u32,
+    /// 文件大小；目录用最高位 [`ITEM_FLAG_DIR`] 标记（真实大小恒为 0）。
     size: u64,
     mtime: u64,
+}
+
+/// `Item::size` 最高位 = 这个条目是目录。文件大小不可能到 2^63，安全。
+const ITEM_FLAG_DIR: u64 = 1 << 63;
+
+fn item_is_dir(item: &Item) -> bool {
+    item.size & ITEM_FLAG_DIR != 0
+}
+
+/// 条目的真实大小（目录恒为 0，掩掉标记位）。
+fn item_size(item: &Item) -> u64 {
+    item.size & !ITEM_FLAG_DIR
+}
+
+fn dir_item_size() -> u64 {
+    ITEM_FLAG_DIR
 }
 
 /// 目录表条目：目录路径（在 `dir_blob` 里的偏移）+ 上次枚举它时的 LastWriteTime。
@@ -238,6 +322,8 @@ pub struct Hit {
     pub path: String,
     pub size: u64,
     pub mtime: u64,
+    /// 目录（`size` 恒为 0）。GUI 用它显示文件夹图标，MCP 用它区分文件/文件夹。
+    pub is_dir: bool,
 }
 
 impl Hit {
@@ -565,13 +651,18 @@ pub fn candidates(
     }
 
     let push = |index: &Index, item: &Item, hits: &mut Vec<Hit>| -> bool {
+        // 内容搜索的候选只能是文件：目录没有内容可读。
+        if item_is_dir(item) {
+            return true;
+        }
         if !exts.is_empty() && !ext_matches(index.name(item), exts) {
             return true;
         }
         hits.push(Hit {
             path: index.path(item).to_string(),
-            size: item.size,
+            size: item_size(item),
             mtime: item.mtime,
+            is_dir: false,
         });
         hits.len() < max
     };
@@ -612,14 +703,21 @@ fn match_item(
     match_path: bool,
 ) -> Option<()> {
     let name = index.name(item);
-    if !exts.is_empty() && !ext_matches(name, exts) {
+    // 目录没有扩展名语义：带后缀筛选的查询（`exts:["rs"]`、GUI 类型下拉）不该返回目录。
+    // 以前目录根本不进条目表，这条不会误命中；现在必须显式排除。
+    if !exts.is_empty() && (item_is_dir(item) || !ext_matches(name, exts)) {
         return None;
     }
     let target = if match_path { index.path(item) } else { name };
     if !re.is_match(target) {
         return None;
     }
-    hits.push(Hit { path: index.path(item).to_string(), size: item.size, mtime: item.mtime });
+    hits.push(Hit {
+        path: index.path(item).to_string(),
+        size: item_size(item),
+        mtime: item.mtime,
+        is_dir: item_is_dir(item),
+    });
     Some(())
 }
 
@@ -686,7 +784,8 @@ fn scan_literal_chunk(
         map.clear();
         for (i, item) in batch.iter().enumerate() {
             let name = index.name(item);
-            if !exts.is_empty() && !ext_matches(name, exts) {
+            // 目录不吃扩展名筛选（带后缀的查询不该把同名的文件夹也算进来）
+            if !exts.is_empty() && (item_is_dir(item) || !ext_matches(name, exts)) {
                 continue;
             }
             buf.push_str(name);
@@ -708,8 +807,9 @@ fn scan_literal_chunk(
             let item = &items[item_idx as usize];
             hits.push(Hit {
                 path: index.path(item).to_string(),
-                size: item.size,
+                size: item_size(item),
                 mtime: item.mtime,
+                is_dir: item_is_dir(item),
             });
             if hits.len() >= max {
                 return true;
@@ -775,6 +875,10 @@ pub fn suspicious_miss(hits: usize, age_ms: u128, complete: bool) -> bool {
     /// 索引超过这个年龄还没被刷新掉，说明刷新本身没成功（盘掉线/权限/抢锁）：
     /// 此时即便有命中也不能保证是全量，得回退真实遍历。
     const REFRESH_STALE_MS: u128 = 60_000;
+    /// 只读读者判断「写者名存实亡」的阈值：写者定时发布下限 120s，
+    /// 缓存年龄正常可以到 2 分钟，所以阈值要明显大于它。超过 3 分钟还看不到
+    /// 写者发布新快照 ⇒ 维护线程卡死 / 落盘一直失败 / 写者刚接管，零命中不可信。
+    const READER_STALE_MS: u128 = 180_000;
     if !complete {
         return false;
     }
@@ -784,7 +888,15 @@ pub fn suspicious_miss(hits: usize, age_ms: u128, complete: bool) -> bool {
     // 它已经把该发布的都发布了；写者一停，reader_mode() 立刻变 false，
     // 本进程会转成写者自己刷，不再走这里。
     if reader_mode() {
-        return false;
+        // 写者活着 ≠ 缓存是新的：写者定时发布有 120s 下限，缓存年龄天然可以到 2 分钟。
+        // 所以用「远超正常发布周期」的阈值（3 分钟）来判断「写者名存实亡」：
+        // 维护线程卡死 / 落盘一直失败 / 写者刚从读者接管。此时零命中不能再当真。
+        if age_ms >= READER_STALE_MS {
+            return true;
+        }
+        // 写者已经应用、但还没发布出去的变更：缓存快照比真实文件系统旧。
+        // 零命中这时不能当权威结论（新建目录/文件在缓存里还看不到）。
+        return hits == 0 && dirty_after_snapshot();
     }
     // 监听在跑：索引就是当前文件系统的权威视图，零命中/有命中都直接信它。
     // 否则「查一个刚删掉的文件」会先等 20-48s 的全盘遍历才回「没有」。
@@ -1283,7 +1395,7 @@ fn spawn_build(slot: BuildSlot) {
                 let mut guard = lock();
                 *guard = Some(Box::new(index));
                 // 新内容已经进内存：代数必须前进，否则发布会被当成「没变化」跳过
-                CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+                bump_content_gen();
             }
             // 锁外发布；失败也不洗白代数，周期维护会重试
             let _ = publish_cache();
@@ -1317,7 +1429,7 @@ pub fn build_sync() -> bool {
         {
             let mut guard = lock();
             *guard = Some(Box::new(index));
-            CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+            bump_content_gen();
         }
         let _ = publish_cache();
         adopt_cache(built);
@@ -1356,7 +1468,7 @@ pub fn build_and_match(
             {
                 let mut guard = lock();
                 *guard = Some(Box::new(index));
-                CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+                bump_content_gen();
             }
             let _ = publish_cache();
             adopt_cache(built);
@@ -1508,7 +1620,7 @@ pub fn spawn_refresh_async() -> bool {
         let mut changed = false;
         if refresh_in_place(index, Some(hint), true) {
             NEED_FULL_SCAN.store(false, Ordering::Relaxed);
-            CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+            bump_content_gen();
             changed = true;
             let _ = &sweep;
         }
@@ -1522,7 +1634,7 @@ pub fn spawn_refresh_async() -> bool {
                 break;
             }
             // 每一轮都算内容变化：漏加代数会让读者停在更早的快照上
-            CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+            bump_content_gen();
             changed = true;
         }
         drop(guard);
@@ -1571,7 +1683,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
         let had_changes = !dirty.is_empty();
         let ok = refresh_in_place(index, Some(dirty.clone()), background);
         if ok && had_changes {
-            CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+            bump_content_gen();
         }
         if !ok {
             // 刷新失败不能当成成功：把脏目录放回队列，并强制下一轮全量扫描。
@@ -1615,7 +1727,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
             let changed = !dirty.is_empty();
             if changed {
                 index.usn = commits;
-                CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+                bump_content_gen();
             }
             USN_TRUSTED.store(true, Ordering::Relaxed);
             return (true, changed);
@@ -1655,7 +1767,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
         // 缓存年龄接近 0，ensure_ready 会直接跳过巡。
         // 水位跟着缓存一起写：这就是「全盘巡完成」的坐标。
         index.usn = sweep;
-        CONTENT_GEN.fetch_add(1, Ordering::SeqCst);
+        bump_content_gen();
         stamp_snapshot(snap);
         return (true, true);
     }
@@ -2546,6 +2658,14 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
         let mtime = dir_mtime_secs(key).unwrap_or(0);
         fresh_dirs.lock().unwrap().push((key.as_str().into(), mtime));
         enumerated.lock().unwrap().push(key.as_str().into());
+        // 目录自身也是可搜索条目（与 build 口径一致）。它的旧条目在「枚举子树」
+        // 区间之外（子树前缀以 `/` 结尾，不含目录本身），下面会显式丢掉换新。
+        if key.len() > 2 {
+            fresh_files
+                .lock()
+                .unwrap()
+                .push((key.as_str().into(), dir_item_size(), mtime));
+        }
     }
 
     {
@@ -2574,6 +2694,14 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
                         .is_ok();
                     let is_dirty = dirty_all.contains(key.as_str()) || !known;
                     fresh_dirs.lock().unwrap().push((key.as_str().into(), mtime));
+                    // 目录本身进条目表（盘符根除外）：不脏的目录也要补，
+                    // 因为父目录被枚举时它的旧条目已被整段作废，不补就丢了。
+                    if key.len() > 2 {
+                        fresh_files
+                            .lock()
+                            .unwrap()
+                            .push((key.as_str().into(), dir_item_size(), mtime));
+                    }
                     if is_dirty {
                         // 脏：枚举它，并且要往下走
                         enumerated.lock().unwrap().push(key.into_boxed_str());
@@ -2678,6 +2806,16 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
             old_dirs.binary_search_by(|rec| dir_path_of(&index.dir_blob(), rec).cmp(key.as_str()))
         {
             dir_drop.push((i, i + 1));
+        }
+    }
+
+    // 目录自身的旧条目同理：它在自己的子树前缀之外，不会被上面的区间丢覆盖，
+    // 不显式丢掉就会和 fresh 里新补的目录条目重复（条目表必须严格升序、路径唯一）。
+    for key in &worklist {
+        if let Ok(i) =
+            old_items.binary_search_by(|it| path_of(&index.blob(), it).cmp(key.as_str()))
+        {
+            item_drop.push((i, i + 1));
         }
     }
 
@@ -3193,10 +3331,41 @@ fn build_with_match(
                 }
                 if info.is_dir {
                     let key = path.to_string_lossy().replace('\\', "/");
-                    raw_dirs
-                        .lock()
-                        .unwrap()
-                        .push((key.into_boxed_str(), unix_secs(info.modified)));
+                    let mtime = unix_secs(info.modified);
+                    raw_dirs.lock().unwrap().push((key.clone().into_boxed_str(), mtime));
+                    // 盘符根（depth==0）不进条目表：搜 "C:" 没有意义，还会污染前缀区间。
+                    // 其余目录都作为可搜索条目进 items —— 与走遍历的结果集保持一致
+                    // （以前目录只进 dirs 表，于是单盘/整机搜索永远搜不到文件夹）。
+                    if info.depth == 0 {
+                        return Step::Continue;
+                    }
+                    if count.fetch_add(1, Ordering::Relaxed) >= cap {
+                        overflow.store(true, Ordering::Relaxed);
+                        return Step::Quit;
+                    }
+                    // 冷启动答查询：目录名/路径也可能命中（带 exts 筛选时不匹配目录）
+                    if let Some(re) = match_re {
+                        let name = key.rsplit('/').next().unwrap_or(&key);
+                        let ok = match match_exts {
+                            Some(exts) => exts.is_empty(),
+                            None => true,
+                        };
+                        let target = if match_path { key.as_str() } else { name };
+                        if ok && re.is_match(target) {
+                            let mut guard = hits.lock().unwrap();
+                            if guard.len() < max {
+                                guard.push(Hit {
+                                    path: key.clone(),
+                                    size: 0,
+                                    mtime,
+                                    is_dir: true,
+                                });
+                            }
+                        }
+                    }
+                    if tx.send((key.into_boxed_str(), dir_item_size(), mtime)).is_err() {
+                        return Step::Quit;
+                    }
                     return Step::Continue;
                 }
                 if count.fetch_add(1, Ordering::Relaxed) >= cap {
@@ -3220,7 +3389,7 @@ fn build_with_match(
                     if ok && re.is_match(target) {
                         let mut guard = hits.lock().unwrap();
                         if guard.len() < max {
-                            guard.push(Hit { path: path_str.clone(), size: info.size, mtime });
+                            guard.push(Hit { path: path_str.clone(), size: info.size, mtime, is_dir: false });
                         }
                     }
                 }
@@ -3776,6 +3945,11 @@ fn publish_cache() -> bool {
     let ok = publish_to(&path);
     if ok {
         stamp_publish();
+        // 发布出去的内容正好覆盖到当前内存内容时才清「未发布」标记；
+        // 写盘期间又变了就保留，下一轮发布还会用到它。
+        if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
+            clear_dirty_pending();
+        }
     }
     ok
 }
@@ -4497,6 +4671,128 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
         }
+    }
+
+    /// 目录条目版小索引：`is_dir` 用 `Item::size` 最高位标记，路径必须严格升序。
+    /// 目录也进条目表是缓存格式 v7 的核心变更（此前文件夹名在索引路径永远搜不到）。
+    fn tiny_index_with_dir() -> Index {
+        let entries: [(&str, u64); 5] = [
+            ("C:/a", dir_item_size()),
+            ("C:/a/one.txt", 11),
+            ("D:/b", dir_item_size()),
+            ("D:/b/中文名.md", 7),
+            ("D:/b/two.rs", 3),
+        ];
+        let mut blob = String::new();
+        let mut items = Vec::new();
+        for (path, size) in entries {
+            let path_off = blob.len() as u32;
+            blob.push_str(path);
+            let rel = path.rfind('/').map_or(0, |i| i + 1) as u32;
+            items.push(Item {
+                path_off,
+                path_len: path.len() as u32,
+                name_off: path_off + rel,
+                name_len: path.len() as u32 - rel,
+                size,
+                mtime: 1_700_000_000,
+            });
+        }
+        let mut dir_blob = String::new();
+        let mut dirs = Vec::new();
+        for d in ["C:/a", "D:/b"] {
+            let path_off = dir_blob.len() as u32;
+            dir_blob.push_str(d);
+            dirs.push(DirRec { path_off, path_len: d.len() as u32, mtime: 1_700_000_001 });
+        }
+        Index {
+            payload: Index::new_owned(blob, items, dir_blob, dirs),
+            usn: Vec::new(),
+            built_unix: now_unix(),
+            complete: true,
+            incomplete_dirs: false,
+        }
+    }
+
+    /// 「有未发布变更」标记：只在新于快照时才算数（读者零命中据此降级为可疑）。
+    #[test]
+    fn dirty_marker_compares_against_snapshot_age() {
+        assert!(dirty_marker_newer_than("1700000100 123", 1_700_000_000));
+        assert!(!dirty_marker_newer_than("1700000000 123", 1_700_000_000));
+        assert!(!dirty_marker_newer_than("garbage", 1_700_000_000));
+        assert!(!dirty_marker_newer_than("", 0));
+    }
+
+    /// 目录必须能被名字搜索命中（v7 之前：整盘/单盘搜文件夹永远 0 命中）。
+    #[test]
+    fn match_item_finds_directory_entries() {
+        let ix = tiny_index_with_dir();
+        let re = Regex::new("^b$").unwrap();
+        let mut hits = Vec::new();
+        for item in ix.items() {
+            match_item(&ix, item, &re, &HashSet::new(), &mut hits, false);
+        }
+        assert_eq!(hits.len(), 1, "目录名应被索引搜索命中");
+        assert_eq!(hits[0].path, "D:/b");
+        assert!(hits[0].is_dir);
+        assert_eq!(hits[0].size, 0, "目录大小恒为 0（标记位不能泄漏到结果里）");
+    }
+
+    /// 带后缀筛选的查询不能把目录也算进来（目录没有扩展名语义）。
+    #[test]
+    fn match_item_skips_dirs_when_exts_are_set() {
+        let ix = tiny_index_with_dir();
+        let re = Regex::new("two").unwrap();
+        let exts: HashSet<String> = ["rs".to_string()].into_iter().collect();
+        let mut hits = Vec::new();
+        for item in ix.items() {
+            match_item(&ix, item, &re, &exts, &mut hits, false);
+        }
+        assert!(hits.iter().all(|h| !h.is_dir), "exts 筛选下不应返回目录");
+        assert_eq!(hits.len(), 1, "只应命中那一个 .rs 文件");
+        assert!(hits[0].path.ends_with("two.rs"));
+    }
+
+    /// 字面量快路径（拼接连续扫描）同样要保留目录命中，并带正确的 is_dir。
+    #[test]
+    fn literal_fast_path_keeps_directory_hits() {
+        let ix = tiny_index_with_dir();
+        // "b" 只命中目录 D:/b（两个文件名里都没有 b）
+        let re = Regex::new("b").unwrap();
+        let mut hits = Vec::new();
+        let mut buf = String::new();
+        let mut map = Vec::new();
+        scan_literal_chunk(
+            &ix,
+            ix.items(),
+            &re,
+            &HashSet::new(),
+            10,
+            &mut hits,
+            &mut buf,
+            &mut map,
+        );
+        assert_eq!(hits.len(), 1, "字面量快路径丢掉了目录命中");
+        assert!(hits[0].is_dir);
+        assert_eq!(hits[0].path, "D:/b");
+    }
+
+    /// 缓存往返必须保留「这是目录」标记与 0 大小。
+    #[test]
+    fn cache_roundtrip_preserves_dir_flag() {
+        let (dir, path) = test_cache_path("dirflag");
+        let ix = tiny_index_with_dir();
+        let bytes = build_cache_bytes(&ix);
+        std::fs::write(&path, &bytes).unwrap();
+        let back = load_cache_from(&path).expect("写出来的缓存必须能载入");
+        let item = back
+            .items()
+            .iter()
+            .find(|it| back.path(it) == "D:/b")
+            .expect("目录条目必须往返");
+        assert!(item_is_dir(item), "目录标记在缓存里丢了");
+        assert_eq!(item_size(item), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 发布改成「写进映射区」后，字节布局必须和原来逐字节等价：

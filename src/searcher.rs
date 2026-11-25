@@ -128,6 +128,10 @@ pub fn looks_like_path(s: &str, is_regex: bool) -> bool {
 }
 
 const MAX_LINE_LEN: usize = 512;
+/// 单个文件最多收集多少条匹配行。`collect_matches` 会为每条匹配挂上下文行，
+/// 10MB 全命中日志（几十万行）在 16 个线程上能把内存吃到 GB 级；调用方
+/// （MCP `max_matches_per_file` 默认 5、上限 50）远小于这个数，这里只是兜底上限。
+const MAX_MATCHES_PER_FILE: usize = 500;
 const BINARY_CHECK_LEN: usize = 1024;
 
 pub fn search_file(path: &Path, pattern: &Regex, max_filesize: u64) -> Result<Option<SearchResult>> {
@@ -171,7 +175,50 @@ fn is_binary(data: &[u8], check_len: usize) -> bool {
     if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
         return false;
     }
+    // 无 BOM 的 UTF-16 同样高字节为 0：PowerShell `>` 重定向、`reg query` /
+    // `typeperf` / `wmic` 的输出、部分 .log/.csv 都是这种。只按「含 NUL」判会把
+    // 整类文本当成二进制跳过，搜什么都是 0 命中。
+    if sniff_utf16(data).is_some() {
+        return false;
+    }
     data[..data.len().min(check_len)].contains(&0)
+}
+
+/// 无 BOM UTF-16 嗅探：返回 `Some(true)` = LE，`Some(false)` = BE，`None` = 不是。
+///
+/// 判据取前 4KB：UTF-16 的 ASCII 文本里，LE 的**奇数位**几乎全是 0、偶数位基本非 0；
+/// BE 相反。要求 90% 以上的零位占比，二进制文件不会误判。
+fn sniff_utf16(data: &[u8]) -> Option<bool> {
+    let n = data.len().min(4096) & !1;
+    if n < 16 {
+        return None;
+    }
+    let pairs = n / 2;
+    let mut le_zeros = 0usize; // 奇数位为 0
+    let mut le_text = 0usize; // 偶数位非 0
+    let mut be_zeros = 0usize; // 偶数位为 0
+    let mut be_text = 0usize; // 奇数位非 0
+    for i in (0..n).step_by(2) {
+        if data[i + 1] == 0 {
+            le_zeros += 1;
+        }
+        if data[i] != 0 {
+            le_text += 1;
+        }
+        if data[i] == 0 {
+            be_zeros += 1;
+        }
+        if data[i + 1] != 0 {
+            be_text += 1;
+        }
+    }
+    if le_zeros * 10 >= pairs * 9 && le_text * 2 >= pairs {
+        return Some(true);
+    }
+    if be_zeros * 10 >= pairs * 9 && be_text * 2 >= pairs {
+        return Some(false);
+    }
+    None
 }
 
 /// Detect encoding from a small sample, then decode the full buffer once
@@ -182,6 +229,11 @@ fn decode(bytes: &[u8]) -> String {
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let (cow, _, _) = UTF_16BE.decode(bytes);
+        return cow.into_owned();
+    }
+    // 无 BOM 的 UTF-16（见 sniff_utf16）：不按 UTF-16 解就会得到一堆替换符
+    if let Some(le) = sniff_utf16(bytes) {
+        let (cow, _, _) = if le { UTF_16LE.decode(bytes) } else { UTF_16BE.decode(bytes) };
         return cow.into_owned();
     }
     if std::str::from_utf8(bytes).is_ok() {
@@ -201,6 +253,10 @@ fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
     let mut lines_iter = content.lines().enumerate().peekable();
 
     while let Some((i, line)) = lines_iter.next() {
+        // 兜底上限：避免「全命中」的超大日志把内存吃光（详见 MAX_MATCHES_PER_FILE）
+        if matches.len() >= MAX_MATCHES_PER_FILE {
+            break;
+        }
         if pattern.find(line).is_none() {
             // Reuse allocation via Rc — context_before of next match shares this
             prev = Some(Arc::new(truncate(line)));
@@ -560,5 +616,57 @@ mod tests {
         assert_eq!(text, "# heading");
         let re = Regex::new("^# heading$").unwrap();
         assert!(re.is_match(&text), "剥掉 BOM 后首行锚定应命中");
+    }
+
+    fn utf16_bytes(s: &str, le: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for u in s.encode_utf16() {
+            let b = u.to_le_bytes();
+            if le {
+                out.extend_from_slice(&b);
+            } else {
+                out.extend_from_slice(&[b[1], b[0]]);
+            }
+        }
+        out
+    }
+
+    /// 回归：**无 BOM** 的 UTF-16LE 文本（PowerShell 重定向输出）不能被判成二进制，
+    /// 也不能按 UTF-8/GBK 硬解——否则整类文件搜什么都是 0 命中。
+    #[test]
+    fn utf16le_without_bom_is_text_and_decodes() {
+        let bytes = utf16_bytes("hello typeperf output", true);
+        assert!(!bytes.starts_with(&[0xFF, 0xFE]));
+        assert!(!is_binary(&bytes, BINARY_CHECK_LEN), "无 BOM 的 UTF-16LE 被误判二进制");
+        assert_eq!(decode(&bytes), "hello typeperf output");
+    }
+
+    /// 无 BOM 的 UTF-16BE 同理。
+    #[test]
+    fn utf16be_without_bom_is_text_and_decodes() {
+        let bytes = utf16_bytes("hello wmic output", false);
+        assert!(!is_binary(&bytes, BINARY_CHECK_LEN), "无 BOM 的 UTF-16BE 被误判二进制");
+        assert_eq!(decode(&bytes), "hello wmic output");
+    }
+
+    /// 普通二进制（PNG 头 + 随机字节）不能被嗅探误判成 UTF-16 文本。
+    #[test]
+    fn binary_data_is_not_mistaken_for_utf16() {
+        let mut bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        for i in 0..1024u32 {
+            bytes.push((i.wrapping_mul(37) % 251) as u8);
+        }
+        assert!(is_binary(&bytes, BINARY_CHECK_LEN), "真正的二进制应仍被判为二进制");
+        assert!(sniff_utf16(&bytes).is_none());
+    }
+
+    /// 全命中大日志的单文件匹配条数必须有上限（否则上下文行能把内存吃到 GB 级）。
+    #[test]
+    fn collect_matches_is_capped_per_file() {
+        let re = Regex::new("hit").unwrap();
+        let content = (0..10_000).map(|i| format!("hit line {i}")).collect::<Vec<_>>().join("\n");
+        let ms = collect_matches(&content, &re);
+        assert!(ms.len() <= MAX_MATCHES_PER_FILE, "单文件匹配条数没有上限");
+        assert_eq!(ms.len(), MAX_MATCHES_PER_FILE);
     }
 }
