@@ -1600,7 +1600,7 @@ pub fn spawn_refresh_async() -> bool {
         drop(dir_blob);
         if !dirty.is_empty() {
             let keys: Vec<String> = dirty.iter().map(|(k, _)| k.clone()).collect();
-            journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), &keys);
+            journal_append_dirty(&keys);
         }
         dirty.extend(take_dirty().into_iter().map(|k| (k, 0u64)));
         dirty.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1679,6 +1679,19 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
             // 没有任何变更事件：索引就是最新的，只更新新鲜度戳（O(1)）
             index.built_unix = now_unix();
             return (true, false);
+        }
+        // 盘根直接增删（`D:/`）：递归枚举盘根 = 一次全盘巡。绝不能在增量路径上跑
+        // ——「往盘根拖一个文件」就会把整盘每个目录重扫一遍，这正是后台磁盘打满
+        // 的一类来源。改为标记需要全盘对账，由限速的 300s 全盘巡处理（backlog 里
+        // 再优化成「只对账盘根直接子项」）。
+        if dirty.iter().any(|d| is_drive_root_key(d)) {
+            for d in dirty {
+                if !is_drive_root_key(&d) {
+                    note_dirty(&d);
+                }
+            }
+            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            return (false, false);
         }
         let had_changes = !dirty.is_empty();
         let ok = refresh_in_place(index, Some(dirty.clone()), background);
@@ -1785,9 +1798,14 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
 // 监听没起来（或缓冲区溢出丢事件）时退回全量 stat 巡，保证最终一致。
 
 static DIRTY_DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 事件驱动的快速刷新唤醒：监听线程一有变更就置真并唤醒后台线程，
+/// 让它攒 ~1.2s 后只应用脏目录（不落盘）。作用是把写者 journal 的更新延迟
+/// 从「维护循环 30s」压到「~2s」，只读进程的 journal 回放因此接近实时。
+static DIRTY_NOTIFY: Mutex<bool> = Mutex::new(false);
+static DIRTY_CONDVAR: std::sync::Condvar = std::sync::Condvar::new();
 /// 变更日志对应的「哪一份磁盘缓存」（= 那份缓存的 built_unix）。
 /// 日志记的是「这份缓存写就之后，哪些目录变过」，新进程载入同一份缓存时直接回放，
-/// 免掉 31.7 万目录的全量 stat 巡（约 10-15s）。
+/// 免掉几十万目录的全量 stat 巡。
 static JOURNAL_CACHE_UNIX: AtomicU64 = AtomicU64::new(0);
 /// 本进程已确认日志头部与当前缓存匹配（每个进程只校验一次）
 static JOURNAL_READY: AtomicBool = AtomicBool::new(false);
@@ -1902,13 +1920,22 @@ fn journal_append(cache_unix: u64, dirs: &[String]) {
     }
 }
 
-/// 回放变更日志：返回「自这份缓存写就以来变过的目录」。
+/// 生产调用点统一走这里：头部一律用「磁盘缓存对应的 built_unix」。
 ///
-/// 只信任两种情况：头部匹配 + 日志最近还在被写（说明这段空窗有进程在看盘）。
-/// 否则返回 None，调用方退回全量 stat 巡——宁可多花 10s，也不给假阴性。
+/// 以前有一个调用点传 `index.built_unix`（刷新后马上会被推进），写出头部比缓存新，
+/// 读者拿缓存 built_unix 回放时永远对不上 → 整份日志作废、每个新进程都全盘巡。
+fn journal_append_dirty(dirs: &[String]) {
+    journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), dirs);
+}
+
 fn journal_replay(cache_unix: u64) -> Option<Vec<String>> {
-    let path = journal_path()?;
-    let meta = std::fs::metadata(&path).ok()?;
+    journal_replay_at(&journal_path()?, cache_unix)
+}
+
+/// [`journal_replay`] 的可测试本体：只认「头部匹配 + 日志最近还在被写」。
+/// 否则返回 None，调用方退回全量 stat 巡——宁可多花 10s，也不给假阴性。
+fn journal_replay_at(path: &Path, cache_unix: u64) -> Option<Vec<String>> {
+    let meta = std::fs::metadata(path).ok()?;
     if meta.len() > JOURNAL_MAX_BYTES {
         return None;
     }
@@ -1922,7 +1949,7 @@ fn journal_replay(cache_unix: u64) -> Option<Vec<String>> {
     if age > JOURNAL_SLACK_SECS {
         return None;
     }
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
     if lines.next()? != format!("{JOURNAL_HEADER} {cache_unix}") {
         return None;
@@ -1944,6 +1971,160 @@ fn journal_replay(cache_unix: u64) -> Option<Vec<String>> {
     Some(dirs)
 }
 
+/// 日志回放时最多枚举多少个脏目录：编译 / 装软件会一次刷脏上千目录，
+/// 那种情况逐个枚举不如让调用方走整盘兜底（有界 20s）。
+const OVERLAY_MAX_DIRS: usize = 2_000;
+
+/// 只读读者用：把写者日志里记录的「脏目录」现场枚举一遍，按同一套语义匹配。
+///
+/// 动机：写者定时发布有 120s 下限，只读读者只 mmap 旧缓存 → 新建文件在读者眼里
+/// 最长 2 分钟都不存在，零命中只能退回整盘遍历（20s+）。而 journal 里恰好就是
+/// 「这份缓存写就之后哪些目录变过」——只枚举这几十个目录即可，代价几十毫秒。
+///
+/// 返回 `None`：日志不可信 / 脏目录太多 → 调用方仍走整盘兜底。
+/// 返回 `(命中, 是否完整, 日志里的脏目录列表)`；最后一个给调用方剔除
+/// 「索引里还在、磁盘上已删」的幽灵命中用（这些目录正是可能发生增删的地方）。
+pub fn journal_overlay(
+    re: &Regex,
+    roots: &[String],
+    exts: &HashSet<String>,
+    max: usize,
+    match_path: bool,
+    budget: Option<Duration>,
+) -> Option<(Vec<Hit>, bool, Vec<String>)> {
+    let built = {
+        let guard = lock();
+        guard.as_ref().map(|ix| ix.built_unix)?
+    };
+    let dirs = journal_replay(built)?;
+    if dirs.is_empty() {
+        return Some((Vec::new(), true, Vec::new()));
+    }
+    if dirs.len() > OVERLAY_MAX_DIRS {
+        return None;
+    }
+    let prefixes: Vec<String> = roots.iter().map(|r| norm_prefix(r)).collect();
+    let in_roots = |dir: &str| -> bool {
+        if prefixes.is_empty() {
+            return true;
+        }
+        prefixes.iter().any(|p| {
+            let bare = p.trim_end_matches('/');
+            dir.get(..p.len()).map_or(false, |h| h.eq_ignore_ascii_case(p))
+                || dir.eq_ignore_ascii_case(bare)
+        })
+    };
+    let dirty_dirs: Vec<String> = dirs.iter().filter(|d| in_roots(d)).cloned().collect();
+
+    // 脏目录逐个枚举**直接子项**（不递归）：不需要按「父目录覆盖子树」去重——
+    // 父目录的枚举只覆盖它的直接子项，看不到孙辈；每个脏目录都是独立的一层。
+    // 曾经按字典序跳过「父目录已覆盖」的目录，结果卷根 `F:/` 把整盘其它脏目录
+    // 全跳过了（新建文件夹在建盘根之后 20s 内搜不到）。
+    let todo: Vec<PathBuf> = dirty_dirs
+        .iter()
+        .filter(|d| {
+            // 盘符根本身会被 `path_is_system_root` 判成「系统目录」剪掉，但
+            // 「在盘根直接建/删文件」恰恰是最需要回放的情况，而列盘根的直接子项很便宜。
+            let drive_root = is_drive_root_key(d);
+            if drive_root {
+                return true;
+            }
+            let p = Path::new(d);
+            !is_pruned(p) && !is_hidden_path(p)
+        })
+        .map(PathBuf::from)
+        .collect();
+    if todo.is_empty() {
+        return Some((Vec::new(), true, dirty_dirs));
+    }
+    let (hits, complete) = overlay_scan(&todo, re, exts, max, match_path, budget);
+    Some((hits, complete, dirty_dirs))
+}
+
+/// [`journal_overlay`] 的扫描本体（可单测）：只枚举每个目录的**直接子项**。
+///
+/// journal 记录的是「每个变过的目录本身」，所以新建/改名/删除的条目一定出现在
+/// 某个脏目录的直接子项里。递归枚举会把「F:/cache 这类巨大目录」整棵走一遍
+/// （实测撞满 10s budget），而递归本来也不需要。
+fn overlay_scan(
+    dirs: &[PathBuf],
+    re: &Regex,
+    exts: &HashSet<String>,
+    max: usize,
+    match_path: bool,
+    budget: Option<Duration>,
+) -> (Vec<Hit>, bool) {
+    let cap = max.max(1);
+    let start = Instant::now();
+    crate::qos::set_polite();
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut complete = true;
+    'dirs: for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            if let Some(b) = budget {
+                if start.elapsed() >= b {
+                    complete = false;
+                    break 'dirs;
+                }
+            }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if is_hidden_entry(&path, &meta) {
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            if is_dir && is_pruned(&path) {
+                continue;
+            }
+            let path_str = path.to_string_lossy().replace('\\', "/");
+            let name = path_str.rsplit('/').next().unwrap_or(&path_str);
+            // 目录没有扩展名语义：带后缀筛选时不参与（与索引口径一致）
+            if is_dir && !exts.is_empty() {
+                continue;
+            }
+            if !is_dir && !exts.is_empty() && !ext_matches(name, exts) {
+                continue;
+            }
+            let target = if match_path { path_str.as_str() } else { name };
+            if !re.is_match(target) {
+                continue;
+            }
+            hits.push(Hit {
+                path: path_str,
+                size: if is_dir { 0 } else { meta.len() },
+                mtime: unix_secs(meta.modified().ok()),
+                is_dir,
+            });
+            if hits.len() >= cap {
+                complete = false;
+                break 'dirs;
+            }
+        }
+    }
+    (hits, complete)
+}
+
+/// 目录项是否隐藏：Windows 只看 HIDDEN 属性（与索引 `include_hidden=false` 同口径，
+/// `.env` / `.git` 这类点开头不hidden 的要保留）；其它平台按点开头。
+fn is_hidden_entry(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let _ = path;
+        meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map_or(false, |n| n.starts_with('.'))
+    }
+}
+
+
 fn note_dirty(dir: &str) {
     let dir = normalize_dir_key(dir);
     let mut g = DIRTY_DIRS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1954,6 +2135,51 @@ fn note_dirty(dir: &str) {
         return;
     }
     g.push(dir);
+    drop(g);
+    nudge_fast_refresh();
+}
+
+/// 唤醒「事件驱动快速刷新」线程（写者进程）。监听一有变更就置位，攒 1.2s 后应用。
+///
+/// 只读进程不会走到这里（不挂监听），所以不需要额外判断角色。
+fn nudge_fast_refresh() {
+    if let Ok(mut g) = DIRTY_NOTIFY.lock() {
+        if !*g {
+            *g = true;
+            DIRTY_CONDVAR.notify_one();
+        }
+    }
+    ensure_fast_refresh_thread();
+}
+
+/// 懒启一次「事件驱动快速刷新」：把写者 journal 的更新延迟从维护循环的 30s
+/// 压到 ~2s，只读进程的 journal 回放因此接近实时（不用等下一次维护/发布）。
+fn ensure_fast_refresh_thread() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("dirty-fast-refresh".into())
+        .spawn(|| {
+            crate::qos::set_background();
+            loop {
+                // 等第一批事件
+                {
+                    let Ok(mut g) = DIRTY_NOTIFY.lock() else { return };
+                    while !*g {
+                        let Ok(next) = DIRTY_CONDVAR.wait(g) else { return };
+                        g = next;
+                    }
+                    *g = false;
+                }
+                // 攒一小段：连续写文件时别每个事件批次都刷一次（每批都会枚举脏目录）
+                std::thread::sleep(Duration::from_millis(1200));
+                // 只应用脏目录；落盘仍由 120s 节流控制，别把磁盘打满
+                let _ = refresh_now_mode(false);
+                persist_if_dirty();
+            }
+        });
 }
 
 /// 统一脏目录键：去掉尾部分隔符（根 `/` 与盘符根 `D:/` 例外）。
@@ -1989,6 +2215,19 @@ fn subtree_prefix(dir: &str) -> String {
     } else {
         format!("{dir}/")
     }
+}
+
+/// 这个脏目录键是不是「卷根」：`D:/`（或 Unix 的 `/`）。
+///
+/// 卷根意味着「盘根下直接有增删」。增量刷新若把它当工作根会递归枚举整个盘
+/// （= 一次全盘巡），绝不能挂在日常路径上；只读进程的 journal 回放则只需
+/// 列卷根的直接子项（很便宜），所以那边允许它。
+fn is_drive_root_key(dir: &str) -> bool {
+    dir == "/"
+        || (dir.len() == 3
+            && dir.ends_with('/')
+            && dir.as_bytes()[0].is_ascii_alphabetic()
+            && dir.as_bytes()[1] == b':')
 }
 
 fn take_dirty() -> Vec<String> {
@@ -2112,7 +2351,7 @@ fn collect_changes(root: &str, buf: &[u8]) {
         off += rec.NextEntryOffset as usize;
     }
     if !batch.is_empty() {
-        journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), &batch);
+        journal_append_dirty(&batch);
     }
 }
 
@@ -2385,7 +2624,7 @@ mod mac_watch {
         let mut dirs = dirs;
         dirs.sort_unstable();
         dirs.dedup();
-        journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), &dirs);
+        journal_append_dirty(&dirs);
     }
 
     fn normalize_root(root: &str) -> String {
@@ -2587,13 +2826,27 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
     // 落在剪枝路径里的（node_modules/target/回收站…）直接丢掉：索引本来就不收这些，
     // 把它们当根会把目录表污染成「遍历和索引结果集不一致」。
     let (mut dirty, stat_failed) = match hint {
-        Some(dirs) => (
-            dirs.into_iter()
-                .filter(|d| !is_pruned(Path::new(d)) && !is_hidden_path(Path::new(d)))
-                .map(|d| (normalize_dir_key(&d), 0u64))
-                .collect(),
-            false,
-        ),
+        Some(dirs) => {
+            let mut out: Vec<(String, u64)> = Vec::new();
+            let mut root_hit = false;
+            for d in dirs {
+                let key = normalize_dir_key(&d);
+                // 盘根键不能在增量路径上递归枚举（= 一次全盘巡）：标记全盘对账，
+                // 由 300s 退避的后台全盘巡处理。
+                if is_drive_root_key(&key) {
+                    root_hit = true;
+                    continue;
+                }
+                if is_pruned(Path::new(&key)) || is_hidden_path(Path::new(&key)) {
+                    continue;
+                }
+                out.push((key, 0u64));
+            }
+            if root_hit {
+                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            }
+            (out, false)
+        }
         None => scan_dirty_dirs(&index.dir_blob(), &old_dirs, started, background),
     };
     let scan_ms = t_start.elapsed().as_millis();
@@ -2604,9 +2857,14 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
 
     // 把「这些目录变过」记进变更日志：下一个进程载入同一份缓存时直接回放，
     // 就不用再花 10-15s 做全量 stat 巡。监听路径也会写，重复无妨（回放时会去重）。
+    //
+    // 头部必须指向**磁盘上那份缓存**的 built_unix（`JOURNAL_CACHE_UNIX`），
+    // 不能传 `index.built_unix`：后者马上会被刷新推进到新值，写进头部的话
+    // 任何读者拿缓存 built_unix 去对都对不上，整份日志作废（这就是「每次启动都全扫」
+    // 的根因之一，实测日志头比缓存旧 160s）。
     if !dirty.is_empty() {
         let keys: Vec<String> = dirty.iter().map(|(k, _)| k.clone()).collect();
-        journal_append(index.built_unix, &keys);
+        journal_append_dirty(&keys);
     }
 
     // 一个脏目录都没有：文件系统没动过，刷新只是一次 stat 巡。
@@ -3976,7 +4234,7 @@ fn publish_to(path: &Path) -> bool {
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
 
     // 布局、头部、代数必须来自同一份快照：分开读会出现「旧长度 + 新代数」。
-    let (pad1, pad2, total, header, lengths, snapshot_gen) = {
+    let (pad1, pad2, total, header, lengths, snapshot_gen, published_built) = {
         let guard = lock();
         let Some(ix) = guard.as_ref() else { return false };
         let (pad1, pad2, total) = cache_layout(ix);
@@ -3993,6 +4251,7 @@ fn publish_to(path: &Path) -> bool {
             cache_header(ix),
             lengths,
             CONTENT_GEN.load(Ordering::SeqCst),
+            ix.built_unix,
         )
     };
 
@@ -4111,6 +4370,12 @@ fn publish_to(path: &Path) -> bool {
         if let Some(j) = journal_path() {
             let _ = std::fs::remove_file(j);
         }
+        // 关键：日志头必须等于这份缓存的 built_unix，下一个进程才能回放。
+        // 以前这里只删日志、没复位标记：同一进程后续 append 会写出没有头部的
+        // 半截日志（JOURNAL_READY 还是 true），读侧 `journal_replay` 永远头部对不上
+        // → 每个新进程都退回全盘 stat 巡。
+        JOURNAL_CACHE_UNIX.store(published_built, Ordering::Relaxed);
+        JOURNAL_READY.store(false, Ordering::Relaxed);
     }
     true
 }
@@ -4712,6 +4977,81 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
         }
+    }
+
+    /// journal 回放扫描：只枚举脏目录的直接子项、目录/文件/后缀语义与索引一致。
+    #[test]
+    fn overlay_scan_matches_direct_children() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-seek-overlay-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let sub = root.join("new_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inner.txt"), "x").unwrap();
+        std::fs::write(root.join("other.txt"), "y").unwrap();
+
+        let re = Regex::new("^new_dir$").unwrap();
+        let (hits, complete) = overlay_scan(&[root.clone()], &re, &HashSet::new(), 10, false, None);
+        assert!(complete);
+        assert_eq!(hits.len(), 1, "新建目录应被 overlay 找到");
+        assert!(hits[0].is_dir);
+        assert!(hits[0].path.ends_with("/new_dir"));
+
+        // 带 exts：目录不参与
+        let exts: HashSet<String> = ["txt".to_string()].into_iter().collect();
+        let (hits, _) = overlay_scan(&[root.clone()], &re, &exts, 10, false, None);
+        assert!(hits.is_empty(), "exts 筛选下目录不参与匹配");
+
+        // 非递归：子目录里的文件不在直接子项里（该目录自己的 journal 条目负责）
+        let re2 = Regex::new("^inner\\.txt$").unwrap();
+        let (hits, _) = overlay_scan(&[root.clone()], &re2, &HashSet::new(), 10, false, None);
+        assert!(hits.is_empty(), "overlay 只扫直接子项，不应递归");
+        let (hits, _) = overlay_scan(&[sub], &re2, &HashSet::new(), 10, false, None);
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].is_dir);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 卷根键识别：盘根直接增删要特殊处理（增量刷新不能递归整盘；日志回放可以列直接子项）。
+    #[test]
+    fn drive_root_keys_are_recognised() {
+        assert!(is_drive_root_key("F:/"));
+        assert!(is_drive_root_key("/"));
+        assert!(!is_drive_root_key("F:/cache"));
+        assert!(!is_drive_root_key("F:"));
+        assert!(!is_drive_root_key("//server/share"));
+    }
+
+    /// 变更日志回放：头部必须与缓存 built_unix 匹配；盘符根行意味着整盘变化 → 放弃。
+    #[test]
+    fn journal_replay_requires_matching_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-journal-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(
+            &path,
+            format!("{JOURNAL_HEADER} 111\nF:/a\nF:/a\nF:/b\\c\n"),
+        )
+        .unwrap();
+        let dirs = journal_replay_at(&path, 111).expect("头部匹配应回放成功");
+        assert_eq!(dirs, vec!["F:/a".to_string(), "F:/b/c".to_string()]);
+        assert!(
+            journal_replay_at(&path, 222).is_none(),
+            "头部不匹配必须拒绝（否则会把旧变更当新变更）"
+        );
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 111\nD:\n")).unwrap();
+        assert!(
+            journal_replay_at(&path, 111).is_none(),
+            "盘符根行意味着整盘变化，必须退回全量扫描"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 「有未发布变更」标记：只在新于快照时才算数（读者零命中据此降级为可疑）。

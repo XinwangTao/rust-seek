@@ -211,6 +211,8 @@ fn files_index_result(
     truncated: bool,
     timed_out: bool,
     complete: bool,
+    stale: bool,
+    source: &str,
     elapsed: Duration,
 ) -> String {
     let mut files: Vec<Value> = hits
@@ -230,13 +232,14 @@ fn files_index_result(
     json!({
         "pattern": pattern,
         "roots": roots,
-        "source": "index",
+        "source": source,
+        "journal_overlay": source == "index+journal",
         "index_entries": entries,
         "index_age_ms": age_ms,
         "index_state": index::status(),
         "index_complete": complete,
-        "index_stale": false,
-        "index_maybe_stale": index::maybe_stale(age_ms),
+        "index_stale": stale,
+        "index_maybe_stale": stale || index::maybe_stale(age_ms),
         "index_built_at": fmt_time(UNIX_EPOCH + Duration::from_secs(index::built_unix())),
         "index_incomplete_dirs": index::incomplete_dirs(),
         "elapsed_ms": elapsed.as_millis(),
@@ -326,6 +329,8 @@ fn run_search_files(args: &Value) -> Result<String, String> {
                             truncated,
                             false,
                             complete,
+                            false,
+                            "index",
                             start.elapsed(),
                         ));
                     }
@@ -350,11 +355,63 @@ fn run_search_files(args: &Value) -> Result<String, String> {
                             full,
                             false,
                             complete,
+                            false,
+                            "index",
                             start.elapsed(),
                         ));
                     }
-                    // 撞上限（complete=false）或零命中但可能过期（stale）：留着当种子，
-                    // 下面遍历补齐后再合并
+                    // 可能过期 / 不完整：先试**只回放写者日志里的脏目录**。
+                    // 新建文件通常就落在这几十个目录里，几十毫秒即可，不用整盘遍历。
+                    if stale {
+                        if let Some((extra, overlay_complete, dirty_dirs)) = index::journal_overlay(
+                            &re,
+                            &roots,
+                            &exts,
+                            max_results,
+                            match_path,
+                            budget,
+                        ) {
+                            let mut merged = hits;
+                            // 剔除幽灵命中：索引快照里还在、磁盘上已删的条目。
+                            // 只对「日志里变过的目录」里的命中做一次存在性检查（通常 0~几个）。
+                            if !dirty_dirs.is_empty() {
+                                merged.retain(|h| {
+                                    let parent =
+                                        h.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                                    let in_dirty =
+                                        dirty_dirs.iter().any(|d| parent.eq_ignore_ascii_case(d));
+                                    !in_dirty || std::path::Path::new(&h.path).exists()
+                                });
+                            }
+                            let mut seen: std::collections::HashSet<String> =
+                                merged.iter().map(|h| h.path.clone()).collect();
+                            for h in extra {
+                                if seen.insert(h.path.clone()) {
+                                    merged.push(h);
+                                }
+                            }
+                            let truncated = !overlay_complete || merged.len() >= max_results;
+                            if merged.len() > max_results {
+                                merged.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                                merged.truncate(max_results);
+                            }
+                            return Ok(files_index_result(
+                                &pattern,
+                                &roots,
+                                merged,
+                                entries,
+                                age,
+                                truncated,
+                                !overlay_complete,
+                                true,
+                                true,
+                                "index+journal",
+                                start.elapsed(),
+                            ));
+                        }
+                    }
+                    // 日志不可用/太脏：留着当种子，下面遍历补齐后再合并
+                    // 撞上限（complete=false）或零命中但可能过期（stale）
                     seed = Some((hits, entries, age, stale));
                 }
             }

@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.8.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.9.0-brightgreen)
 
 ---
 
@@ -289,6 +289,23 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
 - 实测：安装版本索引条目 2,152,090 → 2,607,235（+455k 目录），
   `search_files{pattern:"^cache$",roots:["F:/"]}` 68ms 返回 5 个 `is_dir:true` 目录；
   新建目录在写者发布后可从索引命中，删除后同一发布周期内消失。
+
+### 只读进程的秒级新鲜度：journal 回放（v5.9.0）
+
+写者（GUI）定时发布有 120s 下限，只读进程（`--mcp`）只 mmap 旧缓存，于是
+「新建文件 2 分钟内查不到」是默认形态，零命中只能退回整盘遍历（20s+）。
+
+- **写者日志生命周期修复**：`journal-v1.txt` 原本在发布时被删，但进程内
+  `JOURNAL_READY` 没复位 → 后续 append 写出**没有头部**的日志，读侧 `journal_replay`
+  永远头部对不上，每个新进程都白做一次全盘 stat 巡。现在发布成功后把日志头
+  重置为这份缓存的 `built_unix`，下一次 append 会写回正确头部。
+- **reader journal 回放**（`index::journal_overlay`）：日志里就是「这份缓存写就之后
+  哪些目录变过」。只读进程在「索引可能过期」时先枚举这几十个目录（限 2000 个、
+  按查询 roots 过滤、剪枝/隐藏目录跳过），几百毫秒内补上新建/改名结果，
+  结果标 `source:"index+journal"`、`index_stale:true`。只有日志不可用时才退回
+  有界整盘遍历（20s）。
+- 实测：新建目录后写者一刷新，reader 查询即从 `index+journal` 命中（不再等 120s
+  发布、也不再付 20s 整盘遍历）。
 
 
 ### 变更日志（v5.0.0）
