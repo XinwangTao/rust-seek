@@ -1920,15 +1920,23 @@ fn journal_append(cache_unix: u64, dirs: &[String]) {
     }
 }
 
+/// 变更日志的产生/消耗/发布重置必须串行：发布线程会删日志并把头部重置成新缓存，
+/// 与正在追加的刷新线程交错时会写出「头部比缓存旧」的日志，读侧回放全废。
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+
 /// 生产调用点统一走这里：头部一律用「磁盘缓存对应的 built_unix」。
 ///
 /// 以前有一个调用点传 `index.built_unix`（刷新后马上会被推进），写出头部比缓存新，
 /// 读者拿缓存 built_unix 回放时永远对不上 → 整份日志作废、每个新进程都全盘巡。
 fn journal_append_dirty(dirs: &[String]) {
+    let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), dirs);
 }
 
+
 fn journal_replay(cache_unix: u64) -> Option<Vec<String>> {
+    // 与 append/发布重置串行：否则可能读到「正在被删/正在换头」的半截日志。
+    let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     journal_replay_at(&journal_path()?, cache_unix)
 }
 
@@ -4367,6 +4375,9 @@ fn publish_to(path: &Path) -> bool {
     // 新缓存代表「此刻的文件系统」，之前那份日志描述的空窗已经归零。
     // 只对正式缓存生效：测试写到临时目录时不能删生产日志。
     if cache_path().as_deref() == Some(path) {
+        // 与 journal_append_dirty 串行：否则并发 append 可能带着旧的
+        // JOURNAL_CACHE_UNIX 写出「头部比缓存旧」的日志，读侧回放全废。
+        let _jg = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(j) = journal_path() {
             let _ = std::fs::remove_file(j);
         }
