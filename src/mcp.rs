@@ -136,8 +136,9 @@ index_maybe_stale:true means the result is usable but files created/renamed afte
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Regex over the file name (or a plain substring when regex=false)." },
-                    "regex": { "type": "boolean", "default": true, "description": "Treat pattern as a regular expression. Set false for literal substring matching." },
+                    "pattern": { "type": "string", "description": "Regex over the file name (or a plain substring when regex=false). When syntax=true, this is an Everything-style query string instead." },
+                    "regex": { "type": "boolean", "default": true, "description": "Treat pattern as a regular expression. Set false for literal substring matching. Ignored when syntax=true." },
+                    "syntax": { "type": "boolean", "default": false, "description": "Parse pattern as Everything-style query syntax: whitespace = AND, '|' = OR, leading '!' or '-' = NOT, \"quoted phrase\" keeps spaces, '*' / '?' are wildcards (do not cross path separators); without wildcards a term is a substring match. Terms containing '/' or '\\' match the full path. 'regex' is ignored in this mode." },
                     "case_sensitive": { "type": "boolean", "default": false },
                     "roots": { "type": "array", "items": { "type": "string" }, "description": "Directories to search, e.g. [\"F:/\", \"C:/Users/me/proj\"]. Defaults to the server's working directory (usually the current project); pass [\"C:/\",\"D:/\",...] for a whole-machine search." },
                     "exts": { "type": "array", "items": { "type": "string" }, "description": "Only keep these extensions (without dot), e.g. [\"rs\",\"toml\"]." },
@@ -271,13 +272,69 @@ fn files_index_result(
     .to_string()
 }
 
+/// 一次文件名查询的匹配计划：既有的正则路径，或 Everything 风格语法查询。
+///
+/// 语法查询的「简单字面量」会退化成单正则（继续吃索引的字面量连续扫描快路径），
+/// 其余情况走通用匹配器。
+enum FilePlan {
+    Regex { re: Regex, match_path: bool },
+    Syntax(crate::ql::Query),
+}
+
+/// 把匹配计划包装成 `index::ItemMatcher`：索引扫描与日志回放共用同一份判定。
+struct FileMatcher<'a>(&'a FilePlan);
+
+impl crate::index::ItemMatcher for FileMatcher<'_> {
+    fn matches(&self, name: &str, path: &str) -> bool {
+        match self.0 {
+            FilePlan::Regex { re, match_path } => {
+                re.is_match(if *match_path { path } else { name })
+            }
+            FilePlan::Syntax(q) => q.matches(name, path),
+        }
+    }
+    fn fast_literal(&self) -> Option<&Regex> {
+        match self.0 {
+            FilePlan::Regex { re, match_path } => {
+                if !*match_path && crate::index::safe_literal(re) {
+                    Some(re)
+                } else {
+                    None
+                }
+            }
+            // 语法查询哪怕只有一项也不保证是「纯字面量子串」，保守关掉快路径
+            FilePlan::Syntax(_) => None,
+        }
+    }
+}
+
 fn run_search_files(args: &Value) -> Result<String, String> {
     let pattern = arg_str(args, "pattern").ok_or("missing required argument: pattern")?;
     // 粘的是路径片段（含 / 或 \\）时按完整路径匹配，否则只看文件名。
     // 正则模式下反斜杠是转义符，不能当路径分隔符（见 searcher::looks_like_path）。
     let use_regex = arg_bool(args, "regex", true);
-    let match_path = crate::searcher::looks_like_path(&pattern, use_regex);
-    let re = build_regex(&pattern, use_regex, arg_bool(args, "case_sensitive", false))?;
+    let case_sensitive = arg_bool(args, "case_sensitive", false);
+    // syntax=true：pattern 按 Everything 风格语法解析（空格=AND、| =OR、! 前缀=NOT、
+    // 引号短语、* / ? 通配符），此时 regex 参数被忽略。
+    let use_syntax = arg_bool(args, "syntax", false);
+    let plan = if use_syntax {
+        let q = crate::ql::Query::parse(&pattern, case_sensitive)
+            .ok_or("empty query (syntax mode)")?;
+        match q.as_simple_literal() {
+            Some(lit) => FilePlan::Regex {
+                re: build_regex(&lit, false, case_sensitive)?,
+                match_path: false,
+            },
+            None => FilePlan::Syntax(q),
+        }
+    } else {
+        let mp = crate::searcher::looks_like_path(&pattern, use_regex);
+        FilePlan::Regex {
+            re: build_regex(&pattern, use_regex, case_sensitive)?,
+            match_path: mp,
+        }
+    };
+    let matcher = FileMatcher(&plan);
     let roots = resolve_roots(args)?;
     let max_results = arg_usize(args, "max_results", 100, 1, 2000);
     let include_hidden = arg_bool(args, "include_hidden", false);
@@ -339,40 +396,43 @@ fn run_search_files(args: &Value) -> Result<String, String> {
             } else {
                 None
             };
-            // 真冷启动（无内存索引、无后台在建、无磁盘缓存）：一趟遍历建索引 + 答查询
+            // 真冷启动（无内存索引、无后台在建、无磁盘缓存）：一趟遍历建索引 + 答查询。
+            // 语法查询（多条件）没法在遍历里「边建边匹配」，走后面的普通索引/遍历路径。
             let mut seeded_from_build = false;
             if is_drive_query
                 && !index::is_ready()
                 && !index::is_building()
                 && !index::try_load()
             {
-                if let Some((hits, entries, complete)) =
-                    index::build_and_match(&re, &exts, max_results, match_path)
-                {
-                    if complete || hits.len() >= max_results {
-                        let truncated = hits.len() >= max_results;
-                        return Ok(files_index_result(
-                            &pattern,
-                            &roots,
-                            hits,
-                            entries,
-                            0,
-                            truncated,
-                            false,
-                            complete,
-                            false,
-                            "index",
-                            start.elapsed(),
-                        ));
+                if let FilePlan::Regex { re, match_path } = &plan {
+                    if let Some((hits, entries, complete)) =
+                        index::build_and_match(re, &exts, max_results, *match_path)
+                    {
+                        if complete || hits.len() >= max_results {
+                            let truncated = hits.len() >= max_results;
+                            return Ok(files_index_result(
+                                &pattern,
+                                &roots,
+                                hits,
+                                entries,
+                                0,
+                                truncated,
+                                false,
+                                complete,
+                                false,
+                                "index",
+                                start.elapsed(),
+                            ));
+                        }
+                        seed = Some((hits, entries, 0, false));
+                        seeded_from_build = true;
                     }
-                    seed = Some((hits, entries, 0, false));
-                    seeded_from_build = true;
                 }
             }
             if !seeded_from_build {
                 index::ensure_ready();
                 if let Some((hits, entries, age, full, complete)) =
-                    index::query(&re, &roots, &exts, max_results, budget, match_path)
+                    index::query_with(&matcher, &roots, &exts, max_results, budget)
                 {
                     // 索引完整但零命中：缓存可能比新文件旧，继续遍历兜底
                     let stale = index::suspicious_miss(hits.len(), age, complete);
@@ -394,14 +454,11 @@ fn run_search_files(args: &Value) -> Result<String, String> {
                     // 可能过期 / 不完整：先试**只回放写者日志里的脏目录**。
                     // 新建文件通常就落在这几十个目录里，几十毫秒即可，不用整盘遍历。
                     if stale {
-                        if let Some((extra, overlay_complete, dirty_dirs)) = index::journal_overlay(
-                            &re,
-                            &roots,
-                            &exts,
-                            max_results,
-                            match_path,
-                            budget,
-                        ) {
+                        if let Some((extra, overlay_complete, dirty_dirs)) =
+                            index::journal_overlay_with(
+                                &matcher, &roots, &exts, max_results, budget,
+                            )
+                        {
                             let mut merged = hits;
                             // 剔除幽灵命中：索引快照里还在、磁盘上已删的条目。
                             // 只对「日志里变过的目录」里的命中做一次存在性检查（通常 0~几个）。
@@ -494,7 +551,8 @@ fn run_search_files(args: &Value) -> Result<String, String> {
     }
 
     let hits_c = hits.clone();
-    let re_c = re.clone();
+    // 遍历回调里按匹配计划分支：正则走老的搜索函数，语法查询走通用判定
+    let plan_c = &plan;
     let exts_c = exts.clone();
     let skip_c = skip.clone();
     let timeout_c = timed_out.clone();
@@ -519,10 +577,22 @@ fn run_search_files(args: &Value) -> Result<String, String> {
         if !exts_c.is_empty() && !ext_matches(path, &exts_c) {
             return Step::Continue;
         }
-        // 大小/时间直接用目录枚举带回的，命中时零系统调用
-        let Some(hit) =
-            search_filename_meta_path(path, &re_c, match_path, || Some((info.size, info.modified)))
-        else {
+        // 大小/时间直接用目录枚举带回的，命中时零系统调用。
+        // 正则走老的搜索函数（含「反斜杠路径二次匹配」），语法查询走通用判定。
+        let result = match plan_c {
+            FilePlan::Regex { re, match_path } => search_filename_meta_path(
+                path,
+                re,
+                *match_path,
+                || Some((info.size, info.modified)),
+            ),
+            FilePlan::Syntax(q) => crate::searcher::search_filename_with(
+                path,
+                |name, full| q.matches(name, full),
+                || Some((info.size, info.modified)),
+            ),
+        };
+        let Some(hit) = result else {
             return Step::Continue;
         };
         // 索引种子已贡献过的路径不再重复推送

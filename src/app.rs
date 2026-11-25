@@ -4,11 +4,11 @@ use crate::index;
 use crate::integration;
 use crate::searcher::{
     clean_pattern, looks_like_path, path_in_noise_dir, path_is_system_root, search_file,
-    search_filename_meta_path, SearchResult,
+    search_filename_meta_path, search_filename_with, SearchResult,
 };
 use eframe::egui;
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -101,6 +101,57 @@ enum SortKey {
     Modified,
     Size,
 }
+
+/// 一次文件名查询的匹配计划：已有的正则路径，或 Everything 风格语法查询。
+///
+/// 语法查询的「简单字面量」会退化成单正则（继续吃索引的字面量连续扫描快路径），
+/// 其余情况走通用匹配器（AND/OR/否定/通配符组合）。
+enum FilePlan {
+    Regex { re: Regex, match_path: bool },
+    Syntax(crate::ql::Query),
+}
+
+/// 把匹配计划包装成 `index::ItemMatcher`：索引扫描与日志回放共用同一份判定。
+struct FilePlanMatcher<'a>(&'a FilePlan);
+
+impl crate::index::ItemMatcher for FilePlanMatcher<'_> {
+    fn matches(&self, name: &str, path: &str) -> bool {
+        match self.0 {
+            FilePlan::Regex { re, match_path } => {
+                re.is_match(if *match_path { path } else { name })
+            }
+            FilePlan::Syntax(q) => q.matches(name, path),
+        }
+    }
+    fn fast_literal(&self) -> Option<&Regex> {
+        match self.0 {
+            FilePlan::Regex { re, match_path } if !*match_path && crate::index::safe_literal(re) => {
+                Some(re)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 命中条目 → 结果行（索引命中 / 日志回放 / 遍历共用）。
+fn hit_to_result(
+    plan: &FilePlan,
+    path: &std::path::Path,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+) -> Option<SearchResult> {
+    match plan {
+        FilePlan::Regex { re, match_path } => {
+            search_filename_meta_path(path, re, *match_path, || Some((size, modified)))
+        }
+        FilePlan::Syntax(q) => {
+            search_filename_with(path, |name, full| q.matches(name, full), || {
+                Some((size, modified))
+            })
+        }
+    }
+}
+
 
 impl SortKey {
     fn label(self) -> &'static str {
@@ -220,6 +271,9 @@ struct Prefs {
     /// 排序方向：None = 各键的自然方向（路径升序 / 时间·大小降序）；Some(true)=升序
     #[serde(default)]
     sort_asc: Option<bool>,
+    /// 文件名模式启用 Everything 风格查询语法（空格=AND、| =OR、! 取反、* ? 通配符）
+    #[serde(default)]
+    syntax: bool,
     /// 后缀筛选（逗号分隔，如 "rs,toml"）
     #[serde(default)]
     ext_filter: String,
@@ -304,6 +358,8 @@ pub struct App {
     select_anchor: Option<String>,
     /// 排序方向：None = 自然方向；Some(true) = 升序
     sort_asc: Option<bool>,
+    /// 文件名模式启用 Everything 风格查询语法
+    syntax_enabled: bool,
     live_typed: String,         // 实时搜索已触发的关键词
     live_prev: String,          // 上一帧的关键词（检测新输入）
     live_edit: Instant,         // 最近一次输入时间（防抖）
@@ -342,6 +398,7 @@ impl App {
         let prefs = Prefs::load();
         let prefs_sort_key = prefs.sort_key;
         let prefs_sort_asc = prefs.sort_asc;
+        let prefs_syntax = prefs.syntax;
         let prefs_ext = prefs.ext_filter.clone();
         let cwd = if prefs.last_path.is_empty() {
             std::env::current_dir().unwrap_or_default()
@@ -436,6 +493,7 @@ impl App {
             selected_paths: HashSet::new(),
             select_anchor: None,
             sort_asc: prefs_sort_asc,
+            syntax_enabled: prefs_syntax,
             live_typed: String::new(),
             live_prev: String::new(),
             live_edit: Instant::now(),
@@ -1069,19 +1127,59 @@ impl App {
             }
         });
 
-        // Fixed string: always escape. Otherwise treat as regex.
-        let pat = if self.fixed_string {
-            regex::escape(&self.pattern)
+        // —— 匹配计划：正则（老路径）或 Everything 风格语法查询 ——
+        let syntax_on = self.syntax_enabled && self.mode == SearchMode::Filename;
+        let plan = if syntax_on {
+            // Everything 语法：空格=AND、| =OR、! 前缀=NOT、引号短语、* ? 通配符
+            let q = match crate::ql::Query::parse(&self.pattern, !self.ignore_case) {
+                Some(q) => q,
+                None => {
+                    self.status = "查询语法为空（输入关键词）".to_string();
+                    return;
+                }
+            };
+            match q.as_simple_literal() {
+                // 简单字面量退化成单正则：继续吃索引的字面量连续扫描快路径
+                Some(lit) => {
+                    let re = match RegexBuilder::new(&regex::escape(&lit))
+                        .case_insensitive(self.ignore_case)
+                        .unicode(true)
+                        .build()
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.status = format!("无效查询: {e}");
+                            return;
+                        }
+                    };
+                    FilePlan::Regex { re, match_path: false }
+                }
+                None => FilePlan::Syntax(q),
+            }
         } else {
-            self.pattern.clone()
-        };
-        let re = match RegexBuilder::new(&pat)
-            .case_insensitive(self.ignore_case)
-            .unicode(true)
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => { self.status = format!("无效的正则: {e}"); return; }
+            // Fixed string: always escape. Otherwise treat as regex.
+            let pat = if self.fixed_string {
+                regex::escape(&self.pattern)
+            } else {
+                self.pattern.clone()
+            };
+            let re = match RegexBuilder::new(&pat)
+                .case_insensitive(self.ignore_case)
+                .unicode(true)
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    self.status = format!("无效的正则: {e}");
+                    return;
+                }
+            };
+            // 粘的是路径片段（含 / 或 \）时按完整路径匹配，否则只看文件名。
+            // 正则模式下反斜杠是转义符，不能当路径分隔符（见 searcher::looks_like_path）。
+            FilePlan::Regex {
+                re,
+                match_path: looks_like_path(&self.pattern, !self.fixed_string),
+            }
         };
 
         if record_history {
@@ -1107,9 +1205,6 @@ impl App {
         let threads = crate::qos::foreground_threads();
         let mode = self.mode;
         let exts = self.ext_filter_active();
-        // 粘的是路径片段（含 / 或 \）时按完整路径匹配，否则只看文件名。
-        // 正则模式下反斜杠是转义符，不能当路径分隔符（见 searcher::looks_like_path）。
-        let match_path = looks_like_path(&self.pattern, !self.fixed_string);
         // 剪掉系统大头目录（Windows/Program Files/回收站/WinSxS）
         let prune_noise = self.prefs.prune_system;
         // 索引建库时就剪掉了这些目录，所以只有「同样剪枝」的口径能走索引，否则会少结果。
@@ -1162,8 +1257,9 @@ impl App {
                 }
                 let ext_set: HashSet<String> =
                     exts.iter().map(|e| e.to_ascii_lowercase()).collect();
+                let planner = FilePlanMatcher(&plan);
                 if let Some((hits, _, age, _, complete)) =
-                    index::query(&re, &roots, &ext_set, MAX_RESULTS + 1, None, match_path)
+                    index::query_with(&planner, &roots, &ext_set, MAX_RESULTS + 1, None)
                 {
                     {
                         let mut sg = seen.lock().unwrap();
@@ -1174,8 +1270,7 @@ impl App {
                             break;
                         }
                         let path = std::path::Path::new(&h.path);
-                        let Some(mut result) =
-                            search_filename_meta_path(path, &re, match_path, || Some((h.size, h.modified())))
+                        let Some(mut result) = hit_to_result(&plan, path, h.size, h.modified())
                         else {
                             continue;
                         };
@@ -1215,12 +1310,11 @@ impl App {
                         if !record_history {
                             // 实时搜索（打字中间态）：只回放写者日志里变过的目录（几十毫秒），
                             // 绝不为一次键入触发整盘遍历——那正是「后台扫盘」的来源。
-                            let overlay = index::journal_overlay(
-                                &re,
+                            let overlay = index::journal_overlay_with(
+                                &planner,
                                 &roots,
                                 &ext_set,
                                 MAX_RESULTS + 1,
-                                match_path,
                                 None,
                             );
                             if let Some((extra, _complete, _dirty)) = overlay {
@@ -1230,12 +1324,9 @@ impl App {
                                         continue;
                                     }
                                     let path = std::path::Path::new(&h.path);
-                                    let Some(mut result) = search_filename_meta_path(
-                                        path,
-                                        &re,
-                                        match_path,
-                                        || Some((h.size, h.modified())),
-                                    ) else {
+                                    let Some(mut result) =
+                                        hit_to_result(&plan, path, h.size, h.modified())
+                                    else {
                                         continue;
                                     };
                                     if h.is_dir {
@@ -1279,6 +1370,11 @@ impl App {
                 // 用户主动搜索：保持前台优先级
                 background: false,
             };
+            // 文本内容搜索走正则（语法模式只作用于文件名）
+            let text_re: Option<&Regex> = match &plan {
+                FilePlan::Regex { re, .. } => Some(re),
+                FilePlan::Syntax(_) => None,
+            };
             let seen_walk = seen.clone();
             let visited = fastwalk::walk(&walk_roots, &opts, &cancelled, |path, info| {
                 // 回收站 / 系统还原 / WinSxS，以及盘符下的 Windows、Program Files 等大头目录：
@@ -1299,16 +1395,14 @@ impl App {
                 }
                 let result = match mode {
                     // 大小/时间直接用目录枚举带回的，命中时零系统调用
-                    SearchMode::Filename => {
-                        search_filename_meta_path(path, &re, match_path, || {
-                            Some((info.size, info.modified))
-                        })
-                    }
+                    SearchMode::Filename => hit_to_result(&plan, path, info.size, info.modified),
                     SearchMode::Text => {
                         if info.is_dir {
                             return Step::Continue;
                         }
-                        search_file(path, &re, 10 * 1024 * 1024).ok().flatten()
+                        // 文本模式不走语法查询（plan 必为 Regex）；取不到就跳过
+                        let Some(re) = text_re else { return Step::Continue };
+                        search_file(path, re, 10 * 1024 * 1024).ok().flatten()
                     }
                 };
                 if let Some(r) = result {
@@ -1756,6 +1850,27 @@ impl eframe::App for App {
                 ui.separator();
                 ui.checkbox(&mut self.ignore_case, "Aa").on_hover_text("忽略大小写");
                 ui.checkbox(&mut self.fixed_string, "F").on_hover_text("纯文本（不使用正则）");
+                // Everything 风格查询语法开关（仅文件名模式生效）
+                let mut syntax = self.syntax_enabled;
+                if ui
+                    .checkbox(&mut syntax, "🔤")
+                    .on_hover_text(
+                        "Everything 查询语法：空格=AND、| =OR、! 或 - 前缀=取反、\"短语\"、* ? 通配符（仅文件名模式）",
+                    )
+                    .changed()
+                {
+                    self.syntax_enabled = syntax;
+                    self.prefs.syntax = syntax;
+                    self.save_prefs();
+                    // 开关改变匹配语义：清掉旧结果，避免误读
+                    self.results.clear();
+                    self.searched_pattern.clear();
+                    self.status = if syntax {
+                        "已启用查询语法：空格=AND、| =OR、! 取反、* ? 通配符".to_string()
+                    } else {
+                        "已关闭查询语法（回到纯文本/正则）".to_string()
+                    };
+                }
 
                 ui.separator();
                 // Mode toggle — switching clears results

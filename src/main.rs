@@ -6,6 +6,7 @@ mod index;
 mod integration;
 mod lease;
 mod mcp;
+mod ql;
 mod qos;
 mod searcher;
 mod updater;

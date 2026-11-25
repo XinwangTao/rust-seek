@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.11.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.12.0-brightgreen)
 
 ---
 
@@ -337,6 +337,23 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   **CSV / TSV / JSON**（按保存文件名的扩展名决定），CSV 字段做标准转义。
 - **排序方向**：排序按钮旁新增「↑ 升序 / ↓ 降序」切换（路径默认升序，
   时间/大小默认降序），方向写进 prefs 持久化。
+
+### Everything 风格查询语法（v5.12.0）
+
+工具条新增 **🔤** 开关（仅「文件名」模式）；MCP `search_files` 传 `syntax: true`
+使用同一套语法：
+
+- **空格 = AND**：`cargo lock` 要求文件名/路径同时含两个词；
+  **`|` = OR**：`LICENSE | README`；
+  **`!` 或 `-` 前缀 = NOT**：`*.toml !Cargo`；
+  **`"a b"`** 引号短语保留空格；
+  **`*` / `?`** 通配符（整串锚定、不跨 `/`）：`*.toml`、`report?.docx`。
+- 无通配符的词是**子串匹配**（大小写默认不敏感）；含 `/` 或 `\` 的词匹配**完整路径**
+  （`src/main.rs`）。
+- 简单字面量（单组、单正项、无通配/路径）自动退化成单正则，仍走索引的字面量快路径；
+  其余组合走通用匹配器，索引扫描 / 日志回放 / 遍历三处共用同一份判定。
+- 单测 16 项（引号、未闭合引号、通配符锚定/不跨分隔符、OR、否定、路径词、大小写、
+  as_simple_literal 降级规则、孤立算子容错等）。
 
 
 ### 变更日志（v5.0.0）

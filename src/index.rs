@@ -453,12 +453,45 @@ fn unix_secs(t: Option<std::time::SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
+/// 条目匹配器：把「怎么判断一条命中」抽象出来，让既有正则查询与 Everything 风格
+/// 语法查询共用同一套索引扫描骨架（字面量快路径、根覆盖判断、截断语义都不重写）。
+pub trait ItemMatcher: Sync {
+    /// `name` 是文件名，`path` 是正斜杠完整路径。
+    fn matches(&self, name: &str, path: &str) -> bool;
+    /// 单条纯字面量时返回对应正则，用于「拼接名字连续扫描」的快路径。
+    /// 返回 None 表示只能逐条匹配（合成条件 / 路径匹配 / 含元字符）。
+    fn fast_literal(&self) -> Option<&Regex> {
+        None
+    }
+}
+
+#[allow(dead_code)] // 仅测试与老调用点用；生产已统一走 *_with 通用版
+/// 正则匹配器（旧路径）：`match_path=true` 时对完整路径匹配。
+pub struct RegexMatcher<'a> {
+    pub re: &'a Regex,
+    pub match_path: bool,
+}
+
+impl ItemMatcher for RegexMatcher<'_> {
+    fn matches(&self, name: &str, path: &str) -> bool {
+        self.re.is_match(if self.match_path { path } else { name })
+    }
+    fn fast_literal(&self) -> Option<&Regex> {
+        if !self.match_path && safe_literal(self.re) {
+            Some(self.re)
+        } else {
+            None
+        }
+    }
+}
+
 /// 索引可用时按文件名匹配；不可用返回 None，调用方照常走目录遍历。
 ///
 /// `roots` 为空表示全盘；否则只扫这些前缀命中的条目（条目按路径排序，二分定位）。
 /// 返回 `(命中, 索引条目数, 索引年龄 ms, 是否提前结束, 索引是否完整)`。
 /// 最后一项为 false 时，命中为空/不足 **不能** 当作「文件不存在」，
 /// 调用方应回退遍历兜底（索引在条目上限处截断，剩余目录没进索引）。
+#[allow(dead_code)] // 测试/兼容包装：生产走 query_with
 pub fn query(
     re: &Regex,
     roots: &[String],
@@ -467,15 +500,26 @@ pub fn query(
     budget: Option<Duration>,
     match_path: bool,
 ) -> Option<(Vec<Hit>, u64, u128, bool, bool)> {
-    let guard = lock();
-    let index = guard.as_ref()?;
-    touch_index();
     // 索引里存的是正斜杠路径；粘贴反斜杠路径（D:\work\a.rs）时索引匹配不上，
     // 直接交回调用方走真实遍历（searcher 会做原生形式二次匹配），
     // 否则会以 source:"index"、truncated:false 回一个假的「没有」。
     if match_path && re.as_str().contains('\\') {
         return None;
     }
+    query_with(&RegexMatcher { re, match_path }, roots, exts, max, budget)
+}
+
+/// [`query`] 的通用版：接受任意 [`ItemMatcher`]（Everything 风格语法查询用）。
+pub fn query_with<M: ItemMatcher + ?Sized>(
+    matcher: &M,
+    roots: &[String],
+    exts: &HashSet<String>,
+    max: usize,
+    budget: Option<Duration>,
+) -> Option<(Vec<Hit>, u64, u128, bool, bool)> {
+    let guard = lock();
+    let index = guard.as_ref()?;
+    touch_index();
     let start = Instant::now();
 
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -519,7 +563,7 @@ pub fn query(
     let mut hits: Vec<Hit> = Vec::new();
     let mut truncated = false;
     // 纯字面量 + 名字匹配才走连续扫描；任意正则与路径查询一律保留逐条匹配
-    let fast_literal = !match_path && safe_literal(re);
+    let fast_literal = matcher.fast_literal();
 
     if !tasks.is_empty() {
         let cursor = std::sync::atomic::AtomicUsize::new(0);
@@ -551,7 +595,7 @@ pub fn query(
                         let i = cursor.fetch_add(1, Ordering::Relaxed);
                         let Some((lo, hi)) = tasks.get(i).copied() else { break };
                         let chunk = &index.items()[lo..hi];
-                        let limit_hit = if fast_literal {
+                        let limit_hit = if let Some(re) = fast_literal {
                             scan_literal_chunk(
                                 index,
                                 chunk,
@@ -568,7 +612,7 @@ pub fn query(
                                 if local.len() >= max {
                                     break;
                                 }
-                                match_item(index, item, re, exts, &mut local, match_path);
+                                match_item_with(index, item, matcher, exts, &mut local);
                             }
                             local.len() >= max
                         };
@@ -616,7 +660,7 @@ pub fn query(
                     .map_or(false, |head| head.eq_ignore_ascii_case(p))
             });
             if hit_prefix {
-                match_item(index, item, re, exts, &mut hits, match_path);
+                match_item_with(index, item, matcher, exts, &mut hits);
             }
         }
     }
@@ -735,6 +779,34 @@ fn prefix_covered(index: &Index, prefix: &str) -> bool {
     })
 }
 
+/// 通用匹配器版：语义 = 后缀筛选 → 命中判断 → 记一条 Hit。
+fn match_item_with<M: ItemMatcher + ?Sized>(
+    index: &Index,
+    item: &Item,
+    matcher: &M,
+    exts: &HashSet<String>,
+    hits: &mut Vec<Hit>,
+) {
+    let name = index.name(item);
+    // 目录没有扩展名语义：带后缀筛选的查询（`exts:["rs"]`、GUI 类型下拉）不该返回目录。
+    // 以前目录根本不进条目表，这条不会误命中；现在必须显式排除。
+    if !exts.is_empty() && (item_is_dir(item) || !ext_matches(name, exts)) {
+        return;
+    }
+    let path = index.path(item);
+    if !matcher.matches(name, path) {
+        return;
+    }
+    hits.push(Hit {
+        path: path.to_string(),
+        size: item_size(item),
+        mtime: item.mtime,
+        is_dir: item_is_dir(item),
+    });
+}
+
+/// 测试与旧调用点用：把正则包装成 [`RegexMatcher`] 再走通用实现。
+#[cfg(test)]
 fn match_item(
     index: &Index,
     item: &Item,
@@ -742,24 +814,8 @@ fn match_item(
     exts: &HashSet<String>,
     hits: &mut Vec<Hit>,
     match_path: bool,
-) -> Option<()> {
-    let name = index.name(item);
-    // 目录没有扩展名语义：带后缀筛选的查询（`exts:["rs"]`、GUI 类型下拉）不该返回目录。
-    // 以前目录根本不进条目表，这条不会误命中；现在必须显式排除。
-    if !exts.is_empty() && (item_is_dir(item) || !ext_matches(name, exts)) {
-        return None;
-    }
-    let target = if match_path { index.path(item) } else { name };
-    if !re.is_match(target) {
-        return None;
-    }
-    hits.push(Hit {
-        path: index.path(item).to_string(),
-        size: item_size(item),
-        mtime: item.mtime,
-        is_dir: item_is_dir(item),
-    });
-    Some(())
+) {
+    match_item_with(index, item, &RegexMatcher { re, match_path }, exts, hits);
 }
 
 /// 这个正则是不是「安全纯字面量」：非空、只由字面量字符组成（允许 `\.` 这类
@@ -774,7 +830,7 @@ fn match_item(
 /// `regex::escape`，`main.rs` 会变成 `main\.rs`——它匹配的依旧是一段固定字节，
 /// 拼起来扫不会跨条目，放行才能让「带点的文件名」也吃到快路径。
 /// 其余模式（锚点、`\s`/`\d` 等字符类、字符类、内联 flag、反引用…）一律保留逐条匹配。
-fn safe_literal(re: &Regex) -> bool {
+pub fn safe_literal(re: &Regex) -> bool {
     let s = re.as_str();
     if s.is_empty() {
         return false;
@@ -2068,12 +2124,30 @@ const OVERLAY_MAX_DIRS: usize = 2_000;
 /// 返回 `None`：日志不可信 / 脏目录太多 → 调用方仍走整盘兜底。
 /// 返回 `(命中, 是否完整, 日志里的脏目录列表)`；最后一个给调用方剔除
 /// 「索引里还在、磁盘上已删」的幽灵命中用（这些目录正是可能发生增删的地方）。
+#[allow(dead_code)] // 测试/兼容包装：生产走 journal_overlay_with
 pub fn journal_overlay(
     re: &Regex,
     roots: &[String],
     exts: &HashSet<String>,
     max: usize,
     match_path: bool,
+    budget: Option<Duration>,
+) -> Option<(Vec<Hit>, bool, Vec<String>)> {
+    journal_overlay_with(
+        &RegexMatcher { re, match_path },
+        roots,
+        exts,
+        max,
+        budget,
+    )
+}
+
+/// [`journal_overlay`] 的通用版：接受任意 [`ItemMatcher`]（语法查询用）。
+pub fn journal_overlay_with<M: ItemMatcher + ?Sized>(
+    matcher: &M,
+    roots: &[String],
+    exts: &HashSet<String>,
+    max: usize,
     budget: Option<Duration>,
 ) -> Option<(Vec<Hit>, bool, Vec<String>)> {
     let built = {
@@ -2121,7 +2195,7 @@ pub fn journal_overlay(
     if todo.is_empty() {
         return Some((Vec::new(), true, dirty_dirs));
     }
-    let (hits, complete) = overlay_scan(&todo, re, exts, max, match_path, budget);
+    let (hits, complete) = overlay_scan(&todo, matcher, exts, max, budget);
     Some((hits, complete, dirty_dirs))
 }
 
@@ -2130,12 +2204,11 @@ pub fn journal_overlay(
 /// journal 记录的是「每个变过的目录本身」，所以新建/改名/删除的条目一定出现在
 /// 某个脏目录的直接子项里。递归枚举会把「F:/cache 这类巨大目录」整棵走一遍
 /// （实测撞满 10s budget），而递归本来也不需要。
-fn overlay_scan(
+fn overlay_scan<M: ItemMatcher + ?Sized>(
     dirs: &[PathBuf],
-    re: &Regex,
+    matcher: &M,
     exts: &HashSet<String>,
     max: usize,
-    match_path: bool,
     budget: Option<Duration>,
 ) -> (Vec<Hit>, bool) {
     let cap = max.max(1);
@@ -2170,8 +2243,7 @@ fn overlay_scan(
             if !is_dir && !exts.is_empty() && !ext_matches(name, exts) {
                 continue;
             }
-            let target = if match_path { path_str.as_str() } else { name };
-            if !re.is_match(target) {
+            if !matcher.matches(name, &path_str) {
                 continue;
             }
             hits.push(Hit {
@@ -5080,7 +5152,8 @@ mod tests {
         std::fs::write(root.join("other.txt"), "y").unwrap();
 
         let re = Regex::new("^new_dir$").unwrap();
-        let (hits, complete) = overlay_scan(&[root.clone()], &re, &HashSet::new(), 10, false, None);
+        let m = RegexMatcher { re: &re, match_path: false };
+        let (hits, complete) = overlay_scan(&[root.clone()], &m, &HashSet::new(), 10, None);
         assert!(complete);
         assert_eq!(hits.len(), 1, "新建目录应被 overlay 找到");
         assert!(hits[0].is_dir);
@@ -5088,14 +5161,15 @@ mod tests {
 
         // 带 exts：目录不参与
         let exts: HashSet<String> = ["txt".to_string()].into_iter().collect();
-        let (hits, _) = overlay_scan(&[root.clone()], &re, &exts, 10, false, None);
+        let (hits, _) = overlay_scan(&[root.clone()], &m, &exts, 10, None);
         assert!(hits.is_empty(), "exts 筛选下目录不参与匹配");
 
         // 非递归：子目录里的文件不在直接子项里（该目录自己的 journal 条目负责）
         let re2 = Regex::new("^inner\\.txt$").unwrap();
-        let (hits, _) = overlay_scan(&[root.clone()], &re2, &HashSet::new(), 10, false, None);
+        let m2 = RegexMatcher { re: &re2, match_path: false };
+        let (hits, _) = overlay_scan(&[root.clone()], &m2, &HashSet::new(), 10, None);
         assert!(hits.is_empty(), "overlay 只扫直接子项，不应递归");
-        let (hits, _) = overlay_scan(&[sub], &re2, &HashSet::new(), 10, false, None);
+        let (hits, _) = overlay_scan(&[sub], &m2, &HashSet::new(), 10, None);
         assert_eq!(hits.len(), 1);
         assert!(!hits[0].is_dir);
 

@@ -87,6 +87,38 @@ where
     })
 }
 
+/// 用任意命中判定构造搜索结果（Everything 风格语法查询的遍历路径用）。
+///
+/// `hit(name, display_path)` 返回是否命中；命中区间留空——语法查询是
+/// AND/OR/通配符的组合，逐段标黄意义不大，反而不如整行清晰。
+pub fn search_filename_with<F, M>(path: &Path, hit: F, meta: M) -> Option<SearchResult>
+where
+    F: FnOnce(&str, &str) -> bool,
+    M: FnOnce() -> Option<(u64, Option<std::time::SystemTime>)>,
+{
+    let (display_path, win_path) = make_paths(path);
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if !hit(&name, &display_path) {
+        return None;
+    }
+    let icon = file_icon(&display_path);
+    let (file_size, modified) = meta().unwrap_or((0, None));
+    Some(SearchResult {
+        icon,
+        win_path,
+        path: display_path,
+        file_size,
+        modified,
+        matches: vec![Match {
+            line_num: 0,
+            line: name,
+            ranges: Vec::new(),
+            context_before: None,
+            context_after: None,
+        }],
+    })
+}
+
 /// 搜索模式清洗：粘贴来的文件名常带 BOM / 零宽字符 / 首尾空白，
 /// 按字面匹配就永远 0 命中（看着就是「搜不到」）。
 /// 返回 `(清洗后的模式, 去掉的字符数)`。
