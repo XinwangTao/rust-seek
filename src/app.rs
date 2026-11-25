@@ -2059,6 +2059,17 @@ fn render_result(
     action
 }
 
+/// 把字节偏移夹到 `s` 的字符边界（向内收）；越界返回 `s.len()`。
+fn boundary_at_or_before(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 fn render_highlighted(ui: &mut egui::Ui, line: &str, ranges: &[(usize, usize)], monospace: bool) {
     use egui::text::{LayoutJob, TextFormat};
     use egui::FontId;
@@ -2073,31 +2084,43 @@ fn render_highlighted(ui: &mut egui::Ui, line: &str, ranges: &[(usize, usize)], 
 
     let mut cursor = 0;
     for &(start, end) in ranges {
-        let start = start.min(line.len());
-        let end = end.min(line.len());
+        // 防御性夹取：区间来自「未截断行」时可能越界或落在 UTF-8/"…" 中间，
+        // &line[start..end] 会直接 panic（文本模式 + >512 字符长行实测可复现）。
+        let start = boundary_at_or_before(line, start.min(line.len()));
+        let end = boundary_at_or_before(line, end.min(line.len()));
+        let start = start.max(cursor);
+        if end <= cursor {
+            continue;
+        }
         if start > cursor {
-            job.append(&line[cursor..start], 0.0, TextFormat {
+            if let Some(seg) = line.get(cursor..start) {
+                job.append(seg, 0.0, TextFormat {
+                    font_id: font.clone(),
+                    color: normal_color,
+                    ..Default::default()
+                });
+            }
+        }
+        if start < end {
+            if let Some(seg) = line.get(start..end) {
+                job.append(seg, 0.0, TextFormat {
+                    font_id: font.clone(),
+                    color: Color32::BLACK,
+                    background: Color32::from_rgb(255, 200, 0),
+                    ..Default::default()
+                });
+            }
+        }
+        cursor = end;
+    }
+    if cursor < line.len() {
+        if let Some(seg) = line.get(cursor..) {
+            job.append(seg, 0.0, TextFormat {
                 font_id: font.clone(),
                 color: normal_color,
                 ..Default::default()
             });
         }
-        if start < end {
-            job.append(&line[start..end], 0.0, TextFormat {
-                font_id: font.clone(),
-                color: Color32::BLACK,
-                background: Color32::from_rgb(255, 200, 0),
-                ..Default::default()
-            });
-        }
-        cursor = end;
-    }
-    if cursor < line.len() {
-        job.append(&line[cursor..], 0.0, TextFormat {
-            font_id: font.clone(),
-            color: normal_color,
-            ..Default::default()
-        });
     }
     ui.label(job);
 }

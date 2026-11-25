@@ -186,7 +186,10 @@ fn decode(bytes: &[u8]) -> String {
     }
     if std::str::from_utf8(bytes).is_ok() {
         // SAFETY: just validated above
-        return unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned();
+        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+        // Windows 记事本 / VS 默认给 UTF-8 文件写 BOM。BOM 留在正文里会让首行
+        // 带一个 U+FEFF：`^# 标题` 这类锚定正则永远匹配不到（实测必空）。
+        return text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
     }
     let (cow, _, _) = GBK.decode(bytes);
     cow.into_owned()
@@ -205,12 +208,22 @@ fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
         }
         // 长行（压缩后的 js/css、单行 JSON、大日志）照样要匹配：以前整行丢弃，
         // 等于对这些文件静默返回 0 命中。命中区间设上限，避免单行刷出百万条。
-        let ranges: Vec<(usize, usize)> = pattern
-            .find_iter(line)
+        let display = truncate(line);
+        // ranges 要按**展示用**的 display 算，不能拿未截断行的偏移：
+        // display 被截断并追加了 "…"，长行上命中点可能落在被裁掉的部分或 "…" 中间，
+        // GUI 按 &display[start..end] 切片会直接 panic（实测可稳定复现）。
+        let mut ranges: Vec<(usize, usize)> = pattern
+            .find_iter(&display)
             .take(100)
             .map(|m| (m.start(), m.end()))
             .collect();
-        let display = truncate(line);
+        // 命中全落在被截断的部分：夹一个可见区间，别把这条丢弃。
+        if ranges.is_empty() {
+            if let Some(m) = pattern.find(line) {
+                let start = clamp_char_boundary(&display, m.start());
+                ranges.push((start, display.len()));
+            }
+        }
         let context_before = prev.clone();
         let context_after = lines_iter.peek()
             .map(|(_, next)| Arc::new(truncate(next)));
@@ -233,6 +246,18 @@ fn truncate(line: &str) -> String {
     } else {
         line.to_string()
     }
+}
+
+/// 把字节偏移夹到 `s` 的字符边界（向内收）；越界返回 `s.len()`。
+/// 展示行被截断后，未截断行算出来的高亮区间可能落在 UTF-8 / "…" 中间。
+fn clamp_char_boundary(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 // ---------- 目录剪枝 ----------
@@ -494,5 +519,46 @@ mod tests {
         assert!(path_is_system_root(Path::new("D:\\Program Files\\App")));
         assert!(!path_is_system_root(Path::new("C:\\Users\\a\\Windows")));
         assert!(!path_is_system_root(Path::new("C:\\")));
+    }
+
+    /// 回归：文本模式 + 超过 MAX_LINE_LEN 的长行，高亮区间必须落在展示行的
+    /// 字符边界内。以前 ranges 用的是未截断行的偏移，而展示行截断后又追加了 "…"，
+    /// GUI 按 `&line[start..end]` 切片会 panic（byte index is not a char boundary）。
+    #[test]
+    fn long_line_ranges_stay_inside_display() {
+        let re = Regex::new("NEEDLE").unwrap();
+        // 命中点紧贴截断点之后：最容易切到 "…" 中间
+        let content = format!("{}NEEDLE{}", "a".repeat(600), "b".repeat(20));
+        let ms = collect_matches(&content, &re);
+        assert_eq!(ms.len(), 1, "长行命中不能整行丢弃");
+        let m = &ms[0];
+        assert!(m.line.ends_with('…'), "展示行应被截断");
+        for &(s, e) in &m.ranges {
+            assert!(s <= e && e <= m.line.len(), "区间越界: {s}..{e} / {}", m.line.len());
+            assert!(m.line.is_char_boundary(s), "起点不在字符边界: {s}");
+            assert!(m.line.is_char_boundary(e), "终点不在字符边界: {e}");
+        }
+    }
+
+    /// 回归：命中完全落在被截断的部分时，仍要给出一个可见区间，不能把这条吞掉。
+    #[test]
+    fn long_line_match_beyond_truncation_keeps_visible_range() {
+        let re = Regex::new("NEEDLE").unwrap();
+        let content = format!("{}NEEDLE", "a".repeat(800));
+        let ms = collect_matches(&content, &re);
+        assert_eq!(ms.len(), 1);
+        let m = &ms[0];
+        assert!(!m.ranges.is_empty(), "命中在截断点之外也应保留可见区间");
+        assert!(m.line.is_char_boundary(m.ranges[0].0));
+        assert!(m.line.is_char_boundary(m.ranges[0].1));
+    }
+
+    /// 回归：UTF-8 BOM 必须剥掉，否则首行 `^` 锚定正则永远匹配不到。
+    #[test]
+    fn utf8_bom_is_stripped_before_matching() {
+        let text = decode(b"\xEF\xBB\xBF# heading");
+        assert_eq!(text, "# heading");
+        let re = Regex::new("^# heading$").unwrap();
+        assert!(re.is_match(&text), "剥掉 BOM 后首行锚定应命中");
     }
 }

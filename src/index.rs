@@ -94,7 +94,8 @@ fn walk_threads(background: bool) -> usize {
     if background {
         crate::qos::background_threads(num_cpus::get())
     } else {
-        crate::qos::foreground_threads()
+        // 建库 / 全盘 stat 巡 → 半前台档：有人等结果，但不该把磁盘打满
+        crate::qos::interactive_threads()
     }
 }
 
@@ -1003,10 +1004,11 @@ fn refresh_smart() -> bool {
     if crate::usn::can_attempt(&drives, &current_usn_state()) && refresh_now_mode(false) {
         return true;
     }
-    let badly_stale = current_age_secs().map_or(true, |a| a > 60);
-    if badly_stale {
-        return refresh_now();
-    }
+    // 全盘 stat 巡**一律甩给后台**：以前「索引 >60s」会在这里同步巡一遍
+    // （10–20s 持着索引锁 + 16 条正常 I/O 线程），查询线程和整机磁盘一起被钉住。
+    // 现在后台线程两段式扫描（锁外 stat + 锁内合并）、Very Low I/O、限速、
+    // 且全机同一时刻只有一个进程在做（跨进程 heavy-io 租约）；本次先用当前快照作答，
+    // 结果是否可能过期由调用方的 index_stale 兜底逻辑处理。
     spawn_refresh_async();
     is_ready()
 }
@@ -1082,7 +1084,49 @@ fn publish_throttled() -> bool {
     if now_unix().saturating_sub(last) < publish_min_interval_secs() {
         return false;
     }
+    // 跨进程版同一道闸：别的写者刚发布过就跳过，别让 N 个进程各写一份 400MB。
+    if publish_recently_elsewhere() {
+        return false;
+    }
     publish_cache()
+}
+
+/// 跨进程发布戳（`<unix> <pid>`）：记录「上次有进程把缓存写盘」的时刻。
+/// 与 `refresh-stamp` 同样用「临时文件 + rename」原子写，读侧永远看到完整数字。
+fn publish_stamp_path() -> Option<PathBuf> {
+    cache_path().map(|p| p.with_file_name("publish-stamp"))
+}
+
+fn publish_recently_elsewhere() -> bool {
+    let Some(path) = publish_stamp_path() else { return false };
+    let Ok(text) = std::fs::read_to_string(&path) else { return false };
+    let last = text
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    now_unix().saturating_sub(last) < publish_min_interval_secs()
+}
+
+fn stamp_publish() {
+    let Some(path) = publish_stamp_path() else { return };
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let body = format!("{} {}", now_unix(), std::process::id());
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// 两次「全盘 stat 巡」之间的最小间隔（秒）。`RUST_SEEK_SWEEP_SECS` 可覆盖。
+///
+/// 监听缓冲区溢出（编译 / 装软件 / 杀毒全盘扫描时很常见）会把 `NEED_FULL_SCAN`
+/// 置真。维护循环每 30 秒一轮，如果每轮都真去巡一遍 30 万目录，磁盘就被钉在 100%。
+/// 加退避后最多每 5 分钟巡一次；期间索引仍可用，只是「零命中」会走兜底遍历。
+fn full_sweep_min_interval() -> u64 {
+    std::env::var("RUST_SEEK_SWEEP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300)
 }
 
 /// 实时输入用：**绝不在搜索路径上刷新**。
@@ -1219,6 +1263,13 @@ fn spawn_build(slot: BuildSlot) {
         // 后台构建：整条线程（含收尾的落盘/合并）都降到后台 I/O 档
         crate::qos::set_background();
         let _slot = slot;
+        // 跨进程租约：同一时刻只允许一个进程全量建库（历史事故：GUI 一死，
+        // 8 个 MCP 进程各自建一份索引，内存数 GB + 磁盘数 GB，整机卡死）。
+        let _lease = match crate::lease::try_acquire(crate::lease::HEAVY) {
+            crate::lease::Acquire::Busy => return,
+            crate::lease::Acquire::Mine(l) => Some(l),
+            crate::lease::Acquire::AlreadyMine => None,
+        };
         // 建索引期间照样在遍历全盘：先记下日志位置，建完提交，下次启动就能走增量
         let sweep = crate::usn::snapshot_before_sweep(&integration::local_drives());
         let mut built = build();
@@ -1247,7 +1298,15 @@ pub fn build_sync() -> bool {
     let Some(_slot) = BuildSlot::acquire() else {
         return false;
     };
-    // 同步建索引是查询的关键路径：不能降到后台 QoS，否则首次搜索会变慢。
+    // 有人在等这次结果，所以不降到后台档；但 CPU 让给前台（礼貌档），
+    // 遍历线程数用半前台档（≤8），别像整盘搜索那样开满 16 条把磁盘队列堆深。
+    crate::qos::set_polite();
+    // 跨进程租约：别的进程正在建库/全盘巡就放弃同步建库，调用方退回普通遍历。
+    let _lease = match crate::lease::try_acquire(crate::lease::HEAVY) {
+        crate::lease::Acquire::Busy => return false,
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
     let sweep = crate::usn::snapshot_before_sweep(&integration::local_drives());
     let outcome = build_with_match(None, None, 0, false, false).map(|(index, _)| index);
     let ok = outcome.is_some();
@@ -1277,6 +1336,14 @@ pub fn build_and_match(
     match_path: bool,
 ) -> Option<(Vec<Hit>, u64, bool)> {
     let _slot = BuildSlot::acquire()?;
+    // 有人在等这次结果 → 礼貌档（CPU 让出，I/O 正常），线程数走半前台档
+    crate::qos::set_polite();
+    // 跨进程租约：别的进程正在建库/全盘巡就不重复扫盘，调用方退回普通遍历。
+    let _lease = match crate::lease::try_acquire(crate::lease::HEAVY) {
+        crate::lease::Acquire::Busy => return None,
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
     let sweep = crate::usn::snapshot_before_sweep(&integration::local_drives());
     let outcome = build_with_match(Some(re), Some(exts), max, match_path, false);
     match outcome {
@@ -1388,11 +1455,25 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
 /// 全量 stat 巡约 10s，如果持着索引锁跑，后面所有查询都会堵在那儿。
 /// 所以扫描阶段只用「目录表快照」（20MB 量级），扫完再抢锁合并。
 pub fn spawn_refresh_async() -> bool {
+    // 退避闸：全盘巡很贵（30 万目录 × stat）。监听持续溢出时维护循环每 30 秒一轮，
+    // 没有这道闸就会「巡 20s / 歇 10s」无限打盘。期间索引照常可用。
+    if now_unix().saturating_sub(LAST_FULL_SWEEP_UNIX.load(Ordering::Relaxed)) < full_sweep_min_interval() {
+        return false;
+    }
     let Some(slot) = RefreshSlot::acquire() else { return false };
+    // 先占下「这一轮巡盘」的时间戳，让同进程后续调用也立刻被退避挡住
+    LAST_FULL_SWEEP_UNIX.store(now_unix(), Ordering::Relaxed);
     std::thread::spawn(move || {
         // 后台刷新：stat 巡、枚举、合并全程降到后台 I/O 档
         crate::qos::set_background();
         let _slot = slot;
+        // 跨进程租约：整机同一时刻只允许一个进程全盘巡。抢不到就跳过这一轮，
+        // 由持有者巡完写缓存；读者继续用当前快照（mmap / 旧缓存）。
+        let _lease = match crate::lease::try_acquire(crate::lease::HEAVY) {
+            crate::lease::Acquire::Busy => return,
+            crate::lease::Acquire::Mine(l) => Some(l),
+            crate::lease::Acquire::AlreadyMine => None,
+        };
         let snapshot = {
             let guard = lock();
             guard
@@ -1543,13 +1624,27 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     if !allow_full_sweep {
         return (false, false);
     }
+    // 全盘巡退避（与 spawn_refresh_async 共用同一道闸）：监听持续溢出时不要每轮都巡。
+    if now_unix().saturating_sub(LAST_FULL_SWEEP_UNIX.load(Ordering::Relaxed)) < full_sweep_min_interval()
+    {
+        return (false, false);
+    }
+    LAST_FULL_SWEEP_UNIX.store(now_unix(), Ordering::Relaxed);
+    // 跨进程租约：别的进程正在全盘巡就跳过，别两个进程一起 stat 30 万目录。
+    // 注意 refresh_with_mode 在持有索引锁时被调用，租约只在扫盘期间短暂持有。
+    let _heavy = match crate::lease::try_acquire(crate::lease::HEAVY) {
+        crate::lease::Acquire::Busy => return (false, false),
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
 
     // 全盘巡开始前记下日志位置：巡成功提交后，下次启动就能走增量
     let sweep = crate::usn::snapshot_before_sweep(&drives);
     // 同时记下事件 ID（macOS FSEvents 回放用）：巡完之后把这次快照的时间点落盘，
     // 下次启动从该点回放，连这次巡之后发生的变更也不会漏。
     let snap = snapshot_event_id();
-    let ok = refresh_in_place(index, None, background);
+    // 全盘巡一律按后台档跑：Very Low I/O + 限速，绝不用前台优先级打盘
+    let ok = refresh_in_place(index, None, true);
     if ok {
         NEED_FULL_SCAN.store(false, Ordering::Relaxed);
         // 新鲜度记「巡完的时刻」而不是「开始巡的时刻」：本机巡一次约 17s，
@@ -1607,6 +1702,8 @@ static CONTENT_GEN: AtomicU64 = AtomicU64::new(0);
 static SAVED_GEN: AtomicU64 = AtomicU64::new(0);
 /// 上一次把缓存写盘成功的时刻（unix 秒），用于限制定时发布频率。
 static LAST_PUBLISH_UNIX: AtomicU64 = AtomicU64::new(0);
+/// 上一次全盘 stat 巡**开始**的时刻（unix 秒）：监听持续溢出时的退避闸。
+static LAST_FULL_SWEEP_UNIX: AtomicU64 = AtomicU64::new(0);
 /// 缓存发布串行锁：并发发布会让旧快照最后落盘、覆盖新快照。
 static CACHE_PUBLISH: Mutex<()> = Mutex::new(());
 /// 进程内缓存写序号：临时文件名不能只用 pid——同进程两次发布并发时
@@ -2862,6 +2959,7 @@ fn scan_dirty_dirs(
                     crate::qos::set_background();
                 }
                 let mut local: Vec<(String, u64)> = Vec::new();
+                let mut checked = 0usize;
                 for rec in slice {
                     let key = dir_path_of(dir_blob, rec);
                     match dir_mtime_secs(key) {
@@ -2876,6 +2974,13 @@ fn scan_dirty_dirs(
                         // 那里会把这条记录清掉，这里不需要也不该标成「读不到」。
                         Err(code) if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND => {}
                         Err(_) => failed.store(true, Ordering::Relaxed),
+                    }
+                    // 后台全盘 stat 巡按目标速率给磁盘留空档：30 万次随机元数据读
+                    // 一口气打出去，NVMe 也会被队列淹没，前台应用照样卡。
+                    // （以前 qos::pace 只接在 fastwalk 里，这条最常走的 stat 巡没限速。）
+                    checked += 1;
+                    if background && checked % 64 == 0 {
+                        crate::qos::pace(64);
                     }
                 }
                 if !local.is_empty() {
@@ -3256,8 +3361,10 @@ fn cleanup_stale_tmp() {
     let now = std::time::SystemTime::now();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let ours = name.starts_with("index-v1.") || name.starts_with("bench-copy");
-        if !ours || !name.ends_with(".tmp") {
+        // 本目录下所有 *.tmp 都可能是「写一半被杀」的残留（缓存发布 / 发布戳 /
+        // 变更日志 / bench 拷贝）；只按「1 小时前」判断，避免删到别的进程正在写的。
+        let ours = name.ends_with(".tmp") || name.starts_with("bench-copy");
+        if !ours {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -3544,6 +3651,10 @@ fn cache_layout(index: &Index) -> (usize, usize, usize) {
 /// 1MB 一段的毫秒级小片，查询不会被一整秒的写盘卡住。
 const PUBLISH_CHUNK: usize = 1 << 20;
 
+/// 发布时每写这么多字节就 flush + fsync 一次，把系统缓存的脏页压回本线程的低优先级 I/O。
+/// 16MB 一段：400MB 缓存约 25 次 fsync，既不让脏页无限堆积，也不会把写盘拖成随机小写。
+const PUBLISH_SYNC_BYTES: usize = 16 << 20;
+
 /// 缓存里四段大字节区。条目/目录块是 `#[repr(C)]` 定长结构，
 /// 内存排布与小端序列化结果逐字节相同（mmap 载入路径本来就依赖这一点），
 /// 所以可以直接按原始字节搬运，不必逐字段拼。
@@ -3654,7 +3765,19 @@ fn build_cache_bytes(index: &Index) -> Vec<u8> {
 ///    写盘期间若又发生刷新，读最新代数会把旧字节标成新内容已保存，之后永不补写。
 fn publish_cache() -> bool {
     let Some(path) = cache_path() else { return false };
-    publish_to(&path)
+    // 跨进程发布租约：同一时刻只让一个进程写整份缓存。
+    // 否则 N 个写者各写一份 400MB：临时峰值翻倍、磁盘队列堆深，还会互相盖旧快照。
+    // 抢不到就保持「脏」，下一轮维护再试（读者继续用旧快照）。
+    let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
+        crate::lease::Acquire::Busy => return false,
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
+    let ok = publish_to(&path);
+    if ok {
+        stamp_publish();
+    }
+    ok
 }
 
 /// [`publish_cache`] 的本体：把当前内存索引发布到 `path`。
@@ -3709,6 +3832,11 @@ fn publish_to(path: &Path) -> bool {
     let mut out = std::io::BufWriter::with_capacity(PUBLISH_CHUNK, file);
     let mut chunk = vec![0u8; PUBLISH_CHUNK];
     let mut written = 0u64;
+    // 有界脏页：每写 PUBLISH_SYNC_BYTES 就 flush + sync_data 一次。
+    // `THREAD_MODE_BACKGROUND_BEGIN` / `IOPOL_THROTTLE` 只约束**本线程发出的** I/O；
+    // 只 write 不 fsync 的话，400MB 脏页由系统惰性写者按正常优先级刷盘，
+    // 后台档等于白降。分块落盘把这段写回压回本线程的低优先级 I/O。
+    let mut since_sync = 0usize;
 
     // 任一步失败或发现内容已变：删掉半个临时文件，保持脏，下一轮重试。
     macro_rules! give_up {
@@ -3751,6 +3879,13 @@ fn publish_to(path: &Path) -> bool {
                 give_up!("body", Some(e));
             }
             off += n;
+            since_sync += n;
+            if since_sync >= PUBLISH_SYNC_BYTES {
+                since_sync = 0;
+                if let Err(e) = out.flush().and_then(|_| out.get_ref().sync_data()) {
+                    give_up!("sync", Some(e));
+                }
+            }
         }
         let pad = pads[i];
         if pad > 0 {
@@ -3783,7 +3918,7 @@ fn publish_to(path: &Path) -> bool {
     if written != total as u64 {
         give_up!("size", None);
     }
-    if let Err(e) = out.flush() {
+    if let Err(e) = out.flush().and_then(|_| out.get_ref().sync_data()) {
         give_up!("flush", Some(e));
     }
     drop(out);

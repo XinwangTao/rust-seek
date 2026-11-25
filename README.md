@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.6.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.7.0-brightgreen)
 
 ---
 
@@ -246,6 +246,26 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   并发封顶 16 条——机器保持可用，搜索速度基本不变
 - **维护心跳不中断**：维护工作放到独立的后台线程，主循环在它干活期间每 10 秒跳一次心跳，
   避免「全盘巡 + 落盘」被降档后耗时超过 60 秒，被只读进程误判写者已死、各自全量建库
+
+### Windows：后台 I/O 受控化（v5.7.0）
+
+降档只解决「优先级」，不解决「同时有几份重活」。v5.7.0 把「重活」本身收敛到全机唯一：
+
+- **跨进程租约**（`src/lease.rs`）：用独占打开的锁文件表示「本机此刻有人在做重活」，
+  Windows `share_mode(0)`、macOS `flock`。进程崩溃 / 被杀由内核**立即**释放句柄——
+  没有心跳过期窗口，也不需要续租。两把：`heavy-io`（全盘 stat 巡 / 全量建库）、
+  `publish`（整份缓存落盘）。抢不到就跳过这一轮，读者继续用 mmap 快照。
+- **全盘 stat 巡一律后台化**：查询线程不再同步做 10–20s 的全盘巡（那会持索引锁、
+  用 16 条正常 I/O 线程），改为锁外扫描 + 锁内合并的后台线程，本次先用快照作答。
+- **巡盘退避**：监听缓冲区持续溢出时不再「巡 20s / 歇 10s」无限打盘，
+  两次全盘巡最小间隔 300 秒（`RUST_SEEK_SWEEP_SECS` 可调）。
+- **有界脏页**：发布每写 16MB 就 `flush + fsync` 一次。后台 I/O 优先级只约束
+  **本线程发出的** I/O；只 write 不 fsync 时，几百 MB 脏页仍由系统按正常优先级刷盘，
+  降档等于白降。
+- **建库/巡盘并发降到核数一半、上限 8 条**（用户主动整盘搜索仍是 16 条）。
+- **缓存临时文件自清理**覆盖目录下所有 `*.tmp`（原来只认缓存自己的临时文件）。
+- 实测：v5.7.0 安装版启动预热完成后稳态 **磁盘 0.9%（峰值 2%）、队列 0.03**，
+  后台维护不再出现「磁盘 100%」。
 
 ### 变更日志（v5.0.0）
 

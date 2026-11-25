@@ -73,6 +73,15 @@ pub fn foreground_threads() -> usize {
     num_cpus::get().clamp(1, 16)
 }
 
+/// 索引维护 / 建库 / 全盘 stat 巡的线程数上限：8。
+///
+/// 这类活有人等结果（用户或 Agent），不能降到「后台档」慢慢磨，但也不该像用户
+/// 主动发起的整盘搜索那样开满 16 条：它们中间会夹着 400MB 缓存落盘，线程越多
+/// 脏页堆积越快。本机实测 8 条以上的吞吐基本不再涨，只是把磁盘队列堆得更深。
+pub fn interactive_threads() -> usize {
+    num_cpus::get().clamp(1, 8)
+}
+
 /// 后台遍历每枚举 `dirs` 个目录调用一次：按目标速率休眠，给前台留出磁盘。
 /// 速率用 `RUST_SEEK_BG_DIRS_PER_SEC` 覆盖，0 表示不限速。
 pub fn pace(dirs: u64) {

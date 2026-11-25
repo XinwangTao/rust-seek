@@ -808,7 +808,17 @@ fn resolve_roots(args: &Value) -> Result<Vec<String>, String> {
         Some(items) => items
             .iter()
             .filter_map(Value::as_str)
-            .map(|s| s.trim().replace('\\', "/"))
+            .map(|s| {
+                let s = s.trim().replace('\\', "/");
+                // "F:" → "F:/"：少个斜杠时 `Path::new("F:")` 不是绝对路径，
+                // `roots_are_drives` 也只认 len==3，整盘查询会绕过索引退化成
+                // 16 线程全盘遍历（实测 4s+ 对 80ms）。补斜杠即可走索引。
+                if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+                    format!("{s}/")
+                } else {
+                    s
+                }
+            })
             .filter(|s| !s.is_empty())
             .collect(),
         None => default_roots(),
@@ -915,5 +925,14 @@ mod tests {
         assert!(roots_are_drives(&["/".to_string()]));
         assert!(!roots_are_drives(&["/Users/a".to_string()]));
         assert!(!roots_are_drives(&[]));
+    }
+
+    /// 裸盘符必须在 resolve 阶段补齐斜杠，否则整盘查询绕过索引（4s+ vs 80ms）。
+    #[test]
+    fn bare_drive_root_is_normalised() {
+        let args = serde_json::json!({ "roots": ["F:", "D:\\"] });
+        let roots = resolve_roots(&args).expect("roots 应有效");
+        assert_eq!(roots, vec!["F:/".to_string(), "D:/".to_string()]);
+        assert!(roots_are_drives(&roots));
     }
 }

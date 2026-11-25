@@ -4,6 +4,7 @@ mod fastwalk;
 mod icon;
 mod index;
 mod integration;
+mod lease;
 mod mcp;
 mod qos;
 mod searcher;
