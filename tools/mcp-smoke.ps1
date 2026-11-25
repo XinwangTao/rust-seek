@@ -18,6 +18,9 @@ $psi.RedirectStandardError = $true
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
 $p = [System.Diagnostics.Process]::Start($psi)
+# PowerShell 5.1（.NET Framework）没有 StandardInputEncoding：手动换成 UTF-8 写入器，
+# 否则中文/非 ASCII 参数会按控制台代码页写进去，MCP 侧看到非法 UTF-8。
+$p.StandardInput = New-Object System.IO.StreamWriter($p.StandardInput.BaseStream, (New-Object System.Text.UTF8Encoding($false)))
 
 $requests = @(
     @{ jsonrpc = '2.0'; id = 1; method = 'initialize'; params = @{ protocolVersion = '2025-06-18'; capabilities = @{}; clientInfo = @{ name = 'smoke'; version = '0' } } },

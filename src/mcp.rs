@@ -35,16 +35,23 @@ pub fn run() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        if line.trim().is_empty() {
+    // 按字节读、再 lossy 解码：客户端可能发非 UTF-8（PowerShell 管道按控制台代码页写、
+    // 旧客户端用 GBK）。以前用 `lines()`，遇到非法 UTF-8 直接 Err -> break，
+    // 服务器**静默退出**、调用方只看到「no response」。协议要求 UTF-8，但不该因此自杀。
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(&line) {
+        let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
                 let msg = json!({
@@ -57,35 +64,48 @@ pub fn run() -> io::Result<()> {
                 continue;
             }
         };
-
-        // 通知（没有 id）不需要回应
-        let Some(id) = req.get("id").cloned() else { continue };
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-
-        let result = match method.as_str() {
-            "initialize" => Ok(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "rust-seek", "version": env!("CARGO_PKG_VERSION") }
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_defs() })),
-            "tools/call" => call_tool(req.get("params").unwrap_or(&Value::Null)),
-            other => Err((-32601i64, format!("unknown method: {other}"))),
-        };
-
-        let msg = match result {
-            Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
-            Err((code, message)) => json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": code, "message": message }
-            }),
-        };
-        if !write_msg(&mut out, msg)? {
+        // JSON-RPC 批量请求：数组里逐条处理（以前整条被当通知丢掉，客户端会挂住）
+        if let Some(batch) = req.as_array() {
+            for item in batch {
+                if !handle_one(item, &mut out)? {
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+        if !handle_one(&req, &mut out)? {
             break;
         }
     }
     Ok(())
+}
+
+/// 处理一条 JSON-RPC 请求。返回 false 表示对端已关闭管道。
+fn handle_one(req: &Value, out: &mut impl Write) -> io::Result<bool> {
+    // 通知（没有 id）不需要回应
+    let Some(id) = req.get("id").cloned() else { return Ok(true) };
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+
+    let result = match method.as_str() {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "rust-seek", "version": env!("CARGO_PKG_VERSION") }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_defs() })),
+        "tools/call" => call_tool(req.get("params").unwrap_or(&Value::Null)),
+        other => Err((-32601i64, format!("unknown method: {other}"))),
+    };
+
+    let msg = match result {
+        Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": { "code": code, "message": message }
+        }),
+    };
+    write_msg(out, msg)
 }
 
 /// 写一行 JSON-RPC 消息。返回 false 表示对端已关闭管道，调用方应正常退出。
@@ -277,6 +297,17 @@ fn run_search_files(args: &Value) -> Result<String, String> {
     let force_index = arg_bool(args, "use_index", false);
     // fresh=true：完全跳过索引，直接遍历（永远最新，但整盘约 20-40s）
     let fresh = arg_bool(args, "fresh", false);
+    // 存在但读不了的根（权限 / 系统卷 / 盘刚断开）：遍历会静默返回 0 条。
+    // 必须如实上报，否则 Agent 只能理解成「这些文件不存在」。
+    let unreadable_roots: Vec<String> = if fresh {
+        Vec::new()
+    } else {
+        roots
+            .iter()
+            .filter(|r| std::fs::read_dir(r.as_str()).is_err())
+            .cloned()
+            .collect()
+    };
 
     let start = Instant::now();
 
@@ -528,6 +559,9 @@ fn run_search_files(args: &Value) -> Result<String, String> {
         "truncated": timed_out || count >= max_results,
         "timed_out": timed_out,
         "count": count,
+        "unreadable_roots": unreadable_roots,
+        "index_complete": false,
+        "index_stale": false,
         "files": files,
     });
     // 完整走完整盘（索引兜底或 fresh 全量）后后台回填索引，下次搜索直接命中
@@ -564,6 +598,12 @@ fn run_search_text(args: &Value) -> Result<String, String> {
     let skip = skip_set(args);
     // 同 search_files：显式指定的根不被同名剪枝段整棵剪掉
     let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
+    // 存在但读不了的根：内容遍历会静默 0 条，必须如实上报
+    let unreadable_roots: Vec<String> = roots
+        .iter()
+        .filter(|r| std::fs::read_dir(r.as_str()).is_err())
+        .cloned()
+        .collect();
 
     let start = Instant::now();
 
@@ -732,12 +772,18 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         "source": "walk",
         "index_fallback": index_fallback,
         "recent_only": recent_after.is_some(),
+        // 遍历本身是当前真相：补齐兜底时如实声明「索引不完整/可能过期」，
+        // 别让调用方把一份纯遍历结果误当成索引结论。
+        "index_complete": false,
+        "index_stale": index_fallback,
+        "index_maybe_stale": index_fallback,
         "index_state": index::status(),
         "scanned": scanned,
         "elapsed_ms": start.elapsed().as_millis(),
         "truncated": timed_out || index_scan_timed_out || index_scan_trunc || count >= max_files,
         "timed_out": timed_out || index_scan_timed_out,
         "count": count,
+        "unreadable_roots": unreadable_roots,
         "files": files,
     })
     .to_string())

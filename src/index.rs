@@ -480,6 +480,9 @@ pub fn query(
 
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut loose: Vec<String> = Vec::new();
+    // 有根「根本没被索引覆盖」（隐藏目录 / 被剪枝的树 / 索引撞上限截断）时，
+    // 零命中不能当权威：返回 complete=false 让调用方回退遍历。
+    let mut not_covered = false;
     if roots.is_empty() {
         ranges.push((0, index.items().len()));
     } else {
@@ -489,6 +492,9 @@ pub fn query(
             if hi > lo {
                 ranges.push((lo, hi));
             } else {
+                if !prefix_covered(index, &prefix) {
+                    not_covered = true;
+                }
                 // 二分没找到：多半是用户输入的路径大小写和磁盘不一致，退化成线性比
                 loose.push(prefix);
             }
@@ -616,7 +622,13 @@ pub fn query(
     }
 
     let age_ms = now_unix().saturating_sub(index.built_unix) as u128 * 1000;
-    Some((hits, index.items().len() as u64, age_ms, truncated, index.complete))
+    Some((
+        hits,
+        index.items().len() as u64,
+        age_ms,
+        truncated,
+        index.complete && !not_covered,
+    ))
 }
 
 /// 只按扩展名 + 根目录取候选文件，不做名字/内容匹配。
@@ -636,6 +648,7 @@ pub fn candidates(
 
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut loose: Vec<String> = Vec::new();
+    let mut not_covered = false;
     if roots.is_empty() {
         ranges.push((0, index.items().len()));
     } else {
@@ -645,6 +658,9 @@ pub fn candidates(
             if hi > lo {
                 ranges.push((lo, hi));
             } else {
+                if !prefix_covered(index, &prefix) {
+                    not_covered = true;
+                }
                 loose.push(prefix);
             }
         }
@@ -691,7 +707,32 @@ pub fn candidates(
     }
 
     let age_ms = now_unix().saturating_sub(index.built_unix) as u128 * 1000;
-    Some((hits, index.items().len() as u64, age_ms, truncated, index.complete))
+    Some((
+        hits,
+        index.items().len() as u64,
+        age_ms,
+        truncated,
+        index.complete && !not_covered,
+    ))
+}
+
+/// 这个前缀在索引里是否有覆盖：条目区间或目录表区间非空；大小写不一致时
+/// 线性扫一遍目录表（罕见路径）。空 ⇒ 该根从未进索引（隐藏树/剪枝/截断），
+/// 零命中不能当「不存在」。
+fn prefix_covered(index: &Index, prefix: &str) -> bool {
+    let (lo, hi) = prefix_bounds(index, prefix);
+    if hi > lo {
+        return true;
+    }
+    let (dlo, dhi) = dir_prefix_bounds_raw(index.dir_blob(), index.dirs(), prefix);
+    if dhi > dlo {
+        return true;
+    }
+    index.dirs().iter().any(|rec| {
+        dir_path_of(index.dir_blob(), rec)
+            .get(..prefix.len())
+            .map_or(false, |h| h.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn match_item(
@@ -5078,6 +5119,16 @@ mod tests {
         assert_eq!(lines.next().unwrap(), format!("{JOURNAL_HEADER} 42"));
         assert_eq!(lines.collect::<Vec<_>>(), vec!["F:/a", "F:/b", "F:/c"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 根覆盖判断：没进索引的根（隐藏/剪枝/截断）不能被当成「证明确实没有」。
+    #[test]
+    fn prefix_coverage_distinguishes_indexed_from_unindexed() {
+        let ix = tiny_index();
+        assert!(prefix_covered(&ix, "C:/a/"));
+        assert!(prefix_covered(&ix, "D:/b/"));
+        assert!(!prefix_covered(&ix, "Z:/nope/"));
+        assert!(!prefix_covered(&ix, "C:/zzz/"));
     }
 
     /// 卷根键识别：盘根直接增删要特殊处理（增量刷新不能递归整盘；日志回放可以列直接子项）。

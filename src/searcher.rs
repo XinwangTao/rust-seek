@@ -1,5 +1,5 @@
 use anyhow::Result;
-use encoding_rs::{GBK, UTF_16BE, UTF_16LE};
+use encoding_rs::{GBK, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use memmap2::Mmap;
 use regex::Regex;
 use std::fs::File;
@@ -243,8 +243,16 @@ fn decode(bytes: &[u8]) -> String {
         // 带一个 U+FEFF：`^# 标题` 这类锚定正则永远匹配不到（实测必空）。
         return text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
     }
-    let (cow, _, _) = GBK.decode(bytes);
-    cow.into_owned()
+    let (cow, _, gbk_had_errors) = GBK.decode(bytes);
+    let text = cow.into_owned();
+    if !gbk_had_errors && !text.contains('\u{FFFD}') {
+        return text;
+    }
+    // GBK 解不动的字节：cp1252 / Latin-1 单字节文本很常见（旧软件日志、欧洲语言文件）。
+    // windows-1252 每个字节都有映射，用它兜底总比留一堆替换符、让非 ASCII 关键词
+    // 全部 0 命中好。
+    let (west, _, _) = WINDOWS_1252.decode(bytes);
+    west.into_owned()
 }
 
 fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
@@ -647,6 +655,32 @@ mod tests {
         let bytes = utf16_bytes("hello wmic output", false);
         assert!(!is_binary(&bytes, BINARY_CHECK_LEN), "无 BOM 的 UTF-16BE 被误判二进制");
         assert_eq!(decode(&bytes), "hello wmic output");
+    }
+
+    /// cp1252 / Latin-1 单字节文本：GBK 解不动时要用 windows-1252 兜底，
+    /// 否则非 ASCII 关键词（café 之类）永远 0 命中。
+    #[test]
+    fn cp1252_text_decodes_without_replacement_chars() {
+        let bytes = b"caf\xE9 au lait\nsecond line\n";
+        assert!(!is_binary(bytes, BINARY_CHECK_LEN));
+        assert_eq!(decode(bytes), "café au lait\nsecond line\n");
+    }
+
+    /// cp1252 文件用非 ASCII 关键词也能命中（decode 兜底 + 正则匹配整条链）。
+    #[test]
+    fn cp1252_file_matches_accented_pattern() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-cp1252-{}-{}",
+            std::process::id(),
+            MAX_MATCHES_PER_FILE
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"caf\xE9 au lait\n").unwrap();
+        let re = Regex::new("café").unwrap();
+        let hit = search_file(&path, &re, 1024 * 1024).expect("读文件");
+        assert!(hit.is_some(), "cp1252 文件应能用 café 命中");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 普通二进制（PNG 头 + 随机字节）不能被嗅探误判成 UTF-16 文本。

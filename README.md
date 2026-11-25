@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.9.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.10.0-brightgreen)
 
 ---
 
@@ -306,6 +306,28 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   有界整盘遍历（20s）。
 - 实测：新建目录后写者一刷新，reader 查询即从 `index+journal` 命中（不再等 120s
   发布、也不再付 20s 整盘遍历）。
+
+### 输入即搜（v5.10.0）
+
+- **整机范围也能输入即搜**：以前整机必须按回车（全盘按 150ms 重扫只会空跑）。
+  现在整机查询走内存索引（几十到几百毫秒），索引预热完成后开启实时搜索；
+  索引还没就绪（刚启动 / 无缓存）时仍维持回车触发，避免退化成整盘遍历。
+- **stale-while-revalidate**：实时搜索保留上一轮结果直到新结果到达，不再每敲一个字
+  结果区闪一次空白。
+- **实时搜索绝不触发整盘遍历**：索引可能过期时只回放写者日志里变过的目录（几十毫秒），
+  给「索引快照 / 索引+变更日志」标记；只有显式搜索（回车 / 点按钮）才做深度兜底。
+
+### 正确性与 MCP 健壮性（v5.10.0）
+
+- **`use_index` 的根没被索引覆盖**（隐藏目录 / 被剪枝的树 / 索引撞上限）：结果标
+  `index_complete:false` 并回退遍历补齐。以前会回「0 条 + complete:true」的假权威。
+- **不可读根**（权限 / 系统卷）：MCP 结果新增 `unreadable_roots`，不再静默给 0 条。
+- **`search_text` 遍历兜底结果**补齐 `index_complete` / `index_stale` / `index_maybe_stale`
+  字段，调用方能区分「索引结论」和「遍历结果」。
+- **cp1252 / Latin-1 文本**：GBK 解不动时用 windows-1252 兜底，非 ASCII 关键词
+  （café 之类）不再整类 0 命中。
+- **MCP 服务端健壮性**：stdin 出现非法 UTF-8 时按字节读 + lossy 解码，不再**静默退出**
+  （PowerShell 管道按控制台代码页写就会踩到）；支持 JSON-RPC 批量数组请求。
 
 
 ### 变更日志（v5.0.0）

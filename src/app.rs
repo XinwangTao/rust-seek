@@ -284,6 +284,8 @@ pub struct App {
     last_fs: bool,          // cache key: fixed_string
     filter: String,         // post-search filter on results
     searching: bool,
+    /// 实时搜索：新结果到达前先留着上一轮结果（避免每敲一个字结果区闪空）
+    pending_clear: bool,
     rx: Option<Receiver<SearchMsg>>,
     cancel: Option<Arc<AtomicBool>>,
     last_repaint: Instant,
@@ -412,6 +414,7 @@ impl App {
             last_fs: false,
             filter: String::new(),
             searching: false,
+            pending_clear: false,
             rx: None,
             cancel: None,
             last_repaint: Instant::now(),
@@ -947,13 +950,14 @@ impl App {
             Err(e) => { self.status = format!("无效的正则: {e}"); return; }
         };
 
-        self.results.clear();
-        self.total_matches = 0;
-        self.result_capped = false;
-        self.collapsed.clear();
-        self.expanded.clear();
-        self.live_count = 0;
-        self.live_matches = 0;
+        if record_history {
+            self.reset_results();
+            self.pending_clear = false;
+        } else {
+            // 实时搜索（输入中间态）：保留上一轮结果直到新结果到达，
+            // 整机「输入即搜」才不会每敲一个字就闪一次空白。
+            self.pending_clear = true;
+        }
         self.searching = true;
         self.status = if invisible > 0 {
             format!("搜索中…（已忽略 {invisible} 个不可见字符）")
@@ -1074,19 +1078,62 @@ impl App {
                         return;
                     }
                     if stale {
+                        if !record_history {
+                            // 实时搜索（打字中间态）：只回放写者日志里变过的目录（几十毫秒），
+                            // 绝不为一次键入触发整盘遍历——那正是「后台扫盘」的来源。
+                            let overlay = index::journal_overlay(
+                                &re,
+                                &roots,
+                                &ext_set,
+                                MAX_RESULTS + 1,
+                                match_path,
+                                None,
+                            );
+                            if let Some((extra, _complete, _dirty)) = overlay {
+                                let mut seen2 = seen.lock().unwrap();
+                                for h in extra {
+                                    if !seen2.insert(h.path.clone()) {
+                                        continue;
+                                    }
+                                    let path = std::path::Path::new(&h.path);
+                                    let Some(mut result) = search_filename_meta_path(
+                                        path,
+                                        &re,
+                                        match_path,
+                                        || Some((h.size, h.modified())),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if h.is_dir {
+                                        result.icon = "📁";
+                                    }
+                                    if tx.send(SearchMsg::Result(result)).is_err() {
+                                        return;
+                                    }
+                                }
+                                drop(seen2);
+                                let _ = tx.send(SearchMsg::Done {
+                                    ms: start.elapsed().as_millis(),
+                                    visited: hits.len() as u64,
+                                    scope: format!("{scope_label} · 索引+变更日志"),
+                                });
+                                return;
+                            }
+                            // 日志不可用：也只为中间态给索引快照，不发整盘遍历。
+                            let _ = tx.send(SearchMsg::Status(
+                                "索引快照（可能不含刚建的文件；回车可深度扫描）".to_string(),
+                            ));
+                            let _ = tx.send(SearchMsg::Done {
+                                ms: start.elapsed().as_millis(),
+                                visited: hits.len() as u64,
+                                scope: format!("{scope_label} · 索引快照"),
+                            });
+                            return;
+                        }
                         let _ = tx.send(SearchMsg::Status(
                             "索引无命中（可能是新建文件未收录），正在深度扫描…".to_string(),
                         ));
-                        // 实时搜索只是打字中间态：先等 400ms，期间继续输入就取消，
-                        // 避免每敲一个字都启动一次整盘遍历。回车/点搜索立即扫。
-                        if !record_history {
-                            for _ in 0..8 {
-                                if cancelled.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                thread::sleep(Duration::from_millis(50));
-                            }
-                        }
+                        // 显式搜索（回车/点按钮）：保持原来的深度兜底遍历
                     }
                     // 索引被条目上限截断，或零命中但索引可能过期：继续遍历补齐剩余目录
                 }
@@ -1158,6 +1205,17 @@ impl App {
         });
     }
 
+    /// 清空结果区与计数（保留输入框 / 范围 / 排序）。
+    fn reset_results(&mut self) {
+        self.results.clear();
+        self.total_matches = 0;
+        self.result_capped = false;
+        self.collapsed.clear();
+        self.expanded.clear();
+        self.live_count = 0;
+        self.live_matches = 0;
+    }
+
     fn cancel_search(&mut self) {
         if let Some(c) = self.cancel.take() { c.store(true, Ordering::Relaxed); }
         self.rx = None;
@@ -1224,6 +1282,11 @@ impl eframe::App for App {
             loop {
                 match self.rx.as_ref().unwrap().try_recv() {
                     Ok(SearchMsg::Result(r)) => {
+                        // 实时搜索：第一条新结果到达时才清掉上一轮（stale-while-revalidate）
+                        if self.pending_clear {
+                            self.reset_results();
+                            self.pending_clear = false;
+                        }
                         if self.results.len() < MAX_RESULTS {
                             self.live_matches += r.matches.len();
                             self.results.push(r);
@@ -1241,6 +1304,10 @@ impl eframe::App for App {
                         self.status = s;
                     }
                     Ok(SearchMsg::Done { ms, visited, scope }) => {
+                        if self.pending_clear {
+                            self.reset_results();
+                            self.pending_clear = false;
+                        }
                         self.sort_results();
                         self.total_matches = self.live_matches; // already incremental
                         self.status = if self.results.is_empty() {
@@ -1339,9 +1406,11 @@ impl eframe::App for App {
         }
 
         // —— 实时搜索（文件名模式，150ms 防抖，输入即出结果）——
-        // 整机范围不实时搜索：全盘按 150ms 节奏反复重扫只会空跑，改为回车触发
+        // 整机范围以前不实时搜索：全盘按 150ms 节奏反复重扫只会空跑，改为回车触发。
+        // 现在整机查询走内存索引（几十到几百毫秒），索引预热完成后开启「输入即搜」；
+        // 索引还没就绪（刚启动 / 无缓存）时仍维持回车触发，避免退化成整盘遍历。
         let live_enabled = self.mode == SearchMode::Filename
-            && !matches!(self.scope, Scope::Machine);
+            && (!matches!(self.scope, Scope::Machine) || index::is_ready());
         if self.pattern != self.live_prev {
             self.live_prev = self.pattern.clone();
             self.live_edit = Instant::now();
@@ -1428,7 +1497,14 @@ impl eframe::App for App {
                 ui.label("搜索:");
                 let pat_id = ui.make_persistent_id("pat_popup");
                 let hint = match (self.mode, &self.scope) {
-                    (SearchMode::Filename, Scope::Machine) => "文件名…（整机：按回车）",
+                    (SearchMode::Filename, Scope::Machine) => {
+                        // 索引就绪后整机也能输入即搜；没就绪（刚启动/无缓存）仍按回车
+                        if index::is_ready() {
+                            "文件名…（整机 · 输入即搜）"
+                        } else {
+                            "文件名…（整机：按回车）"
+                        }
+                    }
                     (SearchMode::Filename, _) => "文件名…",
                     (SearchMode::Text, _) => "关键词…",
                 };
