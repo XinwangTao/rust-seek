@@ -34,6 +34,33 @@ enum Term {
     },
     /// 有通配符：编译成 `^...$` 正则，对目标串整体匹配。
     Pattern { re: Regex, path: bool },
+    /// `ext:rs,toml`：按扩展名过滤（不含点、大小写不敏感）。
+    Ext(Vec<String>),
+}
+
+/// `ext:` / `name:` / `path:` 字段前缀（Everything 宏的最小集）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    None,
+    Ext,
+    /// 强制只匹配文件名（跳过「含 / 就当路径」的推断）
+    Name,
+    /// 强制匹配完整路径
+    Path,
+}
+
+/// 识别 `ext:` / `name:` / `path:` 前缀（仅限未加引号的词）。
+/// 只认这三个已知前缀：`C:\x`、`C:/x` 这类盘符路径不会被误判成字段。
+fn split_field(text: &str) -> (Field, &str) {
+    if let Some(rest) = text.strip_prefix("ext:") {
+        (Field::Ext, rest)
+    } else if let Some(rest) = text.strip_prefix("name:") {
+        (Field::Name, rest)
+    } else if let Some(rest) = text.strip_prefix("path:") {
+        (Field::Path, rest)
+    } else {
+        (Field::None, text)
+    }
 }
 
 impl Query {
@@ -52,9 +79,34 @@ impl Query {
                 negatives: Vec::new(),
             };
             for RawToken { neg, text, quoted } in tokens {
-                // 含任一种分隔符就视为路径项；统一成正斜杠，与调用方传入的 path 对齐
-                let is_path = text.contains('/') || text.contains('\\');
-                let text = if is_path { text.replace('\\', "/") } else { text };
+                // 引号内一律按字面量：`"ext:rs"` 找的就是带 ext: 前缀的名字
+                let (field, body) = if quoted {
+                    (Field::None, text.as_str())
+                } else {
+                    split_field(&text)
+                };
+                // `ext:rs,toml`：按扩展名过滤（不含点、大小写不敏感）
+                if field == Field::Ext {
+                    if let Some(term) = make_ext_term(body) {
+                        if neg {
+                            group.negatives.push(term);
+                        } else {
+                            group.positives.push(term);
+                        }
+                        continue;
+                    }
+                    // `ext:` 后面为空：当成被忽略的算子
+                    continue;
+                }
+                // 含任一种分隔符就视为路径项；name:/path: 前缀可强制覆盖。
+                let force_path = match field {
+                    Field::Name => Some(false),
+                    Field::Path => Some(true),
+                    _ => None,
+                };
+                let is_path = force_path
+                    .unwrap_or_else(|| body.contains('/') || body.contains('\\'));
+                let text = if is_path { body.replace('\\', "/") } else { body.to_string() };
                 // 引号内的内容一律按字面量处理：`"*.txt"` 找的就是带星号的文件名
                 let wildcard = !quoted && (text.contains('*') || text.contains('?'));
                 let term = make_term(text, wildcard, is_path, case_sensitive);
@@ -165,6 +217,14 @@ impl Term {
                 };
                 re.is_match(hay)
             }
+            Term::Ext(exts) => {
+                // 扩展名一律大小写不敏感（Windows 语义），与整体 case_sensitive 无关
+                let Some((_, ext)) = ctx.name.rsplit_once('.') else {
+                    return false;
+                };
+                let ext = ext.to_ascii_lowercase();
+                exts.iter().any(|e| e == &ext)
+            }
         }
     }
 }
@@ -209,8 +269,7 @@ fn contains_ci(hay: &str, needle_lower: &str) -> bool {
     }
 }
 
-fn make_term(text: String, wildcard: bool, path: bool, case_sensitive: bool) -> Term {
-    if wildcard {
+fn make_term(text: String, wildcard: bool, path: bool, case_sensitive: bool) -> Term {    if wildcard {
         if let Some(re) = build_wildcard(&text, !case_sensitive) {
             return Term::Pattern { re, path };
         }
@@ -228,9 +287,24 @@ fn make_term(text: String, wildcard: bool, path: bool, case_sensitive: bool) -> 
     }
 }
 
+/// `ext:rs,toml` → 扩展名过滤项。空值（`ext:`）返回 None（当成被忽略的算子）。
+/// 值里允许带前导点（`.rs`），分隔符支持逗号和分号。
+fn make_ext_term(body: &str) -> Option<Term> {
+    let mut exts: Vec<String> = body
+        .split([',', ';'])
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if exts.is_empty() {
+        return None;
+    }
+    exts.sort_unstable();
+    exts.dedup();
+    Some(Term::Ext(exts))
+}
+
 /// 通配符 → 锚定正则。`*`/`?` 用 `[^/]` 系字符类，保证不跨越路径分隔符。
-fn build_wildcard(pattern: &str, insensitive: bool) -> Option<Regex> {
-    let mut re = String::with_capacity(pattern.len() + 8);
+fn build_wildcard(pattern: &str, insensitive: bool) -> Option<Regex> {    let mut re = String::with_capacity(pattern.len() + 8);
     re.push('^');
     for ch in pattern.chars() {
         match ch {
@@ -567,6 +641,55 @@ mod tests {
         assert!(query.matches("bar", ""));
         assert!(!query.matches("baz", ""));
         assert_eq!(q("| foo |").as_simple_literal(), Some("foo".to_string()));
+    }
+
+    /// `ext:` 宏：按扩展名过滤（不含点、大小写不敏感、可逗号并列）。
+    #[test]
+    fn ext_field_filters_by_extension() {
+        let query = q("ext:rs");
+        assert!(query.matches("main.rs", ""));
+        assert!(query.matches("MAIN.RS", ""), "扩展名过滤应大小写不敏感");
+        assert!(!query.matches("main.txt", ""));
+        assert!(!query.matches("noext", ""), "没有扩展名不应命中");
+        // 多扩展名 + 前导点容错
+        let query = q("ext:.rs,toml");
+        assert!(query.matches("a.rs", ""));
+        assert!(query.matches("a.toml", ""));
+        assert!(!query.matches("a.md", ""));
+        // 与其他条件组合：文件名含 foo 且扩展名 rs
+        let query = q("foo ext:rs");
+        assert!(query.matches("foo.rs", ""));
+        assert!(!query.matches("foo.md", ""));
+        assert!(!query.matches("bar.rs", ""));
+        // 取反
+        let query = q("ext:log !tmp");
+        assert!(query.matches("app.log", ""));
+        assert!(!query.matches("tmp.log", ""));
+        // `ext:` 空值当成被忽略的算子
+        assert_eq!(q("foo ext:").as_simple_literal(), Some("foo".to_string()));
+        // as_simple_literal 不降级扩展名过滤
+        assert_eq!(q("ext:rs").as_simple_literal(), None);
+    }
+
+    /// `name:` / `path:` 宏：强制匹配文件名或完整路径。
+    #[test]
+    fn name_and_path_field_prefixes() {
+        let name_forced = q("name:docs");
+        assert!(name_forced.matches("docs", "D:/x/other/docs2? no"));
+        assert!(!name_forced.matches("other.txt", "D:/docs/other.txt"));
+
+        let path_forced = q("path:docs/report");
+        assert!(path_forced.matches("report.md", "D:/x/docs/report.md"));
+        assert!(!path_forced.matches("docs_report", "D:/x/docs_report"));
+
+        // 盘符路径不能被误判成字段
+        let drive = q("C:/x/y");
+        assert!(drive.matches("y", "C:/x/y"));
+
+        // 引号里不当字段解析
+        let quoted = q("\"ext:rs\"");
+        assert!(quoted.matches("ext:rs", ""));
+        assert!(!quoted.matches("a.rs", ""));
     }
 }
 

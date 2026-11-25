@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.12.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.13.0-brightgreen)
 
 ---
 
@@ -350,10 +350,16 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   **`*` / `?`** 通配符（整串锚定、不跨 `/`）：`*.toml`、`report?.docx`。
 - 无通配符的词是**子串匹配**（大小写默认不敏感）；含 `/` 或 `\` 的词匹配**完整路径**
   （`src/main.rs`）。
-- 简单字面量（单组、单正项、无通配/路径）自动退化成单正则，仍走索引的字面量快路径；
+- **字段宏**（v5.13.0）：
+  - `ext:rs` / `ext:rs,toml` —— 按扩展名过滤（不含点、大小写不敏感、逗号并列；
+    可与其他条件组合，如 `foo ext:rs`、`ext:log !tmp`）；
+  - `name:docs` —— 强制只匹配文件名（不因含 `/` 被当成路径）；
+  - `path:docs/report` —— 强制匹配完整路径。
+  - `C:\x`、`C:/x` 这类盘符路径不会被误判成字段；引号里的 `"ext:rs"` 按字面量处理。
+- 简单字面量（单组、单正项、无通配/路径/字段宏）自动退化成单正则，仍走索引的字面量快路径；
   其余组合走通用匹配器，索引扫描 / 日志回放 / 遍历三处共用同一份判定。
-- 单测 16 项（引号、未闭合引号、通配符锚定/不跨分隔符、OR、否定、路径词、大小写、
-  as_simple_literal 降级规则、孤立算子容错等）。
+- 单测 18 项（引号、未闭合引号、通配符锚定/不跨分隔符、OR、否定、路径词、大小写、
+  字段宏、as_simple_literal 降级规则、孤立算子容错等）。
 
 
 ### 变更日志（v5.0.0）
