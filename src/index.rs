@@ -1863,6 +1863,9 @@ pub fn start_watchers() {
 const JOURNAL_SLACK_SECS: u64 = 120;
 /// 日志体积上限：超了就丢掉重来（下次退回全量扫描），别无限长
 const JOURNAL_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// 超过这个体积就做一次「去重压缩」：快速刷新每 ~2s 追加一批，不压缩的话
+/// 系统一忙日志几分钟就涨到 MB 级，8MB 硬上限很快被顶到、回放失效。
+const JOURNAL_COMPACT_BYTES: u64 = 1024 * 1024;
 const JOURNAL_HEADER: &str = "#rust-seek-journal v1";
 
 fn journal_path() -> Option<PathBuf> {
@@ -1909,6 +1912,13 @@ fn journal_append(cache_unix: u64, dirs: &[String]) {
         NEED_FULL_SCAN.store(true, Ordering::Relaxed);
         return;
     }
+    // 体积控制：快速刷新每 ~2s 追加一批，系统一忙日志会以分钟级涨到 MB。
+    // 超过阈值就压缩成「头 + 去重排序后的目录」（journal 只关心「哪些目录变过」，
+    // 重复行没有意义）。压缩后体积由「自上次发布以来变过的目录数」决定，与时间无关。
+    if std::fs::metadata(&path).map_or(false, |m| m.len() > JOURNAL_COMPACT_BYTES) {
+        compact_journal_at(&path, cache_unix, dirs);
+        return;
+    }
     let mut batch = String::with_capacity(dirs.len() * 48);
     for d in dirs {
         batch.push_str(d);
@@ -1917,6 +1927,31 @@ fn journal_append(cache_unix: u64, dirs: &[String]) {
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&path) {
         let _ = f.write_all(batch.as_bytes());
+    }
+}
+
+/// 把日志压缩成「头部 + 去重排序的目录列表」，并把本次新脏目录并进去。
+/// 必须是 `JOURNAL_LOCK` 持有时调用（与 append/发布重置串行）。
+fn compact_journal_at(path: &Path, cache_unix: u64, new_dirs: &[String]) {
+    let mut all: Vec<String> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let mut lines = text.lines();
+        let header = format!("{JOURNAL_HEADER} {cache_unix}");
+        if lines.next().map(|h| h == header).unwrap_or(false) {
+            all.extend(lines.filter(|l| !l.is_empty()).map(str::to_string));
+        }
+    }
+    all.extend(new_dirs.iter().filter(|d| !d.is_empty()).cloned());
+    all.sort_unstable();
+    all.dedup();
+    let mut body = format!("{JOURNAL_HEADER} {cache_unix}\n");
+    for d in &all {
+        body.push_str(d);
+        body.push('\n');
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -5024,6 +5059,25 @@ mod tests {
         assert!(!hits[0].is_dir);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 日志压缩：去重 + 排序 + 保留头部；本次新脏目录要并进去。
+    #[test]
+    fn journal_compaction_dedups_and_sorts() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-jcompact-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 42\nF:/b\nF:/a\nF:/b\n")).unwrap();
+        compact_journal_at(&path, 42, &["F:/c".to_string(), "F:/a".to_string()]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next().unwrap(), format!("{JOURNAL_HEADER} 42"));
+        assert_eq!(lines.collect::<Vec<_>>(), vec!["F:/a", "F:/b", "F:/c"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 卷根键识别：盘根直接增删要特殊处理（增量刷新不能递归整盘；日志回放可以列直接子项）。
