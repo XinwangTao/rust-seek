@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.10.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.11.0-brightgreen)
 
 ---
 
@@ -328,6 +328,15 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   （café 之类）不再整类 0 命中。
 - **MCP 服务端健壮性**：stdin 出现非法 UTF-8 时按字节读 + lossy 解码，不再**静默退出**
   （PowerShell 管道按控制台代码页写就会踩到）；支持 JSON-RPC 批量数组请求。
+
+### 多选与导出（v5.11.0）
+
+- **多选**（Everything 式）：`Ctrl+点击` 切换选中、`Shift+点击` 从锚点选区间、
+  `Ctrl+A` 全选可见结果、`Ctrl+C` 复制选中路径；选中行高亮，工具栏显示「已选 N 条」。
+- **导出**：工具栏 / 右键菜单可导出选中结果（无选中时导出全部显示结果）为
+  **CSV / TSV / JSON**（按保存文件名的扩展名决定），CSV 字段做标准转义。
+- **排序方向**：排序按钮旁新增「↑ 升序 / ↓ 降序」切换（路径默认升序，
+  时间/大小默认降序），方向写进 prefs 持久化。
 
 
 ### 变更日志（v5.0.0）

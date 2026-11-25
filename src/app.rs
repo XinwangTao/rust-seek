@@ -217,6 +217,9 @@ struct Prefs {
     /// 结果排序方式
     #[serde(default)]
     sort_key: SortKey,
+    /// 排序方向：None = 各键的自然方向（路径升序 / 时间·大小降序）；Some(true)=升序
+    #[serde(default)]
+    sort_asc: Option<bool>,
     /// 后缀筛选（逗号分隔，如 "rs,toml"）
     #[serde(default)]
     ext_filter: String,
@@ -294,7 +297,13 @@ pub struct App {
     // —— 搜索增强 ——
     sort: SortKey,              // 当前排序
     ext_filter: String,         // 后缀筛选输入框内容
-    selected_path: Option<String>, // 键盘导航选中的结果
+    selected_path: Option<String>, // 键盘导航选中 / 最后点选的那条
+    /// 多选集合（Ctrl 点选切换、Shift 点选区间）；普通点击仍是「打开」
+    selected_paths: HashSet<String>,
+    /// Shift 区间选择的锚点
+    select_anchor: Option<String>,
+    /// 排序方向：None = 自然方向；Some(true) = 升序
+    sort_asc: Option<bool>,
     live_typed: String,         // 实时搜索已触发的关键词
     live_prev: String,          // 上一帧的关键词（检测新输入）
     live_edit: Instant,         // 最近一次输入时间（防抖）
@@ -332,6 +341,7 @@ impl App {
     pub fn new(start_hidden: bool) -> Self {
         let prefs = Prefs::load();
         let prefs_sort_key = prefs.sort_key;
+        let prefs_sort_asc = prefs.sort_asc;
         let prefs_ext = prefs.ext_filter.clone();
         let cwd = if prefs.last_path.is_empty() {
             std::env::current_dir().unwrap_or_default()
@@ -423,6 +433,9 @@ impl App {
             sort: prefs_sort_key,
             ext_filter: prefs_ext,
             selected_path: None,
+            selected_paths: HashSet::new(),
+            select_anchor: None,
+            sort_asc: prefs_sort_asc,
             live_typed: String::new(),
             live_prev: String::new(),
             live_edit: Instant::now(),
@@ -472,19 +485,140 @@ impl App {
         }
     }
 
-    /// 按当前排序方式重排结果
+    /// 按当前排序方式重排结果。
+    ///
+    /// 自然方向：路径升序 / 修改时间与大小降序（沿用旧行为）；用户点箭头后
+    /// `sort_asc` 变成 Option<bool> 的显式方向。
     fn sort_results(&mut self) {
+        let asc = self.sort_asc.unwrap_or(self.sort == SortKey::Path);
         match self.sort {
-            SortKey::Path => self.results.sort_unstable_by(|a, b| a.path.cmp(&b.path)),
+            SortKey::Path => self.results.sort_unstable_by(|a, b| {
+                if asc { a.path.cmp(&b.path) } else { b.path.cmp(&a.path) }
+            }),
             SortKey::Modified => self.results.sort_unstable_by(|a, b| {
-                b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path))
+                let primary = if asc {
+                    a.modified.cmp(&b.modified)
+                } else {
+                    b.modified.cmp(&a.modified)
+                };
+                primary.then_with(|| a.path.cmp(&b.path))
             }),
             SortKey::Size => self.results.sort_unstable_by(|a, b| {
-                b.file_size.cmp(&a.file_size).then_with(|| a.path.cmp(&b.path))
+                let primary = if asc {
+                    a.file_size.cmp(&b.file_size)
+                } else {
+                    b.file_size.cmp(&a.file_size)
+                };
+                primary.then_with(|| a.path.cmp(&b.path))
             }),
         }
     }
 
+    /// 当前排序键的自然方向（用于箭头显示）
+    fn sort_is_asc(&self) -> bool {
+        self.sort_asc.unwrap_or(self.sort == SortKey::Path)
+    }
+
+    /// 多选：Ctrl/Shift 点选后「选中集合」里的路径（按结果顺序）。
+    fn selected_ordered(&self) -> Vec<&SearchResult> {
+        self.results
+            .iter()
+            .filter(|r| self.selected_paths.contains(&r.path))
+            .collect()
+    }
+
+    /// 把多选路径按行拼接（复制到剪贴板用）。
+    fn selected_paths_text(&self) -> String {
+        self.selected_ordered()
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 导出选中结果（无选中时导出全部可见结果）。按扩展名决定 CSV/TSV/JSON。
+    fn export_results(&mut self) {
+        let rows: Vec<(String, u64, Option<String>)> = if self.selected_paths.is_empty() {
+            self.results
+                .iter()
+                .map(|r| (r.path.clone(), r.file_size, r.modified.map(fmt_time)))
+                .collect()
+        } else {
+            self.selected_ordered()
+                .iter()
+                .map(|r| (r.path.clone(), r.file_size, r.modified.map(fmt_time)))
+                .collect()
+        };
+        if rows.is_empty() {
+            self.status = "没有可导出的结果".to_string();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .add_filter("TSV", &["tsv"])
+            .add_filter("JSON", &["json"])
+            .set_file_name("rust-seek-results.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("csv")
+            .to_ascii_lowercase();
+        let body = match ext.as_str() {
+            "json" => {
+                let mut out = String::from("[\n");
+                for (i, (p, size, mtime)) in rows.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&format!(
+                        "  {{\"path\": {}, \"size\": {}, \"modified\": {}}}",
+                        json_string(p),
+                        size,
+                        mtime.as_deref().map(json_string).unwrap_or_else(|| "null".to_string())
+                    ));
+                }
+                out.push_str("\n]\n");
+                out
+            }
+            "tsv" => {
+                let mut out = String::from("path\tsize\tmodified\n");
+                for (p, size, mtime) in &rows {
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\n",
+                        p.replace('\t', " "),
+                        size,
+                        mtime.clone().unwrap_or_default()
+                    ));
+                }
+                out
+            }
+            _ => {
+                let mut out = String::from("path,size,modified\n");
+                for (p, size, mtime) in &rows {
+                    out.push_str(&format!(
+                        "{},{},{}\n",
+                        csv_escape(p),
+                        size,
+                        csv_escape(mtime.as_deref().unwrap_or(""))
+                    ));
+                }
+                out
+            }
+        };
+        match std::fs::write(&path, body) {
+            Ok(()) => {
+                self.status = format!("已导出 {} 条结果 → {}", rows.len(), path.display());
+            }
+            Err(e) => self.status = format!("导出失败: {e}"),
+        }
+    }
+
+    /// 按当前排序方式重排结果
+    /// （实现见上方 `fn sort_results`：自然方向 + Option<bool> 显式方向）
     /// 解析后缀筛选输入（"rs, toml" → ["rs", "toml"]）
     fn ext_list(&self) -> Vec<String> {
         self.ext_filter
@@ -1214,6 +1348,8 @@ impl App {
         self.expanded.clear();
         self.live_count = 0;
         self.live_matches = 0;
+        self.selected_paths.clear();
+        self.select_anchor = None;
     }
 
     fn cancel_search(&mut self) {
@@ -1309,6 +1445,12 @@ impl eframe::App for App {
                             self.pending_clear = false;
                         }
                         self.sort_results();
+                        // 结果集变了：剔掉已不存在的选中项（否则「已选 N」会虚高）
+                        if !self.selected_paths.is_empty() {
+                            let existing: std::collections::HashSet<&str> =
+                                self.results.iter().map(|r| r.path.as_str()).collect();
+                            self.selected_paths.retain(|p| existing.contains(p.as_str()));
+                        }
                         self.total_matches = self.live_matches; // already incremental
                         self.status = if self.results.is_empty() {
                             format!("未找到结果（{}ms，扫描 {} 项）· 范围 {}", ms, visited, scope)
@@ -1465,7 +1607,44 @@ impl eframe::App for App {
                 (None, true) => 0,
                 (None, false) => visible.len() - 1,
             };
-            self.selected_path = Some(self.results[visible[next]].path.clone());
+            let path = self.results[visible[next]].path.clone();
+            // 键盘移动 = 单选（清掉多选集合）
+            self.selected_paths.clear();
+            self.selected_paths.insert(path.clone());
+            self.select_anchor = Some(path.clone());
+            self.selected_path = Some(path);
+        }
+        // Ctrl+A 全选可见结果；Ctrl+C 复制选中（无选中则复制全部可见）
+        let (select_all, copy_sel) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::A) && (i.modifiers.ctrl || i.modifiers.command),
+                i.key_pressed(egui::Key::C) && (i.modifiers.ctrl || i.modifiers.command),
+            )
+        });
+        if select_all && !visible.is_empty() {
+            self.selected_paths = visible
+                .iter()
+                .map(|&i| self.results[i].path.clone())
+                .collect();
+            self.select_anchor = visible
+                .first()
+                .map(|&i| self.results[i].path.clone());
+            self.status = format!("已选中 {} 条（Ctrl+C 复制路径）", self.selected_paths.len());
+        }
+        if copy_sel {
+            let text = if self.selected_paths.is_empty() {
+                visible
+                    .iter()
+                    .map(|&i| self.results[i].path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                self.selected_paths_text()
+            };
+            if !text.is_empty() {
+                ctx.copy_text(text);
+                self.status = "已复制路径到剪贴板".to_string();
+            }
         }
         if enter && !self.searching {
             if self.results.is_empty() || visible.is_empty() {
@@ -1761,6 +1940,21 @@ impl eframe::App for App {
                         let all = self.results.iter().map(|r| r.path.as_str()).collect::<Vec<_>>().join("\n");
                         ctx.copy_text(all);
                     }
+                    let sel_n = self.selected_paths.len();
+                    if sel_n > 0 {
+                        ui.label(RichText::new(format!("✅ 已选 {sel_n} 条")).color(Color32::from_rgb(120, 200, 255)).small());
+                        if ui.small_button("📋 复制选中").clicked() {
+                            ctx.copy_text(self.selected_paths_text());
+                            self.status = format!("已复制 {sel_n} 条路径");
+                        }
+                        if ui.small_button("📤 导出选中…").clicked() {
+                            self.export_results();
+                        }
+                        if ui.small_button("✕ 清除选择").clicked() {
+                            self.selected_paths.clear();
+                            self.select_anchor = None;
+                        }
+                    }
                     if self.result_capped {
                         ui.label(RichText::new(format!("⚠ 结果已截断至 {} 条", MAX_RESULTS)).color(Color32::YELLOW).small());
                     }
@@ -1782,7 +1976,7 @@ impl eframe::App for App {
                     ui.label(RichText::new("排序:").small());
                     for k in SortKey::ALL {
                         if ui.selectable_label(self.sort == k, k.label())
-                            .on_hover_text(if k == SortKey::Modified { "最新修改在前" } else if k == SortKey::Size { "最大在前" } else { "按路径" })
+                            .on_hover_text(if k == SortKey::Modified { "按修改时间" } else if k == SortKey::Size { "按文件大小" } else { "按路径" })
                             .clicked()
                         {
                             self.sort = k;
@@ -1791,19 +1985,36 @@ impl eframe::App for App {
                             self.save_prefs();
                         }
                     }
+                    // 升 / 降序切换（Everything 式点列头，这里用一个小箭头）
+                    let asc = self.sort_is_asc();
+                    if ui
+                        .small_button(if asc { "↑ 升序" } else { "↓ 降序" })
+                        .on_hover_text("切换排序方向")
+                        .clicked()
+                    {
+                        self.sort_asc = Some(!asc);
+                        self.prefs.sort_asc = self.sort_asc;
+                        self.sort_results();
+                        self.save_prefs();
+                    }
                 });
                 ui.separator();
             }
 
             let mut toggle_collapse: Option<String> = None;
             let mut toggle_expand: Option<String> = None;
+            let mut select_toggle: Option<String> = None;
+            let mut select_range: Option<String> = None;
+            let mut copy_selection = false;
+            let mut export_selection = false;
 
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (idx, result) in self.results.iter().enumerate() {
                     if !vis_flags[idx] {
                         continue;
                     }
-                    let is_selected = self.selected_path.as_deref() == Some(result.path.as_str());
+                    let is_selected = self.selected_paths.contains(result.path.as_str())
+                        || self.selected_path.as_deref() == Some(result.path.as_str());
                     let is_collapsed = self.collapsed.contains(&result.path);
                     let is_expanded = self.expanded.contains(&result.path);
                     let shown = if self.mode == SearchMode::Text && !is_collapsed {
@@ -1817,6 +2028,10 @@ impl eframe::App for App {
                     match render_result(ui, result, self.mode, is_collapsed, shown, has_more, ctx, is_selected) {
                         RowAction::ToggleCollapse(p) => toggle_collapse = Some(p),
                         RowAction::ToggleExpand(p)   => toggle_expand = Some(p),
+                        RowAction::SelectToggle(p)   => select_toggle = Some(p),
+                        RowAction::SelectRange(p)    => select_range = Some(p),
+                        RowAction::CopySelection     => copy_selection = true,
+                        RowAction::ExportSelection   => export_selection = true,
                         RowAction::None => {}
                     }
                 }
@@ -1827,6 +2042,43 @@ impl eframe::App for App {
             }
             if let Some(p) = toggle_expand {
                 self.expanded.insert(p);
+            }
+            if let Some(p) = select_toggle {
+                if !self.selected_paths.remove(&p) {
+                    self.selected_paths.insert(p.clone());
+                }
+                self.selected_path = Some(p.clone());
+                self.select_anchor = Some(p);
+                self.status = format!("已选中 {} 条", self.selected_paths.len());
+            }
+            if let Some(p) = select_range {
+                // 从锚点到当前行的区间（按可见顺序）
+                let anchor = self.select_anchor.clone().unwrap_or_else(|| p.clone());
+                let pos = |path: &str| visible.iter().position(|&i| self.results[i].path == path);
+                if let (Some(a), Some(b)) = (pos(&anchor), pos(&p)) {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    self.selected_paths.clear();
+                    for &i in &visible[lo..=hi] {
+                        self.selected_paths.insert(self.results[i].path.clone());
+                    }
+                    self.selected_path = Some(p.clone());
+                    self.select_anchor = Some(anchor);
+                    self.status = format!("已选中 {} 条（Shift 区间）", self.selected_paths.len());
+                }
+            }
+            if copy_selection {
+                let text = if self.selected_paths.is_empty() {
+                    String::new()
+                } else {
+                    self.selected_paths_text()
+                };
+                if !text.is_empty() {
+                    ctx.copy_text(text);
+                    self.status = format!("已复制 {} 条路径", self.selected_paths.len());
+                }
+            }
+            if export_selection {
+                self.export_results();
             }
         });
 
@@ -2009,7 +2261,19 @@ impl App {
     }
 }
 
-enum RowAction { None, ToggleCollapse(String), ToggleExpand(String) }
+enum RowAction {
+    None,
+    ToggleCollapse(String),
+    ToggleExpand(String),
+    /// Ctrl+点击：切换多选
+    SelectToggle(String),
+    /// Shift+点击：从锚点到该行区间选择
+    SelectRange(String),
+    /// 复制所有选中路径
+    CopySelection,
+    /// 导出选中结果
+    ExportSelection,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_result(
@@ -2066,7 +2330,17 @@ fn render_result(
             l
         };
 
-        if link.clicked() { let _ = open::that(&result.win_path); }
+        if link.clicked() {
+            // 普通点击打开；Ctrl 点选切换；Shift 点选区间（Everything 式多选）
+            let mods = ui.input(|i| i.modifiers);
+            if mods.ctrl || mods.command {
+                action = RowAction::SelectToggle(result.path.clone());
+            } else if mods.shift {
+                action = RowAction::SelectRange(result.path.clone());
+            } else {
+                let _ = open::that(&result.win_path);
+            }
+        }
 
         // Filename mode: inline highlight
         if mode == SearchMode::Filename {
@@ -2090,6 +2364,19 @@ fn render_result(
             if ui.button("📋  复制文件夹路径").clicked() {
                 let p = result.path.rsplit_once('/').map(|(p,_)| p).unwrap_or("").to_string();
                 ctx.copy_text(p); ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("✅  选中 / 取消选中（Ctrl+点击）").clicked() {
+                action = RowAction::SelectToggle(result.path.clone());
+                ui.close_menu();
+            }
+            if ui.button("📋  复制选中路径").clicked() {
+                action = RowAction::CopySelection;
+                ui.close_menu();
+            }
+            if ui.button("📤  导出选中结果…").clicked() {
+                action = RowAction::ExportSelection;
+                ui.close_menu();
             }
         });
     });
@@ -2217,6 +2504,34 @@ fn fmt_time(t: std::time::SystemTime) -> String {
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
+/// CSV 字段转义：含逗号 / 引号 / 换行时用双引号包起来，内部引号翻倍。
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// JSON 字符串转义（导出结果用；不引 serde 以免把 Value 生命周期搞复杂）。
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// 剪切板条目的相对时间（今天只显示时分，跨天带日期）
 fn fmt_time_short(unix: i64) -> String {
     let Some(dt) = chrono::DateTime::from_timestamp(unix, 0) else {
@@ -2260,6 +2575,27 @@ mod explorer_reveal_tests {
         let cmd = super::explorer_reveal_command("D:/a folder/report.md");
         let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["/select,", r"D:\a folder\report.md"]);
+    }
+
+    /// 导出 CSV 的转义：逗号/引号/换行必须被包起来，否则 Excel/脚本解析错列。
+    #[test]
+    fn csv_escape_quotes_special_fields() {
+        assert_eq!(super::csv_escape("a/b/c.txt"), "a/b/c.txt");
+        assert_eq!(super::csv_escape("D:/a,b.txt"), "\"D:/a,b.txt\"");
+        assert_eq!(super::csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(super::csv_escape("line\nbreak"), "\"line\nbreak\"");
+    }
+
+    /// 导出 JSON 的字符串转义：路径里的反斜杠/引号必须转义成合法 JSON。
+    #[test]
+    fn json_string_escapes_path_bytes() {
+        assert_eq!(super::json_string("D:/a.txt"), "\"D:/a.txt\"");
+        assert_eq!(super::json_string(r"D:\a\b"), "\"D:\\\\a\\\\b\"");
+        assert_eq!(super::json_string("say \"hi\""), "\"say \\\"hi\\\"\"");
+        // 输出必须能被 serde_json 解析回原字符串
+        let s = super::json_string("中文 \"x\" \\ y");
+        let back: String = serde_json::from_str(&s).expect("合法 JSON");
+        assert_eq!(back, "中文 \"x\" \\ y");
     }
 }
 
