@@ -796,7 +796,7 @@ hot P95 **28.17 ms** / zero P95 **8.09 ms** / **load_ms 0.00 ms** / cli 163 ms �
 
 ## T1.2 二级预过滤
 
-- 状态：⏳ 待实施；**已完成代码复核，结论如下**
+- 状态：✅ **已实施并实测（2026-12-01，见 §18）**。下面保留改前的代码复核结论，便于对照。
 - 已存在的快路径（不要重复实现）：`ItemMatcher::fast_literal` + `scan_literal_chunk`（index.rs:598）——纯字面量、非路径匹配时，把 chunk 内名字拼成一块连续缓冲再全局子串扫描，已避开逐条正则。
 - 真实缺口：
   1. `exts` 过滤发生在**命中判定之后**（`match_item_with`，index.rs:793）：带后缀的查询仍要全表匹配名字。扩展名倒排（或首位字母/扩展名合并掩码）可把候选缩到 1/N。
@@ -804,7 +804,7 @@ hot P95 **28.17 ms** / zero P95 **8.09 ms** / **load_ms 0.00 ms** / cli 163 ms �
   3. 大小写不敏感字面量：`safe_literal` 对 `case_insensitive` 正则的处理需在实施前复核（`safe_literal` 单测 index.rs:4890 起）。
 - 设计：扩展名倒排（u32 posting，4 B/条，≤30 MB；超限降级 Top 200 扩展名）+ 对 `exts` 非空查询先求并集区间；字面量快路径扩展为「子串定位 → 二分取条目」时再评估是否值得（当前 chunk 拼接已足够）。
 - 验收：`exts` 查询扫描条目数下降 ≥ 80%（`stats.last_scanned` 对照）；结果与遍历一致；内存增量 ≤ 30 MB。
-- 实测：⬜
+- 实测：**扫描条目 −98.9%（40,626 / 3,623,633）、热查询 P50 −66%～−94%、倒排构建 40–66 ms / 9.4 MB**，详见 §18。
 
 ## 写者常驻开销（Lead 实测，2026-11-30 10:34）
 
@@ -819,7 +819,7 @@ hot P95 **28.17 ms** / zero P95 **8.09 ms** / **load_ms 0.00 ms** / cli 163 ms �
 2. ✅ T1.5 600 万合成基准（查询侧门槛 PASS）
 3. T1.3 盘根对账（两处 `NEED_FULL_SCAN` 同改）
 4. ✅ T1.1a 发布增量段（写盘放大，P0）→ ✅ T1.1b 刷新 Delta 化 + 事件合并去抖（刷新 P95 = 1.04 ms @2.9M 合成）→ ⏳ T1.1c compaction（v8 格式/旧格式只读兼容已由 T1.1g 落地，见 §14）
-5. T1.2 扩展名倒排（查询已达标，降为 P1）
+5. ✅ T1.2 扩展名倒排（A 部分已实施并实测，见 §18；B 位掩码按收益分析未做）
 6. M2 前置：写者常驻 CPU 归因（当前 110–125% 单核，主线程隐藏态自旋 97.5% 归 M4 T4.1）
 
 
@@ -990,3 +990,77 @@ cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11h
 产物：`target/verify-t11h*`（构建目录）、`target/t11h-cache/base-v7.bin`（pristine 夹具）、`target/t11h-iso/<tag>`（隔离 LOCALAPPDATA + 写者日志/采样）、`target/t11h-tools/`（measure/analyze/churn/sample_pair 脚本）。用户实例与真实缓存目录全程未动；isolated 写者只按 `writer.pid` 精确停止。
 
 
+
+## 18. T1.2 扩展名倒排实施与实测（2026-12-01 02:1x–02:4x，工作树未提交）
+
+- 状态：**A 部分（扩展名倒排）已实现并实测，验收目标全部达成**；B 部分（8-bit 字符类位掩码）**未实施**，理由见 18.5。只改 `src/index.rs` + 本文档；未 commit、未改 MCP/GUI/QoS/CLI/Cargo，**缓存格式 v8 / MAGIC 不变**；用户实例与真实缓存目录全程只读（实测用真实缓存的**只读副本**），实机探针全程不写缓存目录。
+- 一句话结论：**同一份真实缓存（3,623,633 条目 / 3,019,439 文件），`exts:["rs"]` 查询扫描条目数 3,623,633 → 40,626（−98.9%），热查询 P50 由 22.8–58.6 ms 降到 1.4–19.9 ms（−66%～−94%），倒排首次构建 40–66 ms / 9.4 MB；「走倒排」与「强制全表」的命中集合逐条一致。**
+
+### 18.1 改动（全部在 `src/index.rs`）
+
+1. `Index.ext_index: OnceLock<ExtIndex>`：惰性构建，**只有首次带 exts 的查询**才建（exts 为空连槽都不碰）。`OnceLock` 保证并发首查只构建一次（后到线程阻塞在同一把初始化锁上）。
+2. 倒排结构 `ExtIndex { map: HashMap<u64 /*FNV-1a(小写 ext)*/, Vec<u32> /*条目下标升序*/>, partial, postings, build_us }`：只收**文件**条目，目录不进倒排（目录本来就不参与 exts 语义）。用哈希做键而不是 `String`：碰撞只会多给候选——命中判定里仍按 `ext_matches` 复核，所以多给安全；而「同一个 ext 必然同一哈希」保证不会漏。`ext_of_name` 与 `ext_matches` 共用同一处「什么算扩展名」判断，两条路径同源。
+3. 并行构建：按条目区间切块、每线程建本地 map，归并严格按块序拼接（posting 仍升序）。362 万条单线程一遍约 100 ms（热页），并行后 40–66 ms。
+4. 内存上限 24 MB（postings 的 u32 字节数）：超限降级为「只建出现次数 ≥50 的扩展名，按次数降序装到预算内」，`stats.ext_index="partial"`；降级模式下**查不到某个 ext ⇒ 整个查询回退全表扫描**（正确性优先）。非降级模式查不到某 ext = 索引里没有这种文件，候选为空即可。
+5. 查询期 `plan_scan()` 产出扫描计划：exts 为空 / 降级回退 ⇒ 沿用 64K 条目区间块；exts 可覆盖 ⇒ 每个根区间与倒排 posting 求交、多 ext 求并集、按 8K 候选切块。worker 把候选块 gather 成临时条目表后，**原有「字面量连续扫描 / 逐条匹配」两条路径一行未改**地复用，`last_scanned` 口径不变（= 实际扫过的候选数）。
+6. `candidates()`（内容搜索候选，「整盘 + exts」是最常用路径）同样走倒排。
+7. 失效：条目表的结构性改动全部从 `Index::items_mut()` 走，在该处把 `ext_index` 换成新空槽 ⇒ 倒排下标永不指向错误条目（repack 只重排 blob 偏移、不动条目顺序，不需要失效）。
+8. `IndexStats` 新增 `ext_index`（`none`/`full`/`partial`）、`ext_index_ms`、`ext_index_postings`，JSON 与逐行输出同步；stats 只报告状态、不触发构建。
+
+### 18.2 单测与构建
+
+新增 **11 条单测 + 1 条 ignored 实机探针**：倒排构建（升序 / 大小写折叠 / 目录不进倒排）、多 ext 并集、目录排除、**倒排候选 vs 强制全表逐条一致**（5 模式 × 5 组 exts × 2 组根）、降级模式回退（未收录 ext ⇒ 全表 Range 任务）、exts 为空不构建（stats=`none`）、并发首建只做一次（8 线程，构建计数 +1）、`items_mut` 后失效并重建、`candidates` 与全表一致、10 万合成条目扫描量对照（15k .rs ⇒ 只扫 15k）、stats 字段与 JSON 输出。
+对照开关用**线程局部量**（`#[cfg(test)]`），不会把并行跑的其它用例一起改成全表。
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t12-dev
+# test result: ok. 361 passed; 0 failed; 23 ignored
+#   361 = 既有 350 + 新增 11；23 ignored = 既有 22 + 新增 1（实机探针）
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t12
+# Finished `release` profile [optimized]（只有 1 条既有的 unused_mut 警告）
+```
+
+### 18.3 实机实测（真实缓存只读副本，release 档）
+
+夹具：真实 `index-v1.bin` 590,684,768 B（复制到 `target/verify-t12-cache/` 后只读；真实缓存目录未改）；**3,623,633 条目 / 3,019,439 文件 / 604,194 目录**。倒排：6,013 个扩展名 / 2,452,829 postings（占文件 81.2%）/ 9.4 MB / `partial=false`。
+
+| 指标 | 带 `exts:["rs"]` | 全表（同 pattern，强制全表） | 变化 |
+|---|---|---|---|
+| 扫描条目数（`last_scanned`） | 40,626 | 3,623,633 | **−98.9%**（目标 ≥80%，PASS） |
+| 热查询 P50（pattern `main`，release，3 轮） | 1.4 / 1.7 / 19.9 ms | 22.8 / 28.6 / 58.6 ms | **−93.8% / −93.9% / −66.0%**（目标 ≥50%，最差轮也 PASS） |
+| 首查（含惰性构建） | 23.1 / 30.8 / 89.0 ms | — | 构建本身 **40.3 / 60.7 / 65.6 ms**（目标 <300 ms，PASS） |
+| 命中集合（pattern `main` + exts rs） | 174 条 | 174 条 | **逐条一致**（探针断言） |
+
+- P50 三轮差异来自同机其它 AI 任务的磁盘/CPU 噪声（同一轮「全表」基线也一起涨落），不是 T1.2 路径不稳定；扫描条目数是确定性口径。
+- 内存：postings 9.4 MB（u32 × 2.45M）+ 6,013 个 key 的 HashMap 开销 ≈ 10 MB，远低于 24 MB 上限，真实索引不触发降级。
+
+### 18.4 正确性语义（为什么不会假阴性）
+
+- 倒排只做**预过滤**：候选仍走原来的 `match_item_with` / `scan_literal_chunk`，其中 `ext_matches` 复核保留 ⇒ 多给候选安全、少给候选才致命；后者由「同一 ext 必然同哈希」+「降级模式下查不到就整查询回退全表」两条保证。
+- 目录条目从来不在带 exts 的结果里，倒排也不收目录 ⇒ 结果集不变；exts 为空时行为与 T1.2 之前一致（不构建倒排、切块规则相同）。
+- 只读读者（v8 mmap 零拷贝）路径同样适用：倒排建在 `&Index` 上，不需要 owned 转换；delta 覆盖层语义不变（base 候选仍经 `apply_overlay_to_query` 删墓碑/覆盖元数据，overlay 新增项仍走原 exts 过滤）。
+
+### 18.5 未做 / 未测（不粉饰）
+
+- **B（8-bit 字符类位掩码）未实施**：A 落地后带 exts 的候选只剩全表的 1.3%（40,626 / 3,623,633），位掩码只能在这 1.3% 里再省一次「首字符类判断」，收益上限很小；且它要额外维护 362 万字节的独立掩码并改匹配层。按任务约定「仅在探针证明 ≥30% 收益时才保留」，**未做专门探针就不引入代码**（不留无收益代码）。
+- **冷页缓存下的构建成本未单独复测**：首轮（冷页、单线程构建）实测构建 512 ms，其中绝大部分是首次 mmap 触页（590 MB blob 的页错误；任何一次全表扫描同样要付这笔钱）。并行化后热页构建 40–66 ms；本机无法在不扰动用户环境的前提下可靠清空 standby list（试过 8.5 GB 写读，未能有效驱逐该 590 MB 文件），因此**并行版的冷态数字未取得**。
+- 实机探针只覆盖 `exts:["rs"]` + 单一 pattern；多 ext / 多根组合的正确性由合成夹具 50 组对照覆盖（18.2），未在真实索引上做多组合扫荡。
+
+### 18.6 复现命令
+
+```
+# 单测（开发档）
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t12-dev
+# release 构建
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t12
+# 实机探针：先把真实缓存只读复制到 target（真实缓存目录保持只读）
+Copy-Item "$env:LOCALAPPDATA/rust-seek/index-v1.bin" target/verify-t12-cache/index-v1.bin
+$env:RUST_SEEK_T12_CACHE='F:/projects/rust-seek/target/verify-t12-cache/index-v1.bin'
+cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t12 live_t12_ext_index_real_cache -- --ignored --nocapture
+# -> ext index build: 40.3 ms, 6013 exts, 2452829 postings, 9.4 MB, partial=false
+# -> first exts query (incl. lazy build): 23.108ms, hits=174
+# -> scanned: with-exts=40626 full=3623633 (drop 98.9%)
+# -> P50: with-exts=1.4 ms full=22.8 ms (drop 93.8%)
+```
+
+产物：`target/verify-t12*`（构建目录）、`target/verify-t12-cache/index-v1.bin`（真实缓存只读副本）。用户实例与真实缓存目录全程未动。

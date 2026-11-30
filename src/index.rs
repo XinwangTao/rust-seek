@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// 条目上限默认值，防止在超大存储上把内存吃穿（800 万条 ≈ 600MB；每 100 万条约 75MB）。
@@ -312,6 +312,10 @@ struct Index {
     /// `built_unix` 仍是 base 快照时间（写者刷新会推进它，delta 不会），
     /// 直接拿它算年龄会让「base + 新鲜 delta」被误判成陈旧快照。
     fresh_unix: u64,
+    /// T1.2：扩展名倒排（首次带 exts 的查询才构建；目录条目不进倒排）。
+    /// 倒排存的是条目下标，条目表一改结构（增删/重排）下标就失效 ——
+    /// 所以 `items_mut()` 里把它换回新空槽，下次用时重建。
+    ext_index: OnceLock<ExtIndex>,
 }
 
 static INDEX: Mutex<Option<Box<Index>>> = Mutex::new(None);
@@ -715,6 +719,10 @@ impl Index {
 
     fn items_mut(&mut self) -> &mut Vec<Item> {
         self.ensure_owned();
+        // T1.2：倒排的 posting 是条目下标；条目表任何结构性改动（增删/重排/
+        // 整表替换）都必须让倒排重建。所有这类改动都从 items_mut() 走，集中
+        // 失效比在每个调用点手动标记可靠。
+        self.ext_index = OnceLock::new();
         match &mut self.payload {
             Payload::Owned { items, .. } => items,
             Payload::Mapped(_) => unreachable!(),
@@ -811,6 +819,103 @@ pub fn query(
     query_with(&RegexMatcher { re, match_path }, roots, exts, max, budget)
 }
 
+/// 一块待扫描的条目：连续区间，或倒排候选在 `picks` 里的下标窗口。
+/// T1.2 之后扫描计划有两种来源，worker 端对两者用同一套命中判定。
+#[derive(Clone, Copy)]
+enum ScanTask {
+    Range(usize, usize),
+    Picks { start: usize, len: usize },
+}
+
+/// 全表区间块：64K 条目一块（沿用 T1.2 之前的切法）。
+const SCAN_CHUNK: usize = 64 * 1024;
+/// 倒排候选块：候选通常只占全表几个百分点，块太大会让并行度不够。
+const PICK_CHUNK: usize = 8 * 1024;
+
+// 仅测试用：强制全表扫描，用来对照「倒排候选」与「全表」的命中集合。
+// 用线程局部量而不是全局 Atomic：plan_scan 在调用线程上跑，这样对照实验
+// 不会把并行跑的其它用例（同样走 plan_scan）一起改成全表。
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_FULL_SCAN: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+#[cfg(test)]
+fn force_full_scan() -> bool {
+    TEST_FORCE_FULL_SCAN.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn force_full_scan() -> bool {
+    false
+}
+
+/// T1.2：产出扫描计划（`tasks`）与倒排候选下标（`picks`）。
+///
+/// - `exts` 为空：全表区间切块，与 T1.2 之前完全一致，**不构建倒排**；
+/// - `exts` 非空且倒排覆盖全部所请求扩展名：每个根区间内求并集、按块切；
+/// - 降级模式（`partial`）下某个 ext 没被收录：整个查询回退全表扫描
+///   （正确性优先：宁可慢，也不能因为缺候选漏结果）；
+/// - 非降级模式下查不到的 ext 说明索引里根本没有这种文件（目录不进倒排，
+///   目录本来也不参与 exts 语义），它对候选集的贡献就是空，跳过即可。
+fn plan_scan(
+    index: &Index,
+    ranges: &[(usize, usize)],
+    exts: &HashSet<String>,
+    picks: &mut Vec<u32>,
+    tasks: &mut Vec<ScanTask>,
+) {
+    if !exts.is_empty() && !force_full_scan() {
+        let ix = ext_index_of(index);
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(exts.len());
+        let mut fallback = false;
+        for e in exts {
+            match ix.map.get(&ext_hash(e)) {
+                Some(v) => lists.push(&v[..]),
+                None if ix.partial => {
+                    fallback = true;
+                    break;
+                }
+                None => {} // 索引里没有这个扩展名：候选贡献为空
+            }
+        }
+        if !fallback {
+            for (lo, hi) in ranges {
+                let start = picks.len();
+                for list in &lists {
+                    // posting 升序 ⇒ 二分出落在 [lo,hi) 的窗口（根区间与倒排求交）
+                    let a = list.partition_point(|&p| (p as usize) < *lo);
+                    let b = list.partition_point(|&p| (p as usize) < *hi);
+                    picks.extend_from_slice(&list[a..b]);
+                }
+                // 多 ext 时段内升序、段间交错；排序只为让命中顺序稳定
+                // （结果正确性与顺序无关），单 ext 时是免费的。
+                if lists.len() > 1 {
+                    picks[start..].sort_unstable();
+                }
+                let mut s = start;
+                while s < picks.len() {
+                    let e = (s + PICK_CHUNK).min(picks.len());
+                    tasks.push(ScanTask::Picks { start: s, len: e - s });
+                    s = e;
+                }
+            }
+            return;
+        }
+    }
+    // 全表路径（含无 exts、降级回退）：按 64K 条目切块并行扫，块数远大于线程数，
+    // 天然负载均衡，也不用担心某个盘/某段路径特别慢把整体拖住。
+    for (lo, hi) in ranges {
+        let mut a = *lo;
+        while a < *hi {
+            let b = (a + SCAN_CHUNK).min(*hi);
+            tasks.push(ScanTask::Range(a, b));
+            a = b;
+        }
+    }
+}
+
 /// [`query`] 的通用版：接受任意 [`ItemMatcher`]（Everything 风格语法查询用）。
 pub fn query_with<M: ItemMatcher + ?Sized>(
     matcher: &M,
@@ -847,19 +952,11 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
         }
     }
 
-    // 全盘 618 万条目顺序扫一遍约 0.5s，是每次搜索的固定成本。
-    // 按 64k 条目切块并行扫：块数远大于线程数，天然负载均衡，
-    // 也不用担心某个盘/某段路径特别慢把整体拖住。
-    const CHUNK: usize = 64 * 1024;
-    let mut tasks: Vec<(usize, usize)> = Vec::new();
-    for (lo, hi) in &ranges {
-        let mut a = *lo;
-        while a < *hi {
-            let b = (a + CHUNK).min(*hi);
-            tasks.push((a, b));
-            a = b;
-        }
-    }
+    // T1.2：带 exts 且倒排能覆盖时，切块来源从「全表区间」换成「倒排候选下标」；
+    // 否则仍是沿用的全表区间切块（exts 为空时连倒排都不会构建）。
+    let mut picks: Vec<u32> = Vec::new();
+    let mut tasks: Vec<ScanTask> = Vec::new();
+    plan_scan(index, &ranges, exts, &mut picks, &mut tasks);
 
     let max = max.max(1);
     let mut hits: Vec<Hit> = Vec::new();
@@ -883,6 +980,7 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
                 let stop = &stop;
                 let out = &out;
                 let tasks = &tasks;
+                let picks = &picks;
                 let scanned = &scanned;
                 scope.spawn(move || {
                     let mut local: Vec<Hit> = Vec::new();
@@ -890,6 +988,9 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
                     // 快路径缓冲按 worker 复用，跨任务只 clear 不重新分配
                     let mut name_buf = String::new();
                     let mut name_map: Vec<(usize, u32)> = Vec::new();
+                    // 倒排候选块不连续：按块 gather 成临时条目表（每个 worker 复用一份），
+                    // 让「连续扫描 / 逐条匹配」两条既有路径一行不改地复用。
+                    let mut gather: Vec<Item> = Vec::new();
                     loop {
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -901,8 +1002,21 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
                             }
                         }
                         let i = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some((lo, hi)) = tasks.get(i).copied() else { break };
-                        let chunk = &index.items()[lo..hi];
+                        let Some(task) = tasks.get(i).copied() else { break };
+                        let chunk: &[Item] = match task {
+                            ScanTask::Range(lo, hi) => &index.items()[lo..hi],
+                            ScanTask::Picks { start, len } => {
+                                let all = index.items();
+                                gather.clear();
+                                if gather.capacity() < len {
+                                    gather.reserve(len);
+                                }
+                                for &p in &picks[start..start + len] {
+                                    gather.push(all[p as usize]);
+                                }
+                                &gather
+                            }
+                        };
                         local_scanned += chunk.len();
                         let limit_hit = if let Some(re) = fast_literal {
                             scan_literal_chunk(
@@ -1044,11 +1158,28 @@ pub fn candidates(
         hits.len() < max
     };
 
-    'scan: for (lo, hi) in ranges {
-        for item in &index.items()[lo..hi] {
-            if !push(index, item, &mut hits) {
-                truncated = true;
-                break 'scan;
+    // T1.2：候选同样走扩展名倒排——内容搜索最常用的路径就是「整盘 + exts」，
+    // 这里原先要全表扫一遍再把非目标扩展名的条目逐条丢掉。
+    let mut picks: Vec<u32> = Vec::new();
+    let mut tasks: Vec<ScanTask> = Vec::new();
+    plan_scan(index, &ranges, exts, &mut picks, &mut tasks);
+    'scan: for task in &tasks {
+        match *task {
+            ScanTask::Range(lo, hi) => {
+                for item in &index.items()[lo..hi] {
+                    if !push(index, item, &mut hits) {
+                        truncated = true;
+                        break 'scan;
+                    }
+                }
+            }
+            ScanTask::Picks { start, len } => {
+                for &p in &picks[start..start + len] {
+                    if !push(index, &index.items()[p as usize], &mut hits) {
+                        truncated = true;
+                        break 'scan;
+                    }
+                }
             }
         }
     }
@@ -1422,6 +1553,14 @@ pub struct IndexStats {
     /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
     /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
     pub overlay_entries: usize,
+    /// T1.2：扩展名倒排状态。`"none"` = 还没构建（首次带 exts 的查询才建）；
+    /// `"full"` = 已收录全部扩展名；`"partial"` = 超 24 MB 只收录高频扩展名
+    /// （查不到某些 ext 时查询会回退全表，宁可慢也不给假阴性）。
+    pub ext_index: &'static str,
+    /// T1.2：倒排构建耗时（毫秒，未构建为 0）
+    pub ext_index_ms: u64,
+    /// T1.2：倒排收录的文件条目数（未构建为 0）
+    pub ext_index_postings: u64,
 }
 
 impl IndexStats {
@@ -1435,6 +1574,7 @@ impl IndexStats {
                 "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
                 "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
                 "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{},",
+                "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
             self.entries,
@@ -1457,6 +1597,9 @@ impl IndexStats {
             self.compactions,
             self.delta_compactions,
             self.overlay_entries,
+            self.ext_index,
+            self.ext_index_ms,
+            self.ext_index_postings,
             self.utf8_verify,
             self.cache_corrupt,
         )
@@ -1465,7 +1608,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1486,6 +1629,9 @@ impl IndexStats {
             self.compactions,
             self.delta_compactions,
             self.overlay_entries,
+            self.ext_index,
+            self.ext_index_ms,
+            self.ext_index_postings,
             self.utf8_verify,
             self.cache_corrupt,
         )
@@ -1495,15 +1641,30 @@ impl IndexStats {
 /// 索引指标快照。持索引锁只取字段、立即释放；`cache_bytes` / `reader_mode`
 /// 的 IO 都在锁外做（锁内不做任何 IO）。
 pub fn stats() -> IndexStats {
-    let (entries, dirs, built_unix, overlay_entries) = match lock().as_ref() {
-        Some(ix) => (
-            ix.items().len(),
-            ix.dirs().len(),
-            ix.built_unix,
-            ix.overlay.entries(),
-        ),
-        None => (0, 0, 0, 0),
-    };
+    let (entries, dirs, built_unix, overlay_entries, ext_index, ext_index_ms, ext_index_postings) =
+        match lock().as_ref() {
+            Some(ix) => {
+                // T1.2：倒排是惰性构建的，stats 只报告当前状态，不触发构建。
+                let (state, ms, postings) = match ix.ext_index.get() {
+                    Some(ext) => (
+                        if ext.partial { "partial" } else { "full" },
+                        ext.build_us / 1000,
+                        ext.postings as u64,
+                    ),
+                    None => ("none", 0, 0),
+                };
+                (
+                    ix.items().len(),
+                    ix.dirs().len(),
+                    ix.built_unix,
+                    ix.overlay.entries(),
+                    state,
+                    ms,
+                    postings,
+                )
+            }
+            None => (0, 0, 0, 0, "none", 0, 0),
+        };
     IndexStats {
         entries,
         dirs,
@@ -1527,6 +1688,9 @@ pub fn stats() -> IndexStats {
         compactions: STATS_COMPACTIONS.load(Ordering::Relaxed),
         delta_compactions: STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed),
         overlay_entries,
+        ext_index,
+        ext_index_ms,
+        ext_index_postings,
         utf8_verify: verify_mode_str(UTF8_VERIFY_MODE.load(Ordering::Relaxed)),
         cache_corrupt: CACHE_CORRUPT.load(Ordering::Relaxed),
     }
@@ -6185,6 +6349,7 @@ fn build_with_match(
         delta_mtime_nanos: 0,
         delta_last_seq: 0,
         fresh_unix: build_started,
+        ext_index: OnceLock::new(),
     };
     if complete {
         // 只记录，不落盘：等调用方 save_cache 成功后再 stamp，避免 ID 比缓存新。
@@ -6236,12 +6401,172 @@ fn is_hidden_path(path: &Path) -> bool {
     }
 }
 
-fn ext_matches(name: &str, exts: &HashSet<String>) -> bool {
+/// 名字里的扩展名（最后一个 `.` 之后的那段）；空串或含 `/` 的一律不算。
+///
+/// 倒排构建与 `ext_matches` 共用这一处判定：两条路径对「什么算同一个扩展名」
+/// 必须完全同源，否则会出现倒排收不到、逐条判定却能命中的假阴性。
+fn ext_of_name(name: &str) -> Option<&str> {
     match name.rsplit_once('.') {
-        Some((_, e)) if !e.is_empty() && !e.contains('/') => exts.contains(&e.to_ascii_lowercase()),
-        _ => false,
+        Some((_, e)) if !e.is_empty() && !e.contains('/') => Some(e),
+        _ => None,
     }
 }
+
+fn ext_matches(name: &str, exts: &HashSet<String>) -> bool {
+    match ext_of_name(name) {
+        Some(e) => exts.contains(&e.to_ascii_lowercase()),
+        None => false,
+    }
+}
+
+// ---------- T1.2 扩展名倒排 ----------
+
+/// 倒排内存上限（postings 的 u32 字节数）。362 万文件 ≈ 14.5 MB，正常触发不了；
+/// 只有条目上限（默认 800 万、上限 2000 万）被调大时才可能超，超了降级。
+const EXT_INDEX_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// 降级模式下的收录门槛：出现次数少于它的扩展名不建倒排（查到时回退全表）。
+const EXT_INDEX_MIN_COUNT: usize = 50;
+
+/// 扩展名倒排：`ext 哈希 → 条目下标（升序）`，只收文件条目。
+///
+/// 用哈希当 key 而不是 `String`：构建要对 362 万条目各算一次扩展名，
+/// 短字符串逐条分配 key + SipHash 就是主要成本；FNV-1a 顺手折叠大小写即可。
+/// 哈希碰撞只会让某个 ext 多带候选——命中判定里仍按 [`ext_matches`] 复核，
+/// 「多给候选」不会污染结果；反过来同一个 ext 必然同一哈希，不会漏。
+struct ExtIndex {
+    map: HashMap<u64, Vec<u32>>,
+    /// true = 超内存上限，只收录出现次数 ≥ [`EXT_INDEX_MIN_COUNT`] 的高频扩展名。
+    /// 查询查不到某个 ext 时必须回退全表，不能当成「没有这种文件」。
+    partial: bool,
+    /// postings 总长（= 收录进倒排的文件条目数）
+    postings: usize,
+    /// 构建耗时（微秒）
+    build_us: u64,
+}
+
+/// 扩展名哈希：FNV-1a 64，字节按 ASCII 小写折叠（`ext_matches` 比的也是小写）。
+fn ext_hash(ext: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in ext.as_bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 一次遍历条目表构建倒排。只收文件条目：目录没有扩展名语义（带 exts 的查询
+/// 本来就把目录排除在外），收进去只会让候选变脏。
+fn build_ext_index(index: &Index) -> ExtIndex {
+    build_ext_index_limited(index, EXT_INDEX_MAX_BYTES, EXT_INDEX_MIN_COUNT)
+}
+
+/// [`build_ext_index`] 的可配参版本（单测用它把上限调到字节级，验证降级路径）。
+///
+/// 并行建：362 万条目单线程一遍约 100 ms（热页缓存），冷页缓存还要叠 300+ ms 的
+/// 首次触页 —— 直接把「首次带 exts 的查询」顶穿 300 ms 预算。按块并行后每块
+/// 只扫自己那段的 blob 页，触页也摊到多核上。
+/// 归并严格按块序拼接 ⇒ 每个 ext 的 posting 仍是升序，结果与串行版逐条一致。
+fn build_ext_index_limited(index: &Index, max_bytes: usize, min_count: usize) -> ExtIndex {
+    let t = Instant::now();
+    let items = index.items();
+    let blob = index.blob();
+    let n = items.len();
+    let threads = crate::qos::interactive_threads().clamp(1, 16).min(n.max(1));
+    let chunk = n.div_ceil(threads);
+    let locals: Vec<HashMap<u64, Vec<u32>>> = if n == 0 {
+        Vec::new()
+    } else {
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let lo = t * chunk;
+                let hi = ((t + 1) * chunk).min(n);
+                if lo >= hi {
+                    break;
+                }
+                handles.push(s.spawn(move || {
+                    let mut local: HashMap<u64, Vec<u32>> = HashMap::new();
+                    for i in lo..hi {
+                        let item = &items[i];
+                        if item_is_dir(item) {
+                            continue;
+                        }
+                        let off = item.name_off as usize;
+                        let name = &blob[off..off + item.name_len as usize];
+                        let Some(ext) = ext_of_name(name) else { continue };
+                        let h = ext_hash(ext);
+                        match local.get_mut(&h) {
+                            Some(v) => v.push(i as u32),
+                            None => {
+                                local.insert(h, vec![i as u32]);
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        })
+    };
+    let mut map: HashMap<u64, Vec<u32>> = HashMap::new();
+    for mut local in locals {
+        for (h, mut v) in local.drain() {
+            match map.get_mut(&h) {
+                Some(all) => all.append(&mut v),
+                None => {
+                    map.insert(h, v);
+                }
+            }
+        }
+    }
+    let mut postings: usize = map.values().map(|v| v.len()).sum();
+    let mut partial = false;
+    if postings.saturating_mul(std::mem::size_of::<u32>()) > max_bytes {
+        // 降级：按出现次数降序挑，总数压到预算内；门槛以下的一律不建。
+        // 被丢掉的 ext 查询时查不到 ⇒ 调用方回退全表（正确性优先）。
+        partial = true;
+        let mut keep: Vec<(u64, Vec<u32>)> = map
+            .into_iter()
+            .filter(|(_, v)| v.len() >= min_count)
+            .collect();
+        keep.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
+        let budget = max_bytes / std::mem::size_of::<u32>();
+        let mut kept: HashMap<u64, Vec<u32>> = HashMap::with_capacity(keep.len());
+        let mut used = 0usize;
+        for (h, v) in keep {
+            if used + v.len() > budget {
+                continue;
+            }
+            used += v.len();
+            kept.insert(h, v);
+        }
+        map = kept;
+        postings = used;
+    }
+    ExtIndex { map, partial, postings, build_us: t.elapsed().as_micros() as u64 }
+}
+
+/// 取（必要时构建）本索引的扩展名倒排。`OnceLock` 保证并发首次构建只做一次：
+/// 后到的线程阻塞在同一把初始化锁上，拿到同一份完成品，不会重复扫表。
+fn ext_index_of(index: &Index) -> &ExtIndex {
+    index.ext_index.get_or_init(|| {
+        note_ext_build();
+        build_ext_index(index)
+    })
+}
+
+/// 单测用的构建次数计数：多线程同时首次查询时，构建必须只发生一次。
+#[cfg(test)]
+static EXT_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+fn note_ext_build() {
+    EXT_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_ext_build() {}
 
 // ---------- 磁盘缓存 ----------
 
@@ -6773,6 +7098,7 @@ fn load_cache_from_mode(path: &Path) -> Option<(Index, &'static str)> {
         delta_mtime_nanos: 0,
         delta_last_seq: 0,
         fresh_unix: built_unix,
+        ext_index: OnceLock::new(),
     };
     STATS_LOAD_US.store(t_enter.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some((index, utf8_verify))
@@ -9227,6 +9553,7 @@ mod tests {
             delta_mtime_nanos: 0,
             delta_last_seq: 0,
             fresh_unix: 0,
+            ext_index: OnceLock::new(),
         }
     }
 
@@ -9597,6 +9924,7 @@ mod tests {
             delta_mtime_nanos: 0,
             delta_last_seq: 0,
             fresh_unix: 0,
+            ext_index: OnceLock::new(),
         }
     }
 
@@ -9645,6 +9973,7 @@ mod tests {
             delta_mtime_nanos: 0,
             delta_last_seq: 0,
             fresh_unix: 0,
+            ext_index: OnceLock::new(),
         }
     }
 
@@ -10316,6 +10645,7 @@ mod tests {
             delta_mtime_nanos: 0,
             delta_last_seq: 0,
             fresh_unix: 0,
+            ext_index: OnceLock::new(),
         }
     }
 
@@ -10606,6 +10936,7 @@ mod tests {
             delta_mtime_nanos: 0,
             delta_last_seq: 0,
             fresh_unix: 0,
+            ext_index: OnceLock::new(),
         };
         eprintln!("F:/ 直接子项 {} 个", disk.len());
 
@@ -10962,6 +11293,7 @@ mod tests {
             delta_mtime_nanos: 0,
             delta_last_seq: 0,
             fresh_unix: now_unix(),
+            ext_index: OnceLock::new(),
         }
     }
 
@@ -14088,6 +14420,498 @@ mod tests {
         assert_eq!(hits, vec![probe], "定点刷新后的新文件必须可被查询命中");
         *lock() = None;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---------- T1.2 扩展名倒排 ----------
+
+    /// 所有 T1.2 用例共用的串行锁（构建计数是进程级静态量，必须互斥）。
+    static EXT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 测试用：临时置真，让 plan_scan 走全表扫描（对照组的唯一开关）。
+    struct ForceFullScan(bool);
+
+    impl ForceFullScan {
+        fn on() -> ForceFullScan {
+            TEST_FORCE_FULL_SCAN.with(|c| ForceFullScan(c.replace(true)))
+        }
+    }
+
+    impl Drop for ForceFullScan {
+        fn drop(&mut self) {
+            TEST_FORCE_FULL_SCAN.with(|c| c.set(self.0));
+        }
+    }
+
+    /// 带目录标记的合成索引（synth 只造文件；目录排除用例需要 size 最高位）。
+    fn synth_entries(entries: &[(&str, bool)]) -> Index {
+        let mut sorted: Vec<(&str, bool)> = entries.to_vec();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sorted.dedup_by(|a, b| a.0 == b.0);
+        let mut blob = String::new();
+        let mut items = Vec::new();
+        let mut dir_set: Vec<String> = Vec::new();
+        for (p, is_dir) in &sorted {
+            let off = blob.len() as u32;
+            blob.push_str(p);
+            let name_start = p.rfind('/').map(|i| i + 1).unwrap_or(0);
+            items.push(Item {
+                path_off: off,
+                path_len: p.len() as u32,
+                name_off: off + name_start as u32,
+                name_len: (p.len() - name_start) as u32,
+                size: if *is_dir { dir_item_size() } else { 7 },
+                mtime: 1_700_000_000,
+            });
+            if let Some(i) = p.rfind('/') {
+                dir_set.push(p[..i].to_string());
+            }
+            if *is_dir {
+                dir_set.push((*p).to_string());
+            }
+        }
+        dir_set.sort_unstable();
+        dir_set.dedup();
+        let mut dir_blob = String::new();
+        let mut dirs = Vec::new();
+        for d in &dir_set {
+            let off = dir_blob.len() as u32;
+            dir_blob.push_str(d);
+            dirs.push(DirRec { path_off: off, path_len: d.len() as u32, mtime: 0 });
+        }
+        Index {
+            payload: Index::new_owned(blob, items, dir_blob, dirs),
+            usn: Vec::new(),
+            built_unix: now_unix(),
+            complete: true,
+            incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
+            fresh_unix: 0,
+            ext_index: OnceLock::new(),
+        }
+    }
+
+    /// 把索引临时装进全局槽跑一次 query_with（可带 exts），返回 (升序命中路径, 扫描条目数)。
+    fn query_ext_max(
+        slot: &mut Option<Index>,
+        roots: &[String],
+        pattern: &str,
+        exts: &[&str],
+        max: usize,
+    ) -> (Vec<String>, u64) {
+        let index = slot.take().expect("索引槽为空");
+        *lock() = Some(Box::new(index));
+        let re = Regex::new(pattern).unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let set: HashSet<String> = exts.iter().map(|e| e.to_string()).collect();
+        let (hits, ..) =
+            query_with(&matcher, roots, &set, max, None).expect("有索引时 query_with 必须返回 Some");
+        let scanned = STATS_SCANNED.load(Ordering::Relaxed);
+        *slot = lock().take().map(|b| *b);
+        let mut paths: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+        paths.sort();
+        (paths, scanned)
+    }
+
+    fn query_ext(
+        slot: &mut Option<Index>,
+        roots: &[String],
+        pattern: &str,
+        exts: &[&str],
+    ) -> (Vec<String>, u64) {
+        query_ext_max(slot, roots, pattern, exts, 5000)
+    }
+
+    /// 同 query_ext，但强制走全表扫描（对照组）。
+    fn query_ext_full_scan(
+        slot: &mut Option<Index>,
+        roots: &[String],
+        pattern: &str,
+        exts: &[&str],
+    ) -> (Vec<String>, u64) {
+        let _f = ForceFullScan::on();
+        query_ext(slot, roots, pattern, exts)
+    }
+
+    /// 把索引临时装进全局槽跑一次 candidates（可带 exts），返回升序路径。
+    fn candidates_ext(slot: &mut Option<Index>, roots: &[String], exts: &[&str]) -> Vec<String> {
+        let index = slot.take().expect("索引槽为空");
+        *lock() = Some(Box::new(index));
+        let set: HashSet<String> = exts.iter().map(|e| e.to_string()).collect();
+        let (hits, ..) = candidates(roots, &set, 200_000).expect("有索引时必须返回 Some");
+        *slot = lock().take().map(|b| *b);
+        let mut paths: Vec<String> = hits.into_iter().map(|h| h.path).collect();
+        paths.sort();
+        paths
+    }
+
+    /// T1.2 混合夹具：多扩展名、大小写、多点名字、无扩展名、带点目录。
+    fn t12_fixture() -> Index {
+        synth_entries(&[
+            ("C:/t12", true),
+            ("C:/t12/a.rs", false),
+            ("C:/t12/b.RS", false),
+            ("C:/t12/c.txt", false),
+            ("C:/t12/main.rs.txt", false),
+            ("C:/t12/noext", false),
+            ("C:/t12/two.dots.rs", false),
+            ("C:/t12/dir.rs", true),
+            ("C:/t12/dir.rs/inner.rs", false),
+            ("C:/t12/中文.日志", false),
+            ("D:/t12/f.rs", false),
+            ("D:/t12/g.md", false),
+            ("D:/t12/h.txt", false),
+        ])
+    }
+
+    #[test]
+    fn ext_hash_folds_ascii_case() {
+        assert_eq!(ext_hash("RS"), ext_hash("rs"));
+        assert_ne!(ext_hash("rs"), ext_hash("txt"));
+        assert_ne!(ext_hash("rs"), ext_hash("rss"));
+    }
+
+    /// 倒排构建：只收文件、下标升序、大小写折叠到同一个扩展名。
+    #[test]
+    fn ext_index_builds_sorted_postings_and_skips_dirs() {
+        let idx = t12_fixture();
+        let ext = build_ext_index(&idx);
+        assert!(!ext.partial, "小夹具不可能触发降级");
+        let rs = ext.map.get(&ext_hash("rs")).expect("rs 必须被收录");
+        assert!(rs.windows(2).all(|w| w[0] < w[1]), "posting 必须升序");
+        let rs_paths: Vec<&str> = rs.iter().map(|&i| idx.path(&idx.items()[i as usize])).collect();
+        assert_eq!(
+            rs_paths,
+            vec![
+                "C:/t12/a.rs",
+                "C:/t12/b.RS",
+                "C:/t12/dir.rs/inner.rs",
+                "C:/t12/two.dots.rs",
+                "D:/t12/f.rs",
+            ]
+        );
+        // 带点的目录名 dir.rs 绝不能进倒排（目录没有扩展名语义）
+        assert!(!rs_paths.contains(&"C:/t12/dir.rs"), "目录不得进倒排");
+        for v in ext.map.values() {
+            for &p in v {
+                assert!(!item_is_dir(&idx.items()[p as usize]), "倒排里出现目录条目");
+            }
+        }
+        // 无扩展名的文件不进倒排；总数 = 有扩展名的文件数
+        assert_eq!(ext.postings, 10, "postings 必须等于有扩展名的文件数");
+        let txt = ext.map.get(&ext_hash("txt")).expect("txt 必须被收录");
+        assert_eq!(txt.len(), 3, "c.txt + main.rs.txt + h.txt");
+    }
+
+    /// 多扩展名：查询取并集，结果按路径升序、互不重复。
+    #[test]
+    fn ext_query_union_multiple_exts() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = Some(t12_fixture());
+        let (paths, _) = query_ext(&mut slot, &[], ".*", &["rs", "txt"]);
+        assert_eq!(
+            paths,
+            vec![
+                "C:/t12/a.rs".to_string(),
+                "C:/t12/b.RS".to_string(),
+                "C:/t12/c.txt".to_string(),
+                "C:/t12/dir.rs/inner.rs".to_string(),
+                "C:/t12/main.rs.txt".to_string(),
+                "C:/t12/two.dots.rs".to_string(),
+                "D:/t12/f.rs".to_string(),
+                "D:/t12/h.txt".to_string(),
+            ]
+        );
+        assert_eq!(paths.len(), 8, "并集不能有重复（每条目只有一个扩展名）");
+    }
+
+    /// 带 exts 的查询不返回目录（语义不变）：目录名里带 .rs 也不能命中。
+    #[test]
+    fn ext_query_excludes_dir_entries() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = Some(t12_fixture());
+        let (paths, _) = query_ext(&mut slot, &[], ".*", &["rs"]);
+        assert!(!paths.iter().any(|p| p == "C:/t12/dir.rs"), "目录不得命中: {paths:?}");
+        assert_eq!(
+            paths,
+            vec![
+                "C:/t12/a.rs".to_string(),
+                "C:/t12/b.RS".to_string(),
+                "C:/t12/dir.rs/inner.rs".to_string(),
+                "C:/t12/two.dots.rs".to_string(),
+                "D:/t12/f.rs".to_string(),
+            ]
+        );
+    }
+
+    /// 核心语义：倒排候选路径与全表路径的命中集合逐条一致（多模式/多 exts/多根）。
+    #[test]
+    fn ext_query_matches_full_scan_paths() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = Some(t12_fixture());
+        let roots_c: Vec<String> = vec!["C:/t12".to_string()];
+        let roots_all: Vec<String> = Vec::new();
+        for pattern in [".*", "rs", "main", "inner\\.rs$", "^f\\.rs$"] {
+            for exts in [&["rs"][..], &["txt"][..], &["rs", "txt"][..], &["日志"][..], &["md", "rs"][..]] {
+                for roots in [&roots_all[..], &roots_c[..]] {
+                    let got = query_ext(&mut slot, roots, pattern, exts);
+                    let full = query_ext_full_scan(&mut slot, roots, pattern, exts);
+                    assert_eq!(
+                        got.0, full.0,
+                        "倒排与全表结果不一致: pattern={pattern} exts={exts:?} roots={roots:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 降级模式：超内存上限只建高频扩展名；没收录的 ext 必须回退全表（不能漏结果）。
+    #[test]
+    fn ext_index_partial_mode_falls_back_to_full_scan() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        for i in 0..60 {
+            entries.push((format!("C:/p/a{i:03}.aaa"), false));
+            entries.push((format!("C:/p/b{i:03}.bbb"), false));
+        }
+        for i in 0..3 {
+            entries.push((format!("C:/p/r{i}.rare"), false));
+        }
+        let refs: Vec<(&str, bool)> = entries.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let idx = synth_entries(&refs);
+        // 总 postings = 123 条 * 4B = 492B；上限 480B 触发降级；门槛 50 条 ⇒ rare 被丢
+        let ext = build_ext_index_limited(&idx, 480, 50);
+        assert!(ext.partial, "超上限必须降级");
+        assert!(ext.map.contains_key(&ext_hash("aaa")));
+        assert!(ext.map.contains_key(&ext_hash("bbb")));
+        assert!(!ext.map.contains_key(&ext_hash("rare")), "低频扩展名必须被丢掉");
+        idx.ext_index.set(ext).map_err(|_| "槽必须为空").unwrap();
+
+        let all = (0usize, idx.items().len());
+        let mut picks = Vec::new();
+        let mut tasks = Vec::new();
+        let rare: HashSet<String> = ["rare".to_string()].into_iter().collect();
+        plan_scan(&idx, &[all], &rare, &mut picks, &mut tasks);
+        assert!(picks.is_empty());
+        assert!(
+            tasks.iter().all(|t| matches!(t, ScanTask::Range(..))),
+            "降级模式下未收录的 ext 必须回退全表区间"
+        );
+        // 收录了的 ext 仍走倒排
+        let aaa: HashSet<String> = ["aaa".to_string()].into_iter().collect();
+        let mut picks2 = Vec::new();
+        let mut tasks2 = Vec::new();
+        plan_scan(&idx, &[all], &aaa, &mut picks2, &mut tasks2);
+        assert_eq!(picks2.len(), 60);
+        assert!(tasks2.iter().all(|t| matches!(t, ScanTask::Picks { .. })));
+
+        // 端到端：查询 rare 仍能命中（回退全表兜住正确性）
+        let mut slot = Some(idx);
+        let (paths, scanned) = query_ext(&mut slot, &[], "r1", &["rare"]);
+        assert_eq!(paths, vec!["C:/p/r1.rare".to_string()]);
+        assert_eq!(scanned, 123, "回退全表必须扫完所有条目");
+    }
+
+    /// exts 为空时绝不构建倒排（stats 也要如实显示 none）。
+    #[test]
+    fn no_exts_query_does_not_build_ext_index() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = Some(t12_fixture());
+        let index = slot.take().expect("索引槽为空");
+        *lock() = Some(Box::new(index));
+        let re = Regex::new("a").unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let _ = query_with(&matcher, &[], &HashSet::new(), 50, None).expect("查询必须返回 Some");
+        assert_eq!(stats().ext_index, "none", "无 exts 查询不得构建倒排");
+        let back = lock().take().map(|b| *b).expect("索引还在");
+        assert!(back.ext_index.get().is_none(), "倒排槽必须还是空的");
+        // 带 exts 的查询才构建，且 stats 立刻反映出来
+        let mut slot = Some(back);
+        let (paths, _) = query_ext(&mut slot, &[], ".*", &["rs"]);
+        assert!(!paths.is_empty());
+        let index = slot.take().expect("索引槽为空");
+        assert!(index.ext_index.get().is_some(), "带 exts 的查询必须构建倒排");
+        let postings = index.ext_index.get().map(|e| e.postings).unwrap_or(0);
+        assert_eq!(postings, 10);
+        *lock() = Some(Box::new(index));
+        let st = stats();
+        assert_eq!(st.ext_index, "full");
+        assert_eq!(st.ext_index_postings, 10);
+        assert!(st.to_json().contains("\"ext_index\":\"full\""), "JSON 必须暴露 ext_index");
+        assert!(st.to_lines().contains("ext_index: full"), "逐行输出必须带 ext_index");
+        *lock() = None;
+    }
+
+    /// 并发首次构建只做一次：8 个线程同时要倒排，构建计数只 +1。
+    #[test]
+    fn concurrent_first_build_runs_once() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = t12_fixture();
+        let before = EXT_BUILD_COUNT.load(Ordering::SeqCst);
+        let idx_ref = &idx;
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(move || {
+                    let ext = ext_index_of(idx_ref);
+                    assert_eq!(ext.postings, 10);
+                    let rs = ext.map.get(&ext_hash("rs")).expect("rs 必须收录");
+                    assert_eq!(rs.len(), 5);
+                });
+            }
+        });
+        let after = EXT_BUILD_COUNT.load(Ordering::SeqCst);
+        assert_eq!(after, before + 1, "并发首次构建必须只做一次（实际 {} 次）", after - before);
+    }
+
+    /// 条目表结构性改动会让倒排失效（否则 posting 下标指向错误条目）。
+    #[test]
+    fn ext_index_invalidated_by_items_mut() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx = t12_fixture();
+        assert_eq!(ext_index_of(&idx).postings, 10);
+        assert!(idx.ext_index.get().is_some());
+        let _ = idx.items_mut();
+        assert!(idx.ext_index.get().is_none(), "条目表动过，倒排必须失效");
+        assert_eq!(ext_index_of(&idx).postings, 10, "重建后内容必须一致");
+    }
+
+    /// candidates（内容搜索候选）同样走倒排：结果与全表路径逐条一致。
+    #[test]
+    fn ext_candidates_match_full_scan() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = Some(t12_fixture());
+        let roots_c: Vec<String> = vec!["C:/t12".to_string()];
+        let roots_all: Vec<String> = Vec::new();
+        for exts in [&["rs"][..], &["txt"][..], &["rs", "md"][..], &["日志"][..]] {
+            for roots in [&roots_all[..], &roots_c[..]] {
+                let got = candidates_ext(&mut slot, roots, exts);
+                let full = {
+                    let _f = ForceFullScan::on();
+                    candidates_ext(&mut slot, roots, exts)
+                };
+                assert_eq!(got, full, "candidates 倒排与全表不一致: exts={exts:?} roots={roots:?}");
+            }
+        }
+        // 目录永远不进候选（内容搜索只读文件）
+        let got = candidates_ext(&mut slot, &[], &["rs"]);
+        assert!(!got.iter().any(|p| p == "C:/t12/dir.rs"));
+        assert_eq!(got.len(), 5);
+    }
+
+    /// 扫描量：带 exts 的查询只扫倒排候选（合成 10 万条目，15k 个 .rs）。
+    #[test]
+    fn exts_query_scans_only_candidates() {
+        let _e = EXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<(String, bool)> = Vec::with_capacity(100_000);
+        for i in 0..15_000 {
+            entries.push((format!("C:/scan/rs{i:06}.rs"), false));
+        }
+        for i in 0..85_000 {
+            entries.push((format!("C:/scan/dat{i:06}.dat"), false));
+        }
+        let refs: Vec<(&str, bool)> = entries.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let mut slot = Some(synth_entries(&refs));
+        // 不命中任何条目的字面量 ⇒ 不会提前停止，扫描量就是全部候选
+        let (_, scanned_all) = query_ext(&mut slot, &[], "zzz_no_such_name_zzz", &[]);
+        let (_, scanned_rs) = query_ext(&mut slot, &[], "zzz_no_such_name_zzz", &["rs"]);
+        assert_eq!(scanned_all, 100_000, "无 exts 必须全表扫");
+        assert_eq!(scanned_rs, 15_000, "带 exts 只扫 .rs 候选（跨 2 个 PICK_CHUNK 块）");
+        let drop_pct = 100.0 * (1.0 - scanned_rs as f64 / scanned_all as f64);
+        assert!(drop_pct >= 80.0, "扫描条目数下降必须 ≥ 80%，实测 {drop_pct:.1}%");
+    }
+
+    /// 实机探针（默认忽略）：真实缓存副本上的 T1.2 实测（构建耗时 / 扫描量 / P50 / 结果一致）。
+    ///
+    /// 不碰真实缓存目录：先只读复制一份到 target 下，再把副本路径指给探针。
+    /// 运行（PowerShell）：
+    ///   $env:RUST_SEEK_T12_CACHE='F:/projects/rust-seek/target/verify-t12-cache/index-v1.bin'
+    ///   cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t12 live_t12_ext_index_real_cache -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t12_ext_index_real_cache() {
+        let Some(path) = std::env::var_os("RUST_SEEK_T12_CACHE").map(PathBuf::from) else {
+            eprintln!("跳过：未设置 RUST_SEEK_T12_CACHE（真实缓存副本路径）");
+            return;
+        };
+        let ix = load_cache_from(&path).expect("载入缓存副本失败");
+        let entries = ix.items().len();
+        let files = ix.items().iter().filter(|it| !item_is_dir(it)).count();
+        println!("cache: {entries} entries / {files} files / {} dirs", ix.dirs().len());
+
+        // 1) 构建成本（隔离测量，避免把首查的 warmup 算进去）
+        let t = Instant::now();
+        let probe_ext = build_ext_index(&ix);
+        let build_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let bytes: usize = probe_ext.map.values().map(|v| v.len() * 4).sum();
+        println!(
+            "ext index build: {build_ms:.1} ms, {} exts, {} postings, {:.1} MB, partial={}",
+            probe_ext.map.len(),
+            probe_ext.postings,
+            bytes as f64 / (1024.0 * 1024.0),
+            probe_ext.partial
+        );
+        drop(probe_ext);
+        assert!(ix.ext_index.get().is_none(), "探针不得污染夹具");
+
+        let mut slot = Some(ix);
+        let exts_rs: Vec<&str> = vec!["rs"];
+        let roots: Vec<String> = Vec::new();
+        // 2) 首查（含惰性构建）耗时
+        let t = Instant::now();
+        let first = query_ext_max(&mut slot, &roots, "main", &exts_rs, 100_000);
+        println!("first exts query (incl. lazy build): {:?}, hits={}", t.elapsed(), first.0.len());
+
+        // 3) 热查询 P50：带 exts vs 全表
+        fn p50(mut v: Vec<f64>) -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        }
+        let mut with_exts = Vec::new();
+        let mut forced = Vec::new();
+        let mut hits_exts = Vec::new();
+        let mut hits_full = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            let r = query_ext_max(&mut slot, &roots, "main", &exts_rs, 100_000);
+            with_exts.push(t.elapsed().as_secs_f64() * 1000.0);
+            hits_exts = r.0;
+            let t = Instant::now();
+            let r = {
+                let _f = ForceFullScan::on();
+                query_ext_max(&mut slot, &roots, "main", &exts_rs, 100_000)
+            };
+            forced.push(t.elapsed().as_secs_f64() * 1000.0);
+            hits_full = r.0;
+        }
+        let scanned_exts = query_ext(&mut slot, &roots, "zzz_no_such_name_zzz", &exts_rs).1;
+        let scanned_full = query_ext_full_scan(&mut slot, &roots, "zzz_no_such_name_zzz", &exts_rs).1;
+        println!(
+            "scanned: with-exts={scanned_exts} full={scanned_full} (drop {:.1}%)",
+            100.0 * (1.0 - scanned_exts as f64 / scanned_full.max(1) as f64)
+        );
+        println!(
+            "P50: with-exts={:.1} ms full={:.1} ms (drop {:.1}%)",
+            p50(with_exts.clone()),
+            p50(forced.clone()),
+            100.0 * (1.0 - p50(with_exts.clone()) / p50(forced.clone()).max(0.001))
+        );
+        assert_eq!(hits_exts, hits_full, "真实索引上倒排与全表结果必须逐条一致");
+        assert!(build_ms < 300.0, "首次构建必须 < 300 ms，实测 {build_ms:.1} ms");
+        let drop_pct = 100.0 * (1.0 - scanned_exts as f64 / scanned_full.max(1) as f64);
+        assert!(drop_pct >= 80.0, "扫描条目数下降必须 ≥ 80%，实测 {drop_pct:.1}%");
+        assert!(p50(with_exts) <= p50(forced) * 0.5, "P50 必须下降 ≥ 50%");
+        *lock() = None;
     }
 }
 
