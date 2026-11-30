@@ -243,6 +243,13 @@ struct Index {
     complete: bool,
     /// 上次增量刷新有目录读不到：该子树仍按旧快照给出，结果需标注
     incomplete_dirs: bool,
+    /// T1.1a：发布增量段（`index-v1.delta`）在 base 快照之上的覆盖层。
+    /// 空 ⇒ 没有可用 delta，查询完全按 base 作答（与引入 delta 前行为一致）。
+    overlay: DeltaOverlay,
+    /// 查询用的新鲜度戳：有 delta 时取 delta 文件 mtime，否则 = `built_unix`。
+    /// `built_unix` 仍是 base 快照时间（写者刷新会推进它，delta 不会），
+    /// 直接拿它算年龄会让「base + 新鲜 delta」被误判成陈旧快照。
+    fresh_unix: u64,
 }
 
 static INDEX: Mutex<Option<Box<Index>>> = Mutex::new(None);
@@ -337,6 +344,13 @@ static STATS_FULL_SCANS: AtomicU64 = AtomicU64::new(0);
 static STATS_PUBLISH_COUNT: AtomicU64 = AtomicU64::new(0);
 /// 成功发布缓存的累计字节
 static STATS_PUBLISH_BYTES: AtomicU64 = AtomicU64::new(0);
+/// T1.1a：当前 `index-v1.delta` 里的段数 / 字节数（写者 append 或读者载入时更新）
+static STATS_DELTA_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static STATS_DELTA_BYTES: AtomicU64 = AtomicU64::new(0);
+/// T1.1a：delta 损坏 / 版本不符，本次查询已退化成「只按 base 作答」
+static DELTA_DEGRADED: AtomicBool = AtomicBool::new(false);
+/// T1.1a：由增量段触发的 base 整份重写（compaction）次数
+static STATS_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Hit {
     pub path: String,
@@ -693,10 +707,14 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
         }
     }
 
+    // T1.1a：把发布增量段的覆盖层套到结果上（删墓碑 / 用 overlay 覆盖元数据 /
+    // 追加 base 里没有的新增项）。overlay 为空时是零开销。
+    apply_overlay_to_query(index, matcher, roots, exts, &mut hits, max, &mut truncated);
+
     STATS_QUERY_US.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
     STATS_SCANNED.store(scanned.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
 
-    let age_ms = now_unix().saturating_sub(index.built_unix) as u128 * 1000;
+    let age_ms = now_unix().saturating_sub(index.fresh_unix) as u128 * 1000;
     Some((
         hits,
         index.items().len() as u64,
@@ -781,7 +799,10 @@ pub fn candidates(
         }
     }
 
-    let age_ms = now_unix().saturating_sub(index.built_unix) as u128 * 1000;
+    // T1.1a：候选也要套 delta 覆盖层（否则内容搜索看到的是旧快照）
+    apply_overlay_to_candidates(index, roots, exts, &mut hits, max, &mut truncated);
+
+    let age_ms = now_unix().saturating_sub(index.fresh_unix) as u128 * 1000;
     Some((
         hits,
         index.items().len() as u64,
@@ -803,11 +824,15 @@ fn prefix_covered(index: &Index, prefix: &str) -> bool {
     if dhi > dlo {
         return true;
     }
-    index.dirs().iter().any(|rec| {
+    if index.dirs().iter().any(|rec| {
         dir_path_of(index.dir_blob(), rec)
             .get(..prefix.len())
             .map_or(false, |h| h.eq_ignore_ascii_case(prefix))
-    })
+    }) {
+        return true;
+    }
+    // T1.1a：base 没覆盖时，delta 里的新增项也可能覆盖这个根（否则零命中会被误判成不存在）
+    delta_covers_prefix(index, prefix)
 }
 
 /// 通用匹配器版：语义 = 后缀筛选 → 命中判断 → 记一条 Hit。
@@ -1098,6 +1123,14 @@ pub struct IndexStats {
     pub publish_bytes: u64,
     /// 最近一次缓存载入耗时（毫秒，含 mmap + 两段 UTF-8 校验）
     pub load_ms: u64,
+    /// T1.1a：当前 `index-v1.delta` 的段数（写者 append / 读者载入时更新）
+    pub delta_segments: u32,
+    /// T1.1a：当前 `index-v1.delta` 的字节数
+    pub delta_bytes: u64,
+    /// T1.1a：delta 损坏/版本不符，本次已退化成「只按 base 作答」
+    pub delta_degraded: bool,
+    /// T1.1a：由增量段触发的 base 整份重写（compaction）次数
+    pub compactions: u64,
 }
 
 impl IndexStats {
@@ -1108,7 +1141,8 @@ impl IndexStats {
                 "{{\"entries\":{},\"dirs\":{},\"cache_bytes\":{},\"built_unix\":{},",
                 "\"mode\":\"{}\",\"delta_len\":{},\"tombstone_len\":{},",
                 "\"last_refresh_us\":{},\"last_query_us\":{},\"last_scanned\":{},",
-                "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{}}}"
+                "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
+                "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},\"compactions\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -1124,13 +1158,17 @@ impl IndexStats {
             self.publish_count,
             self.publish_bytes,
             self.load_ms,
+            self.delta_segments,
+            self.delta_bytes,
+            self.delta_degraded,
+            self.compactions,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1145,6 +1183,10 @@ impl IndexStats {
             self.publish_count,
             self.publish_bytes,
             self.load_ms,
+            self.delta_segments,
+            self.delta_bytes,
+            self.delta_degraded,
+            self.compactions,
         )
     }
 }
@@ -1173,6 +1215,10 @@ pub fn stats() -> IndexStats {
         publish_count: STATS_PUBLISH_COUNT.load(Ordering::Relaxed),
         publish_bytes: STATS_PUBLISH_BYTES.load(Ordering::Relaxed),
         load_ms: STATS_LOAD_US.load(Ordering::Relaxed) / 1000,
+        delta_segments: STATS_DELTA_SEGMENTS.load(Ordering::Relaxed) as u32,
+        delta_bytes: STATS_DELTA_BYTES.load(Ordering::Relaxed),
+        delta_degraded: DELTA_DEGRADED.load(Ordering::Relaxed),
+        compactions: STATS_COMPACTIONS.load(Ordering::Relaxed),
     }
 }
 
@@ -1199,7 +1245,10 @@ pub fn try_load() -> bool {
     let Some(_slot) = BuildSlot::acquire() else {
         return false;
     };
-    let loaded = load_cache();
+    // 只读进程（CLI --stats / --search 与 MCP reader）载入时连 delta 覆盖层一起叠上：
+    // 否则 stats 看不到 delta 指标，查询也拿不到增量段的变更。写者载入只取 base
+    // （它自己会按 journal/USN 补变化，混入覆盖层会破坏刷新时的不变量）。
+    let loaded = if reader_mode() { load_cache_with_delta() } else { load_cache() };
     let ok = loaded.is_some();
     let built = loaded.as_ref().map_or(0, |ix| ix.built_unix);
     {
@@ -1272,9 +1321,58 @@ fn cache_stamp() -> Option<(u64, u64)> {
     Some((md.len(), mtime))
 }
 
-/// 读者刷新：文件没变就什么都不做；变了就重新映射（约 30ms，零拷贝）。
+/// delta 文件戳（不存在时为 (0,0)）。
+fn delta_stamp() -> (u64, u64) {
+    let Some(path) = cache_path().map(|p| delta_path_for(&p)) else { return (0, 0) };
+    match std::fs::metadata(&path) {
+        Ok(md) if md.is_file() => {
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (md.len(), mtime)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// 把 base 同目录的 delta 覆盖层挂到刚载入的索引上（只读读者用）。
+/// base 换代 / delta 缺失 / 损坏都安全地退化成「按 base 作答」。
+fn attach_delta_overlay(ix: &mut Index, base_path: &Path) {
+    let base_tag = std::fs::metadata(base_path).ok().map_or(0, |md| {
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        base_tag_of(md.len(), mtime)
+    });
+    let dpath = delta_path_for(base_path);
+    let load = load_delta_overlay(&dpath, ix.built_unix, base_tag);
+    STATS_DELTA_SEGMENTS.store(load.segments as u64, Ordering::Relaxed);
+    STATS_DELTA_BYTES.store(load.bytes, Ordering::Relaxed);
+    DELTA_DEGRADED.store(load.state == DeltaState::Degraded, Ordering::Relaxed);
+    ix.fresh_unix = ix.built_unix.max(load.fresh_unix);
+    ix.overlay = load.overlay;
+}
+
+/// 读读者视角：base（mmap）+ 同目录 delta 覆盖层。
+fn load_cache_with_delta() -> Option<Index> {
+    let path = cache_path()?;
+    let mut ix = load_cache_from(&path)?;
+    attach_delta_overlay(&mut ix, &path);
+    Some(ix)
+}
+
+/// 读者刷新：base/delta 都没变就什么都不做；base 变了重新映射（约 30ms，零拷贝）；
+/// 只有 delta 变了就保留 base 映射、只重建覆盖层（避免每次追加都重载 600MB base）。
 fn ensure_mapped() {
-    let stamp = cache_stamp();
+    let base = cache_stamp();
+    let delta = delta_stamp();
+    let stamp = base.map(|(l, m)| (l, m, delta.0, delta.1));
     let same = {
         let g = MAPPED_STAMP.lock().unwrap_or_else(|e| e.into_inner());
         match (&*g, &stamp) {
@@ -1285,14 +1383,32 @@ fn ensure_mapped() {
     if same && is_ready() {
         return;
     }
-    if let Some(ix) = load_cache() {
-        let built = ix.built_unix;
+    // base 没变、只有 delta 变了：只重建覆盖层
+    let base_same = {
+        let g = MAPPED_STAMP.lock().unwrap_or_else(|e| e.into_inner());
+        match (&*g, base) {
+            (Some(cur), Some((l, m))) => cur.0 == l && cur.1 == m,
+            _ => false,
+        }
+    };
+    if base_same && is_ready() {
+        if let Some(path) = cache_path() {
+            let mut guard = lock();
+            if let Some(ix) = guard.as_mut() {
+                attach_delta_overlay(ix, &path);
+            }
+        }
+        if let Ok(mut g) = MAPPED_STAMP.lock() {
+            *g = stamp;
+        }
+        return;
+    }
+    if let Some(ix) = load_cache_with_delta() {
         *lock() = Some(Box::new(ix));
         if let Ok(mut g) = MAPPED_STAMP.lock() {
             *g = stamp;
         }
         // 不 adopt_cache：读者不维护日志，也不做增量刷新
-        let _ = built;
     }
 }
 
@@ -1416,8 +1532,29 @@ fn current_usn_state() -> std::collections::HashMap<String, crate::usn::VolState
 /// 失败时**不动** `SAVED_GEN`：内容代数保持「已保存 < 当前」，
 /// 下一轮维护会继续重试；否则读者会永远停在旧快照。
 pub fn persist_if_dirty() {
-    if SAVED_GEN.load(Ordering::Relaxed) == CONTENT_GEN.load(Ordering::Relaxed) {
+    let cur = CONTENT_GEN.load(Ordering::Relaxed);
+    if SAVED_GEN.load(Ordering::Relaxed) == cur && delta_local_pending() == 0 {
         return;
+    }
+    // 本线程还攒着没落盘的增量：先试 append 增量段（这是常态路径）。
+    let ops = delta_take_local();
+    if !ops.is_empty() {
+        match append_delta_segment(&ops) {
+            DeltaAppend::Ok => {
+                SAVED_GEN.fetch_max(cur, Ordering::SeqCst);
+                if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
+                    clear_dirty_pending();
+                }
+                return;
+            }
+            DeltaAppend::NeedCompaction => {
+                if publish_cache() {
+                    return;
+                }
+            }
+            // append 写不了：回退「整份 publish」（宁可写得多，不丢变更）
+            DeltaAppend::Fail => {}
+        }
     }
     if !publish_throttled() && std::env::var_os("RUST_SEEK_DEBUG").is_some() {
         eprintln!("[debug] persist_if_dirty: 缓存发布失败或未到最小间隔，保持脏，等待重试");
@@ -1797,17 +1934,17 @@ pub fn refresh_now() -> bool {
 
 fn refresh_now_mode(allow_full_sweep: bool) -> bool {
     let Some(_slot) = RefreshSlot::acquire() else { return false };
-    let (ok, changed) = {
+    let (ok, changed, gen) = {
         let mut guard = lock();
         let Some(index) = guard.as_mut() else { return false };
-        refresh_with_mode(index, allow_full_sweep)
+        let (ok, changed) = refresh_with_mode(index, allow_full_sweep);
+        (ok, changed, CONTENT_GEN.load(Ordering::SeqCst))
     };
-    // 790MB 序列化 + 写盘都放到索引锁外：否则写者自己的查询会被整份缓存写盘堵住。
-    // 失败不推进 SAVED_GEN，下一轮维护会重试。
-    if ok && changed && SAVED_GEN.load(Ordering::SeqCst) != CONTENT_GEN.load(Ordering::SeqCst) {
-        // 刷新路径可能每秒被叫一次（实时输入）：发布必须限流，否则整份 765MB 缓存
-        // 会被反复重写，磁盘永远打满。定时维护循环仍会重试，只是不会更频繁。
-        let _ = publish_throttled();
+    // T1.1a：刷新产生的净变化只 append 到增量段（不受 120s 发布节流限制，读者
+    // 一两秒内就能看到）；只有 compaction 阈值/失配/损坏才整份重写 base。
+    // 序列化 + 写盘都在索引锁外。失败不推进 SAVED_GEN，下一轮维护会重试。
+    if ok && changed && SAVED_GEN.load(Ordering::SeqCst) != gen {
+        let _ = flush_after_refresh(gen);
     }
     ok
 }
@@ -1887,10 +2024,13 @@ pub fn spawn_refresh_async() -> bool {
             bump_content_gen();
             changed = true;
         }
+        // 代数必须在持锁时取：锁外可能又有别的刷新推进它
+        let gen = CONTENT_GEN.load(Ordering::SeqCst);
         drop(guard);
-        // 序列化与写盘不持索引锁；失败保持脏，下一轮维护重试
-        if changed {
-            let _ = publish_throttled();
+        // T1.1a：净变化 append 增量段（锁外）；compaction 才整份写盘。
+        // 失败保持脏，下一轮维护重试或回退整份 publish。
+        if changed && SAVED_GEN.load(Ordering::SeqCst) != gen {
+            let _ = flush_after_refresh(gen);
         }
     });
     true
@@ -2110,7 +2250,9 @@ static IS_GUI: AtomicBool = AtomicBool::new(false);
 /// 当前角色：true = 只读读者（GUI 在世，索引由它维护）。
 static READER_MODE: AtomicBool = AtomicBool::new(false);
 /// 当前映射对应的缓存文件戳（长度, mtime），用来判断「文件换了，要重映射」。
-static MAPPED_STAMP: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+/// 读者映射戳：(base_len, base_mtime, delta_len, delta_mtime)。
+/// T1.1a 起 delta 追加也要触发重映射/重载覆盖层，否则读者看不到增量。
+static MAPPED_STAMP: Mutex<Option<(u64, u64, u64, u64)>> = Mutex::new(None);
 /// 内存索引内容改动代数 / 上次落盘时的代数。
 /// 只读读者靠缓存文件看世界，写者必须把「内容变了」及时发布出去，
 /// 否则读者会一直停在旧快照（实测遇到过 13 分钟没更新的情况）。
@@ -3485,7 +3627,17 @@ fn apply_direct_child_ops(index: &mut Index, diff: &DriveRootDiff) -> bool {
     }
     let drops = merge_ranges(drops);
 
-    // 新增/更新：路径追加到 blob 尾部，条目按路径序归并（与 refresh_in_place 同法）。
+    // T1.1a：被丢掉的旧条目写 DEL（新增/更新稍后写 SET，顺序保证后写覆盖先写）。
+    {
+        let blob = index.blob();
+        for &(lo, hi) in &drops {
+            for item in &index.items()[lo..hi] {
+                delta_note_del(path_of(blob, item));
+            }
+        }
+    }
+
+    // 新增/更新：路径追加到 blob 尾部，条目按路径序归并（与 refresh_impl 同法）。
     let mut adds: Vec<(Box<str>, u64, u64)> =
         Vec::with_capacity(diff.file_adds.len() + diff.file_updates.len());
     adds.extend(diff.file_adds.iter().cloned());
@@ -3496,6 +3648,10 @@ fn apply_direct_child_ops(index: &mut Index, diff: &DriveRootDiff) -> bool {
     let add_bytes: usize = adds.iter().map(|(p, _, _)| p.len()).sum();
     if index.blob().len() + add_bytes > u32::MAX as usize {
         return false;
+    }
+    // T1.1a：新增/更新（都是文件级直接子项）写 SET
+    for (path, size, mtime) in &adds {
+        delta_note_set(path, *size, *mtime, false);
     }
 
     if !drops.is_empty() || !adds.is_empty() {
@@ -3593,6 +3749,20 @@ fn apply_drive_root_diff(
     diff: &DriveRootDiff,
     background: bool,
 ) -> bool {
+    // T1.1a：失败时把这一轮已记下的增量操作整批丢弃（与 refresh_in_place 同口径）
+    let mark = delta_mark();
+    let ok = apply_drive_root_diff_impl(index, diff, background);
+    if !ok {
+        delta_rollback(mark);
+    }
+    ok
+}
+
+fn apply_drive_root_diff_impl(
+    index: &mut Index,
+    diff: &DriveRootDiff,
+    background: bool,
+) -> bool {
     let enum_keys = diff.enum_keys();
     if !enum_keys.is_empty() && !refresh_in_place(index, Some(enum_keys), background) {
         return false;
@@ -3611,7 +3781,31 @@ fn apply_drive_root_diff(
 /// 脏目录通常几十个，所以整次刷新通常在几十毫秒量级。
 ///
 /// 返回 false 表示这次刷新不可信（旧内容原样恢复，调用方继续用旧快照）。
+///
+/// T1.1a：包一层增量段捕获的「回滚点」——刷新失败时把这轮已经记下的
+/// SET/DEL 全部丢弃（绝不能把没应用成功的变更写给读者）。
 fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bool) -> bool {
+    let mark = delta_mark();
+    let ok = refresh_in_place_impl(index, hint, background);
+    if !ok {
+        delta_rollback(mark);
+    }
+    ok
+}
+
+fn refresh_in_place_impl(
+    index: &mut Index,
+    hint: Option<Vec<String>>,
+    background: bool,
+) -> bool {
+    // 读者→写者身份切换：内存里若还挂着 delta 覆盖层，先丢掉它并让全盘巡兜底，
+    // 绝不能让「base 表 + 旧覆盖层」这种混合视图参与刷新（会产生重复条目）。
+    if !index.overlay.is_empty() {
+        index.overlay = DeltaOverlay::default();
+        index.fresh_unix = index.built_unix;
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        let _ = delta_take_local();
+    }
     let t_start = Instant::now();
     // T1.4：hint 为 None 就是一次全盘 stat 巡（最贵的路径），单独计数。
     if hint.is_none() {
@@ -3934,6 +4128,10 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
 
     item_drop.sort_unstable();
     dir_drop.sort_unstable();
+
+    // T1.1a：捕获本轮相对 base 的净变化（发布增量段用）。此时 old_items / fresh /
+    // item_drop 都在手边，代价 O(fresh + 被丢条目数)，与整盘条目数无关。
+    delta_capture_plan(&index.blob(), &old_items, &item_drop, &fresh);
 
     // ---- 第 4 步：拼新表 ----
     let kept_len = old_items.len() - covered(&item_drop);
@@ -4582,6 +4780,8 @@ fn build_with_match(
         built_unix: build_started,
         complete,
         incomplete_dirs: false,
+        overlay: DeltaOverlay::default(),
+        fresh_unix: build_started,
     };
     if complete {
         // 只记录，不落盘：等调用方 save_cache 成功后再 stamp，避免 ID 比缓存新。
@@ -4920,6 +5120,9 @@ fn load_cache_from(path: &Path) -> Option<Index> {
         built_unix,
         complete: flags & FLAG_COMPLETE != 0,
         incomplete_dirs: flags & FLAG_INCOMPLETE_DIRS != 0,
+        // 基座载入一律先按 base 作答；读者由 `attach_delta_overlay` 再叠增量段。
+        overlay: DeltaOverlay::default(),
+        fresh_unix: built_unix,
     };
     STATS_LOAD_US.store(t_enter.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(index)
@@ -5239,6 +5442,14 @@ fn publish_to(path: &Path) -> bool {
     STATS_PUBLISH_COUNT.fetch_add(1, Ordering::Relaxed);
     STATS_PUBLISH_BYTES.fetch_add(written, Ordering::Relaxed);
     LAST_PUBLISH_UNIX.store(now_unix(), Ordering::Relaxed);
+    // T1.1a：base 换代 ⇒ 旧增量段全部作废。成功发布后删除 delta（读者按 base 作答）；
+    // 删不掉也不影响正确性：段头的 base 标签对不上，读者会忽略。
+    if std::fs::remove_file(delta_path_for(path)).is_ok() {
+        STATS_COMPACTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    reset_delta_writer_state();
+    STATS_DELTA_SEGMENTS.store(0, Ordering::Relaxed);
+    STATS_DELTA_BYTES.store(0, Ordering::Relaxed);
     // 新缓存代表「此刻的文件系统」，之前那份日志描述的空窗已经归零。
     // 只对正式缓存生效：测试写到临时目录时不能删生产日志。
     if cache_path().as_deref() == Some(path) {
@@ -5283,6 +5494,670 @@ fn write_cache_bytes(buf: &[u8], path: &std::path::Path, snapshot_gen: u64) -> b
     true
 }
 
+// ---------- 发布增量段（T1.1a）：index-v1.delta ----------
+//
+// 背景：写者此前每约 120 s 把整份缓存（400 MB+）重写一次，而一轮增量刷新真正
+// 变化的路径通常只有几十到几千条。这里在 base 快照之外维护一个**只追加**的段
+// 文件：每轮刷新后把净变化（SET/DEL）编码成一段 append 进去，读者在 mmap 的
+// base 之上叠一个内存覆盖层。只有失配 / 段数或体积超阈值 / delta 损坏时才整份
+// 重写 base（compaction），常态不再产生 400 MB 级写放大。
+//
+// 格式（小端）：
+//   段头 32 B：magic "RSKDLT\x01\x00" | seg_seq u64 | base_built_unix u64
+//              | ops_count u32 | reserved u32（= base 文件标签）
+//   操作：op u8（1=SET, 2=DEL）| reserved u8 | path_len u16 | size u64 | mtime u64
+//         | kind u8（0=文件,1=目录）| pad u8 | path bytes（UTF-8，正斜杠）
+//
+// reserved 存 base 文件标签（长度 + mtime 的混合哈希）：base 在同一秒内换代时
+// built_unix 可能相同，只比 built_unix 会把旧 delta 套到新 base 上（会复活已删
+// 路径）。标签不符 ⇒ delta 作废、按 base 作答。
+//
+// 失败语义：delta 损坏 / 版本不符 / 标签不符 ⇒ 忽略 delta 按 base 作答
+// （degraded 只有「损坏」才置位），绝不 panic、绝不给比 base 更少的结果；
+// 写侧 append 失败 ⇒ 保持脏，下一轮重试 append 或回退整份 publish（宁可写得多，
+// 不丢变更）。
+const DELTA_MAGIC: &[u8; 8] = b"RSKDLT\x01\x00";
+const DELTA_HDR: usize = 32;
+const DELTA_OP_HDR: usize = 22;
+/// 段数 / 文件体积超过任一阈值就 compaction 一次（整份重写 base 并删除 delta）。
+/// 规范默认值：64 段 / 32 MB；可用环境变量覆盖（调参/验收对照用，不改变默认行为）。
+const DELTA_MAX_SEGMENTS_DEFAULT: u32 = 64;
+const DELTA_MAX_BYTES_DEFAULT: u64 = 32 * 1024 * 1024;
+
+fn delta_max_segments() -> u32 {
+    std::env::var("RUST_SEEK_DELTA_SEGMENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DELTA_MAX_SEGMENTS_DEFAULT)
+}
+
+fn delta_max_bytes() -> u64 {
+    std::env::var("RUST_SEEK_DELTA_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DELTA_MAX_BYTES_DEFAULT)
+}
+
+fn delta_path_for(base: &Path) -> PathBuf {
+    base.with_file_name("index-v1.delta")
+}
+
+/// base 文件标签：把「长度 + mtime(ns)」混成 32 位，写进段头的 reserved。
+/// 作用是把「同一秒内 base 换代」也区分开（built_unix 是秒级的）。
+fn base_tag_of(len: u64, mtime_nanos: u64) -> u32 {
+    let mut h = len.wrapping_mul(0x9E37_79B1_85EB_CA87);
+    h ^= mtime_nanos.rotate_left(31);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 29;
+    (h as u32) ^ ((h >> 32) as u32)
+}
+
+/// 一条发布增量操作：SET 用最终值覆盖该路径，DEL 是墓碑。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeltaOp {
+    set: bool,
+    path: String,
+    size: u64,
+    mtime: u64,
+    is_dir: bool,
+}
+
+impl DeltaOp {
+    fn set(path: &str, size: u64, mtime: u64, is_dir: bool) -> Self {
+        DeltaOp { set: true, path: path.to_string(), size, mtime, is_dir }
+    }
+    fn del(path: &str) -> Self {
+        DeltaOp { set: false, path: path.to_string(), size: 0, mtime: 0, is_dir: false }
+    }
+}
+
+/// base 快照之上的覆盖层：`added` 按路径升序去重（同路径后写覆盖先写），
+/// `removed` 是最终不可见的墓碑。两者互斥：后写决定可见性。
+#[derive(Default, Clone)]
+struct DeltaOverlay {
+    added: Vec<(String, u64, u64, bool)>,
+    removed: HashSet<String>,
+}
+
+impl DeltaOverlay {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    fn find(&self, path: &str) -> Option<&(String, u64, u64, bool)> {
+        self.added
+            .binary_search_by(|e| e.0.as_str().cmp(path))
+            .ok()
+            .map(|i| &self.added[i])
+    }
+
+    /// 按「操作流 + 后写覆盖先写」构建覆盖层。
+    fn from_ops(ops: &[DeltaOp]) -> Self {
+        let mut map: std::collections::HashMap<&str, (u64, u64, bool)> =
+            std::collections::HashMap::new();
+        let mut removed: HashSet<&str> = HashSet::new();
+        for op in ops {
+            if op.set {
+                removed.remove(op.path.as_str());
+                map.insert(op.path.as_str(), (op.size, op.mtime, op.is_dir));
+            } else {
+                map.remove(op.path.as_str());
+                removed.insert(op.path.as_str());
+            }
+        }
+        let mut added: Vec<(String, u64, u64, bool)> = map
+            .into_iter()
+            .map(|(p, (size, mtime, is_dir))| (p.to_string(), size, mtime, is_dir))
+            .collect();
+        added.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        DeltaOverlay { added, removed: removed.into_iter().map(str::to_string).collect() }
+    }
+}
+
+/// 一个已解析段的头 + 操作区边界。
+#[derive(Clone, Copy, Debug)]
+struct DeltaSegmentHdr {
+    seq: u64,
+    base_unix: u64,
+    tag: u32,
+    ops_count: u32,
+    ops_start: usize,
+    end: usize,
+}
+
+/// 顺序扫描全部段头（不解析路径文本），返回 None = 结构损坏。
+fn scan_delta_segments(raw: &[u8]) -> Option<Vec<DeltaSegmentHdr>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if pos + DELTA_HDR > raw.len() || &raw[pos..pos + 8] != DELTA_MAGIC {
+            return None;
+        }
+        let seq = u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().ok()?);
+        let base_unix = u64::from_le_bytes(raw[pos + 16..pos + 24].try_into().ok()?);
+        let ops_count = u32::from_le_bytes(raw[pos + 24..pos + 28].try_into().ok()?);
+        let tag = u32::from_le_bytes(raw[pos + 28..pos + 32].try_into().ok()?);
+        let ops_start = pos + DELTA_HDR;
+        let mut p = ops_start;
+        for _ in 0..ops_count {
+            if p + DELTA_OP_HDR > raw.len() {
+                return None;
+            }
+            let op = raw[p];
+            let path_len = u16::from_le_bytes(raw[p + 2..p + 4].try_into().ok()?) as usize;
+            if (op != 1 && op != 2) || path_len == 0 {
+                return None;
+            }
+            let end = p + DELTA_OP_HDR + path_len;
+            if end > raw.len() {
+                return None;
+            }
+            p = end;
+        }
+        out.push(DeltaSegmentHdr { seq, base_unix, tag, ops_count, ops_start, end: p });
+        pos = p;
+    }
+    Some(out)
+}
+
+fn decode_delta_ops(raw: &[u8], h: &DeltaSegmentHdr) -> Option<Vec<DeltaOp>> {
+    let mut ops = Vec::with_capacity(h.ops_count as usize);
+    let mut p = h.ops_start;
+    for _ in 0..h.ops_count {
+        let op = raw[p];
+        let path_len = u16::from_le_bytes(raw[p + 2..p + 4].try_into().ok()?) as usize;
+        let size = u64::from_le_bytes(raw[p + 4..p + 12].try_into().ok()?);
+        let mtime = u64::from_le_bytes(raw[p + 12..p + 20].try_into().ok()?);
+        let kind = raw[p + 20];
+        let path = std::str::from_utf8(&raw[p + DELTA_OP_HDR..p + DELTA_OP_HDR + path_len]).ok()?;
+        ops.push(DeltaOp {
+            set: op == 1,
+            path: path.to_string(),
+            size,
+            mtime,
+            is_dir: kind == 1,
+        });
+        p += DELTA_OP_HDR + path_len;
+    }
+    if p != h.end {
+        return None;
+    }
+    Some(ops)
+}
+
+fn encode_delta_segment(seq: u64, base_unix: u64, tag: u32, ops: &[DeltaOp]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(DELTA_HDR + ops.len() * (DELTA_OP_HDR + 48));
+    buf.extend_from_slice(DELTA_MAGIC);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&base_unix.to_le_bytes());
+    buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&tag.to_le_bytes());
+    for op in ops {
+        let path = op.path.as_bytes();
+        let path_len = path.len().min(u16::MAX as usize);
+        buf.push(if op.set { 1 } else { 2 });
+        buf.push(0);
+        buf.extend_from_slice(&(path_len as u16).to_le_bytes());
+        buf.extend_from_slice(&op.size.to_le_bytes());
+        buf.extend_from_slice(&op.mtime.to_le_bytes());
+        buf.push(if op.is_dir { 1 } else { 0 });
+        buf.push(0);
+        buf.extend_from_slice(&path[..path_len]);
+    }
+    buf
+}
+
+/// delta 文件相对当前 base 的状态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeltaState {
+    /// 没有 delta 文件（或空文件）：按 base 作答
+    Absent,
+    /// 正常应用
+    Loaded,
+    /// 自洽但与 base 换代不匹配：忽略（正常情形，不算退化）
+    Stale,
+    /// 损坏 / 版本不符：忽略并按 base 作答，同时标 degraded
+    Degraded,
+}
+
+struct DeltaLoad {
+    overlay: DeltaOverlay,
+    state: DeltaState,
+    segments: usize,
+    bytes: u64,
+    fresh_unix: u64,
+}
+
+impl Default for DeltaLoad {
+    fn default() -> Self {
+        DeltaLoad {
+            overlay: DeltaOverlay::default(),
+            state: DeltaState::Absent,
+            segments: 0,
+            bytes: 0,
+            fresh_unix: 0,
+        }
+    }
+}
+
+/// 读 delta 文件并按 base 身份校验、构建覆盖层。任何异常都不 panic。
+fn load_delta_overlay(path: &Path, base_unix: u64, base_tag: u32) -> DeltaLoad {
+    let mut out = DeltaLoad::default();
+    let Ok(md) = std::fs::metadata(path) else { return out };
+    if !md.is_file() {
+        return out;
+    }
+    out.bytes = md.len();
+    out.fresh_unix = unix_secs(md.modified().ok());
+    if md.len() == 0 {
+        return out;
+    }
+    let Ok(raw) = std::fs::read(path) else {
+        out.state = DeltaState::Degraded;
+        return out;
+    };
+    let Some(segments) = scan_delta_segments(&raw) else {
+        out.state = DeltaState::Degraded;
+        return out;
+    };
+    let Some(first) = segments.first() else {
+        return out;
+    };
+    if first.base_unix != base_unix || first.tag != base_tag {
+        out.state = DeltaState::Stale;
+        return out;
+    }
+    if segments.iter().any(|s| s.base_unix != base_unix || s.tag != base_tag) {
+        // 同一文件里混了两代 base：整份作废（比只取一半安全）
+        out.state = DeltaState::Degraded;
+        return out;
+    }
+    let mut ops: Vec<DeltaOp> = Vec::new();
+    for seg in &segments {
+        let Some(mut o) = decode_delta_ops(&raw, seg) else {
+            out.state = DeltaState::Degraded;
+            return out;
+        };
+        ops.append(&mut o);
+    }
+    out.overlay = DeltaOverlay::from_ops(&ops);
+    out.segments = segments.len();
+    out.bytes = raw.len() as u64;
+    out.state = DeltaState::Loaded;
+    out
+}
+/// 路径的最后一段（与 base 条目的 name 同口径）。
+fn delta_name_of(path: &str) -> &str {
+    path.rfind('/').map_or(path, |i| &path[i + 1..])
+}
+
+/// overlay 用的根范围判断：与 base 的 `norm_prefix` 同口径；大小写不一致时
+/// 放宽为忽略大小写（base 那条路径走 loose 线性比，overlay 照做，避免漏）。
+fn delta_in_roots(roots: &[String], path: &str) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    roots.iter().any(|root| {
+        let prefix = norm_prefix(root);
+        path.get(..prefix.len())
+            .map_or(false, |head| head == prefix || head.eq_ignore_ascii_case(&prefix))
+    })
+}
+
+/// 把覆盖层套到 `query_with` 的结果上：先删墓碑、再用 overlay 元数据覆盖同路径
+/// 的 base 命中，最后追加 base 里没有的 overlay 新增项（保持结果集语义：
+/// overlay 里有的路径以 overlay 为准，且只出现一次）。
+fn apply_overlay_to_query<M: ItemMatcher + ?Sized>(
+    index: &Index,
+    matcher: &M,
+    roots: &[String],
+    exts: &HashSet<String>,
+    hits: &mut Vec<Hit>,
+    max: usize,
+    truncated: &mut bool,
+) {
+    let overlay = &index.overlay;
+    if overlay.is_empty() {
+        return;
+    }
+    if !overlay.removed.is_empty() {
+        hits.retain(|h| !overlay.removed.contains(&h.path));
+    }
+    if !overlay.added.is_empty() {
+        for h in hits.iter_mut() {
+            if let Some(e) = overlay.find(&h.path) {
+                h.size = e.1;
+                h.mtime = e.2;
+                h.is_dir = e.3;
+            }
+        }
+        let seen: HashSet<String> = hits.iter().map(|h| h.path.clone()).collect();
+        for (path, size, mtime, is_dir) in &overlay.added {
+            if seen.contains(path.as_str()) {
+                continue;
+            }
+            let name = delta_name_of(path);
+            if !exts.is_empty() && (*is_dir || !ext_matches(name, exts)) {
+                continue;
+            }
+            if !delta_in_roots(roots, path) || !matcher.matches(name, path) {
+                continue;
+            }
+            hits.push(Hit { path: path.clone(), size: *size, mtime: *mtime, is_dir: *is_dir });
+        }
+    }
+    if hits.len() > max {
+        hits.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        hits.truncate(max);
+        *truncated = true;
+    }
+}
+
+/// 把覆盖层套到 `candidates` 的结果上（内容搜索候选：只要文件 + 扩展名/根）。
+fn apply_overlay_to_candidates(
+    index: &Index,
+    roots: &[String],
+    exts: &HashSet<String>,
+    hits: &mut Vec<Hit>,
+    max: usize,
+    truncated: &mut bool,
+) {
+    let overlay = &index.overlay;
+    if overlay.is_empty() {
+        return;
+    }
+    if !overlay.removed.is_empty() {
+        hits.retain(|h| !overlay.removed.contains(&h.path));
+    }
+    if !overlay.added.is_empty() {
+        for h in hits.iter_mut() {
+            if let Some(e) = overlay.find(&h.path) {
+                h.size = e.1;
+                h.mtime = e.2;
+            }
+        }
+        let seen: HashSet<String> = hits.iter().map(|h| h.path.clone()).collect();
+        for (path, size, mtime, is_dir) in &overlay.added {
+            if *is_dir || seen.contains(path.as_str()) {
+                continue;
+            }
+            if !exts.is_empty() && !ext_matches(delta_name_of(path), exts) {
+                continue;
+            }
+            if !delta_in_roots(roots, path) {
+                continue;
+            }
+            hits.push(Hit { path: path.clone(), size: *size, mtime: *mtime, is_dir: false });
+        }
+    }
+    if hits.len() > max {
+        hits.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        hits.truncate(max);
+        *truncated = true;
+    }
+}
+
+/// 前缀是否被 overlay 覆盖（`prefix_covered` 用）：base 没覆盖时，delta 里
+/// 新增的目录/文件也可能让这个根变成「有覆盖」。
+fn delta_covers_prefix(index: &Index, prefix: &str) -> bool {
+    if index.overlay.added.is_empty() {
+        return false;
+    }
+    index.overlay.added.iter().any(|(path, ..)| {
+        path.get(..prefix.len())
+            .map_or(false, |head| head == prefix || head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+// ---- 写侧：只追加段文件 ----
+
+#[derive(Default)]
+struct DeltaWriteState {
+    inited: bool,
+    len: u64,
+    seq: u32,
+    base_unix: u64,
+    tag: u32,
+}
+
+static DELTA_WSTATE: Mutex<DeltaWriteState> = Mutex::new(DeltaWriteState {
+    inited: false,
+    len: 0,
+    seq: 0,
+    base_unix: 0,
+    tag: 0,
+});
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeltaAppend {
+    Ok,
+    /// base 已换代 / delta 损坏 / 超过段数或体积阈值：需要整份 publish（compaction）
+    NeedCompaction,
+    /// 本次写不了（磁盘错误 / 抢不到跨进程租约）：保持脏，下一轮重试
+    Fail,
+}
+
+fn reset_delta_writer_state() {
+    *DELTA_WSTATE.lock().unwrap_or_else(|e| e.into_inner()) = DeltaWriteState::default();
+}
+
+/// 读 base 文件的（built_unix, tag）。base 不存在/不是 v7 ⇒ None（此时不能写 delta）。
+fn read_base_identity(base: &Path) -> Option<(u64, u32)> {
+    let md = std::fs::metadata(base).ok()?;
+    if !md.is_file() || md.len() < 16 {
+        return None;
+    }
+    let mut head = [0u8; 16];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(base).ok()?;
+        f.read_exact(&mut head).ok()?;
+    }
+    if &head[..8] != MAGIC {
+        return None;
+    }
+    let built = u64::from_le_bytes(head[8..16].try_into().ok()?);
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((built, base_tag_of(md.len(), mtime)))
+}
+
+/// 把一段操作 append 到 `base` 同目录的 delta 文件（不加跨进程租约；测试直接用）。
+fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
+    if ops.is_empty() {
+        return DeltaAppend::Ok;
+    }
+    let Some((base_unix, tag)) = read_base_identity(base) else {
+        return DeltaAppend::NeedCompaction;
+    };
+    let dpath = delta_path_for(base);
+    let mut st = DELTA_WSTATE.lock().unwrap_or_else(|e| e.into_inner());
+    let file_len = std::fs::metadata(&dpath).map(|m| m.len()).unwrap_or(0);
+
+    if file_len == 0 {
+        *st = DeltaWriteState { inited: true, ..Default::default() };
+    } else if !st.inited || st.base_unix != base_unix || st.tag != tag || st.len != file_len {
+        // 进程刚启动 / 文件被别的写者动过：重新扫段头把状态对齐
+        let Ok(raw) = std::fs::read(&dpath) else { return DeltaAppend::Fail };
+        let Some(segs) = scan_delta_segments(&raw) else {
+            // 损坏文件：整份 publish 覆盖它，别让读者永远停在坏 delta 上
+            return DeltaAppend::NeedCompaction;
+        };
+        match segs.last() {
+            Some(last) if last.base_unix == base_unix && last.tag == tag => {
+                if last.seq > u32::MAX as u64 {
+                    return DeltaAppend::NeedCompaction;
+                }
+                st.inited = true;
+                st.len = file_len;
+                st.seq = last.seq as u32;
+                st.base_unix = base_unix;
+                st.tag = tag;
+            }
+            Some(_) => return DeltaAppend::NeedCompaction,
+            None => *st = DeltaWriteState { inited: true, ..Default::default() },
+        }
+    }
+
+    let seq = st.seq + 1;
+    if st.seq >= delta_max_segments() {
+        return DeltaAppend::NeedCompaction;
+    }
+    let buf = encode_delta_segment(seq as u64, base_unix, tag, ops);
+    if st.len + buf.len() as u64 > delta_max_bytes() {
+        return DeltaAppend::NeedCompaction;
+    }
+    let opened = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&dpath);
+    let Ok(mut file) = opened else { return DeltaAppend::Fail };
+    let ok = file
+        .write_all(&buf)
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_data());
+    drop(file);
+    if ok.is_err() {
+        // 半截段会毒化整个 delta 文件：删掉，下一轮走 compaction 重建 base
+        let _ = std::fs::remove_file(&dpath);
+        st.inited = false;
+        return DeltaAppend::NeedCompaction;
+    }
+    st.inited = true;
+    st.len += buf.len() as u64;
+    st.seq = seq;
+    st.base_unix = base_unix;
+    st.tag = tag;
+    STATS_DELTA_SEGMENTS.store(st.seq as u64, Ordering::Relaxed);
+    STATS_DELTA_BYTES.store(st.len, Ordering::Relaxed);
+    DELTA_DEGRADED.store(false, Ordering::Relaxed);
+    DeltaAppend::Ok
+}
+
+/// 生产写法：拿跨进程发布租约再 append，保证同一时刻只有一个进程写 delta。
+fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
+    let Some(base) = cache_path() else { return DeltaAppend::Fail };
+    let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
+        crate::lease::Acquire::Busy => return DeltaAppend::Fail,
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
+    append_delta_to(&base, ops)
+}
+
+// ---- 刷新 → 增量段的捕获 ----
+//
+// `refresh_in_place` / `apply_direct_child_ops` 在改表前就知道「哪些路径被丢、
+// 哪些新增/变了」，就地记进线程本地缓冲；刷新成功后由刷新线程取走 append。
+// 线程本地的原因：一次刷新只属于一个线程，且测试里直接调用刷新不会污染生产状态。
+thread_local! {
+    static DELTA_TLS: std::cell::RefCell<Vec<DeltaOp>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn delta_mark() -> usize {
+    DELTA_TLS.with(|c| c.borrow().len())
+}
+
+fn delta_rollback(mark: usize) {
+    let _ = DELTA_TLS.try_with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() > mark {
+            v.truncate(mark);
+        }
+    });
+}
+
+fn delta_note_set(path: &str, size: u64, mtime: u64, is_dir: bool) {
+    let _ = DELTA_TLS.try_with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            v.push(DeltaOp::set(path, size, mtime, is_dir));
+        }
+    });
+}
+
+fn delta_note_del(path: &str) {
+    let _ = DELTA_TLS.try_with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            v.push(DeltaOp::del(path));
+        }
+    });
+}
+
+fn delta_take_local() -> Vec<DeltaOp> {
+    DELTA_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+fn delta_local_pending() -> usize {
+    DELTA_TLS.with(|c| c.borrow().len())
+}
+
+/// 刷新后落盘（T1.1a）：优先 append 增量段；只有阈值/失配/损坏才整份 publish。
+/// 返回 true = 内容已经以某种形式落盘（读者能看到）。
+fn flush_after_refresh(gen: u64) -> bool {
+    let ops = delta_take_local();
+    if ops.is_empty() {
+        // 代数变了但没有净变化：没有可写的，直接推进「已保存」，避免白整份重写
+        SAVED_GEN.fetch_max(gen, Ordering::SeqCst);
+        if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
+            clear_dirty_pending();
+        }
+        return true;
+    }
+    match append_delta_segment(&ops) {
+        DeltaAppend::Ok => {
+            SAVED_GEN.fetch_max(gen, Ordering::SeqCst);
+            if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
+                clear_dirty_pending();
+            }
+            true
+        }
+        DeltaAppend::NeedCompaction => {
+            // 整份 publish 成功后 publish_to 会删掉 delta 并复位写侧状态
+            publish_cache()
+        }
+        DeltaAppend::Fail => false,
+    }
+}
+/// 从「旧条目表 + 被丢区间 + 重新枚举结果」算出本轮净变化：
+/// 被丢且没被重新枚举的路径 → DEL；新增或元数据变了的路径 → SET。
+/// 内容没变的条目一个操作都不写（这正是增量段远小于整份 base 的原因）。
+fn delta_capture_plan(
+    blob: &str,
+    old_items: &[Item],
+    item_drop: &[(usize, usize)],
+    fresh: &[(Box<str>, u64, u64)],
+) {
+    for &(lo, hi) in item_drop {
+        let hi = hi.min(old_items.len());
+        let lo = lo.min(hi);
+        for item in &old_items[lo..hi] {
+            let path = path_of(blob, item);
+            let re_added = fresh.binary_search_by(|f| f.0.as_ref().cmp(path)).is_ok();
+            if !re_added {
+                delta_note_del(path);
+            }
+        }
+    }
+    for (path, size, mtime) in fresh {
+        let changed = match old_items.binary_search_by(|it| path_of(blob, it).cmp(path.as_ref())) {
+            Ok(i) => {
+                let it = &old_items[i];
+                it.size != *size || it.mtime != *mtime
+            }
+            Err(_) => true,
+        };
+        if changed {
+            delta_note_set(path, *size, *mtime, *size == dir_item_size());
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     //! 索引层目前没有对外的 golden 对照，这里先钉住查询地基的两条不变量：
@@ -5450,6 +6325,8 @@ mod tests {
             built_unix: 0,
             complete: true,
             incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            fresh_unix: 0,
         }
     }
 
@@ -5813,6 +6690,8 @@ mod tests {
             built_unix: now_unix(),
             complete: true,
             incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            fresh_unix: 0,
         }
     }
 
@@ -5854,6 +6733,8 @@ mod tests {
             built_unix: now_unix(),
             complete: true,
             incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            fresh_unix: 0,
         }
     }
 
@@ -6518,6 +7399,8 @@ mod tests {
             built_unix: now_unix(),
             complete: true,
             incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            fresh_unix: 0,
         }
     }
 
@@ -6801,6 +7684,8 @@ mod tests {
             built_unix: now_unix(),
             complete: true,
             incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            fresh_unix: 0,
         };
         eprintln!("F:/ 直接子项 {} 个", disk.len());
 
@@ -6848,4 +7733,200 @@ mod tests {
         eprintln!("删除→索引不可见（走 refresh_in_place）：{gone:?}");
         drop(slot);
     }
-}
+
+    // ---------- T1.1a 发布增量段（index-v1.delta） ----------
+
+    fn delta_ops_sample() -> Vec<DeltaOp> {
+        vec![
+            DeltaOp::set("D:/work/a.txt", 10, 100, false),
+            DeltaOp::del("D:/work/gone.txt"),
+            DeltaOp::set("D:/work/sub", 0, 200, true),
+        ]
+    }
+
+    /// 段编码 → 扫描 → 解码必须原样往返（含中文路径、目录标记）。
+    #[test]
+    fn delta_segment_roundtrip() {
+        let mut ops = delta_ops_sample();
+        ops.push(DeltaOp::set("D:/归档/报告 2026.md", 4096, 1_700_000_000, false));
+        let raw = encode_delta_segment(7, 1_700_000_123, 0xDEAD_BEEF, &ops);
+        let expect_len = DELTA_HDR
+            + ops.iter().map(|o| DELTA_OP_HDR + o.path.len()).sum::<usize>();
+        assert_eq!(raw.len(), expect_len, "段长度必须与布局一致");
+        let segs = scan_delta_segments(&raw).expect("段结构必须可扫");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].seq, 7);
+        assert_eq!(segs[0].base_unix, 1_700_000_123);
+        assert_eq!(segs[0].tag, 0xDEAD_BEEF);
+        assert_eq!(segs[0].ops_count as usize, ops.len());
+        assert_eq!(decode_delta_ops(&raw, &segs[0]).expect("解码失败"), ops);
+        // 两段首尾相接也要能扫出来
+        let mut two = encode_delta_segment(1, 5, 6, &delta_ops_sample());
+        two.extend_from_slice(&encode_delta_segment(2, 5, 6, &delta_ops_sample()));
+        let segs2 = scan_delta_segments(&two).expect("两段文件必须可扫");
+        assert_eq!(segs2.len(), 2);
+        assert_eq!(segs2[1].seq, 2);
+    }
+
+    /// SET 覆盖同路径旧值、DEL 之后不可见；后写覆盖先写（SET 能把墓碑救回来）。
+    #[test]
+    fn delta_overlay_set_del_semantics() {
+        let ops = vec![
+            DeltaOp::set("D:/a/old.txt", 1, 1, false),
+            DeltaOp::set("D:/a/x.txt", 1, 1, false),
+            DeltaOp::set("D:/a/x.txt", 2, 2, false),
+            DeltaOp::set("D:/a/y.txt", 3, 3, false),
+            DeltaOp::del("D:/a/y.txt"),
+            DeltaOp::del("D:/a/never.txt"),
+        ];
+        let ov = DeltaOverlay::from_ops(&ops);
+        assert_eq!(ov.find("D:/a/x.txt").map(|e| (e.1, e.2)), Some((2, 2)));
+        assert!(ov.find("D:/a/y.txt").is_none());
+        assert!(ov.removed.contains("D:/a/y.txt"));
+        assert!(ov.find("D:/a/old.txt").is_some());
+        assert_eq!(ov.added.len(), 2, "added 必须按路径去重");
+        let ov2 = DeltaOverlay::from_ops(&[
+            DeltaOp::del("D:/a/z.txt"),
+            DeltaOp::set("D:/a/z.txt", 9, 9, false),
+        ]);
+        assert!(ov2.removed.is_empty());
+        assert_eq!(ov2.find("D:/a/z.txt").map(|e| e.1), Some(9));
+    }
+
+    /// 查询合并：DEL 过滤 base 命中、SET 覆盖同路径元数据、新增项追加且不重复。
+    #[test]
+    fn delta_query_applies_overlay() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = synth(&["D:/work/a.txt", "D:/work/gone.txt", "D:/work/keep.txt"]);
+        index.overlay = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/work/a.txt", 77, 88, false),
+            DeltaOp::del("D:/work/gone.txt"),
+            DeltaOp::set("D:/work/new.txt", 5, 6, false),
+        ]);
+        let mut slot = Some(index);
+        let a = query_installed(&mut slot, &[], "^a\\.txt$");
+        assert_eq!(a, vec!["D:/work/a.txt".to_string()], "overlay 路径不能重复");
+        let gone = query_installed(&mut slot, &[], "^gone\\.txt$");
+        assert!(gone.is_empty(), "DEL 后不该命中: {gone:?}");
+        let new = query_installed(&mut slot, &[], "^new\\.txt$");
+        assert_eq!(new, vec!["D:/work/new.txt".to_string()]);
+        let keep = query_installed(&mut slot, &[], "^keep\\.txt$");
+        assert_eq!(keep.len(), 1, "base 里没变的条目必须照常命中");
+        // 元数据以 overlay 为准
+        *lock() = slot.take().map(Box::new);
+        let re = Regex::new("^a\\.txt$").unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let (hits, ..) = query_with(&matcher, &[], &HashSet::new(), 50, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].size, hits[0].mtime), (77, 88));
+        slot = lock().take().map(|b| *b);
+        drop(slot);
+    }
+
+    /// base 换代（built_unix / 标签变了）后旧 delta 必须被忽略：不 panic、不算退化。
+    #[test]
+    fn delta_ignored_after_base_generation_change() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = test_cache_path("delta-gen");
+        let dpath = delta_path_for(&path);
+        CONTENT_GEN.store(1, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index()));
+        assert!(publish_to(&path), "发布测试 base 失败");
+        let (built, tag) = read_base_identity(&path).expect("base 头必须可读");
+        let raw = encode_delta_segment(1, built, tag, &delta_ops_sample());
+        std::fs::write(&dpath, &raw).unwrap();
+        let ok = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(ok.state, DeltaState::Loaded);
+        assert_eq!(ok.segments, 1);
+        assert!(ok.overlay.find("D:/work/a.txt").is_some());
+        // built_unix 变一个数：旧 delta 作废（正常换代，不算退化）
+        let stale = load_delta_overlay(&dpath, built + 1, tag);
+        assert_eq!(stale.state, DeltaState::Stale);
+        assert!(stale.overlay.is_empty());
+        // 同一秒内换代（built 相同、base 标签不同）也必须作废
+        let stale2 = load_delta_overlay(&dpath, built, tag ^ 1);
+        assert_eq!(stale2.state, DeltaState::Stale);
+        assert!(stale2.overlay.is_empty());
+        // 没有 delta 文件 = 纯 base 作答
+        let _ = std::fs::remove_file(&dpath);
+        assert_eq!(load_delta_overlay(&dpath, built, tag).state, DeltaState::Absent);
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 损坏 delta（魔数错 / 截断）⇒ 退化到 base，overlay 为空、degraded 标记可用。
+    #[test]
+    fn delta_corrupt_degrades_to_base() {
+        let root = t13_temp_root("delta-corrupt");
+        let dpath = root.join("index-v1.delta");
+        std::fs::write(&dpath, b"NOTADELTA-not-a-header").unwrap();
+        let res = load_delta_overlay(&dpath, 1, 2);
+        assert_eq!(res.state, DeltaState::Degraded);
+        assert!(res.overlay.is_empty());
+        let mut raw = encode_delta_segment(1, 1, 2, &[DeltaOp::set("D:/a/x.txt", 1, 1, false)]);
+        raw.truncate(raw.len() - 3);
+        std::fs::write(&dpath, &raw).unwrap();
+        let res2 = load_delta_overlay(&dpath, 1, 2);
+        assert_eq!(res2.state, DeltaState::Degraded);
+        assert!(res2.overlay.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// compaction：发布新 base 后 delta 文件必须被删除，旧覆盖层不再生效。
+    #[test]
+    fn delta_compaction_deletes_delta_file() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = test_cache_path("delta-compact");
+        let dpath = delta_path_for(&path);
+        CONTENT_GEN.store(1, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index()));
+        assert!(publish_to(&path), "首次发布失败");
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let appended = append_delta_to(&path, &[DeltaOp::set("C:/a/one.txt", 5, 5, false)]);
+        assert_eq!(appended, DeltaAppend::Ok);
+        assert!(dpath.is_file(), "append 后 delta 必须存在");
+        let loaded = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(loaded.state, DeltaState::Loaded);
+        assert_eq!(loaded.segments, 1);
+        // 再发布一次 base（= compaction）
+        CONTENT_GEN.store(2, Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index()));
+        assert!(publish_to(&path), "compaction 发布失败");
+        assert!(!dpath.exists(), "compaction 后 delta 必须被删除");
+        let after = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(after.state, DeltaState::Absent);
+        assert!(after.overlay.is_empty());
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 刷新路径必须把净变化捕获成 SET/DEL（写入侧接线的最小验证）。
+    #[test]
+    fn refresh_captures_delta_ops() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("delta-capture");
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let _ = delta_take_local();
+        std::fs::write(root.join("b.txt"), "yy").unwrap();
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        assert!(refresh_in_place(&mut index, Some(vec![root_key]), false));
+        let ops = delta_take_local();
+        assert!(
+            ops.iter().any(|o| o.set && o.path.ends_with("/b.txt")),
+            "新增文件必须产生 SET: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|o| !o.set && o.path.ends_with("/a.txt")),
+            "删除文件必须产生 DEL: {ops:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }}
+

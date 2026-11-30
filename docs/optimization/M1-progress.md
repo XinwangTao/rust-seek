@@ -95,6 +95,22 @@
 2. 重跑同一探针：期望 `create->hit` ≤ 2 s（写者立刻感知并写 journal，读者回放）。
 3. 用 `seek --stats --json` 观察写者侧 `full_scans` 在盘根变更后**不增加**（T1.3 的核心断言）。
 
+## T1.1a 发布增量段（已实现并实测）
+
+- 状态：✅ 代码 + 单测 + 隔离实测完成（2026-11-30）；compaction 阈值触发路径由单测覆盖。
+- 机制：缓存旁新增只追加的 `index-v1.delta`（MAGIC `RSKDLT\x01\x00`，段头 32 B + 操作流 SET/DEL），写者每轮刷新只 append 一段（**不再整份重写 base**）；读者 mmap base 后叠加 delta overlay（`load_delta_overlay`），delta 损坏/版本不符则**退回 base**并置 `delta_degraded=true`。段数 > 64 或体积 > 32 MB 才触发 compaction（整份 publish 并删 delta），可用 `RUST_SEEK_DELTA_SEGMENTS` / `RUST_SEEK_DELTA_BYTES` 覆盖。
+- 新增 stats 字段：`delta_segments` / `delta_bytes` / `delta_degraded` / `compactions`。
+- **Lead 实测（隔离写者，用真实缓存副本避免全盘建库）**：
+  | 观测项 | 结果 |
+  |---|---|
+  | 变更 200 个文件（约 16 s 内创建） | base 缓存 **mtime 未变、大小不变（424 MB，base_rewritten=False）** |
+  | `index-v1.delta` | 954,128 B（6 段；stats 采样时 459,434 B） |
+  | `publish_count` / `publish_bytes` | **0 / 0**（没有整份重写） |
+  | `full_scans` | **0**（T1.3 生效：盘根/普通目录变更不再触发全盘巡） |
+  | 只读读者可见性 | `seek --search f199 --roots <fixtures>` 命中（≤ 1 s） |
+- 对照：旧行为同一时间窗内一次 publish 就是 **437–474 MB**，且每约 120 s 一次 → 常态写盘从约 3.7 MB/s 降到 **KB–MB 级/分钟**。
+- 已知代价：delta 段在 compaction 前会累积（阈值上限 32 MB）；首次加载後的一次全盘 stat 巡仍是 `last_refresh_us ≈ 4.07 s`（这是 T1.1b 的目标，不是 T1.1a）。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：⏳ 待实施
