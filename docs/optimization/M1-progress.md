@@ -869,3 +869,99 @@ $env:LOCALAPPDATA='F:/projects/rust-seek/target/t11g-cold/iso'; target/verify-t1
 ```
 产物：`target/t11g-cold/`（隔离 v8/v7 副本 + pressure.bin）、`target/verify-t11g*`（构建目录）、`target/t11g-tools/hashvec.rs`（哈希向量独立实现）。用户实例（`F:/整理/03-Rust项目/rust-seek/target/release/rust-seek.exe`，pid 10168）与真实缓存目录全程未动。
 
+## 16. T1.1h 监听给出的文件名 → 定点 stat（2026-12-01 00:10–01:00，工作树未提交）
+
+- 状态：**代码 / 单测 / release 构建 / 真实缓存隔离写者实测全部完成**；裸全量 `cargo test --lib` = **350 passed / 0 failed / 22 ignored**（连跑 3 次）。
+- 只改 `src/index.rs` + 本文档；产物在 `target/verify-t11h*`、`target/t11h-*`；未 commit，未改 MCP/GUI/QoS/CLI/Cargo，未触碰用户实例（`F:/整理/03-Rust项目/rust-seek/target/release/rust-seek.exe`）与真实缓存目录。
+- 一句话结论：**热目录不再每轮 `FindNextFile` 整棵重枚举**。5 万直子项热目录里每轮改 2 个文件：单轮刷新 **P50 77.8 ms → 1.75 ms、P95 223.9 ms → 2.67 ms（44× / 84×）**，P95 远低于 50 ms 门槛；隔离写者同窗口 P50 **179.7 ms → 48.8 ms**，热目录出现在整枚举 worklist **47/47 轮 → 0/53 轮**。
+
+### 16.1 根因（承接 §13 / T1.1f 的硬下界）
+
+- `F:/cache/temp` 有 8 万+ 直接子项，只要它每轮都脏，刷新就必须用 `FindNextFile` 整棵重枚举（裸枚举 64 ms+，单目录无法并行）⇒ 刷新 P95 不可能低于 64 ms，CPU 也降不下来。
+- 但 `ReadDirectoryChangesW` 的 `FILE_NOTIFY_INFORMATION` **本来就带具体子项名**：旧代码只用它推导「哪个目录脏」，然后把整个目录重枚举——名字被丢掉了。
+
+### 16.2 实现（全部在 `src/index.rs`）
+
+1. **脏队列三件套**（单锁，避免半截状态）：`DIRTY = Mutex<Option<DirtyQueues>>`，含 `dirs` / `names: HashMap<dir, HashSet<name>>` / `full: HashSet<dir>`。`full` **单调优先**：journal 回放、USN、FSEvents、刷新失败回灌等「只能给目录」的来源一律记 full，之后到达的名字事件**不得**把它降级为定点（否则会漏掉那部分变更）。
+   上限保护：单目录名字 2,000、全进程名字 100,000、待处理脏目录 20,000，任一超限该目录回落整目录枚举（不丢变更，只多花一次枚举）。
+2. **`collect_changes`** 在解析出名字后调 `note_dirty_named(dir, name)`；`RENAMED_OLD/NEW` 各记一条（旧名 stat 不到 ⇒ DEL，新名 stat 得到 ⇒ SET，一对事件覆盖改名）。名字无法无损拼回路径时（出现 `U+FFFD`、含 `/` 或 `\\`、点/空格结尾、`.`/`..`）⇒ 整目录枚举。
+3. **`refresh_in_place`** 入参改为 `Option<RefreshHint{dirs, names, limits}>`；**只对 delta 大表路径启用**（小表整表重建本来就是小成本，既有 336 条用例行为不变）。候选条件：有名字列表、名字数 ≤2,000、目录**已知子树条目数**（base + 覆盖层）≥5,000。命中后：
+   - 对每个名字做一次 metadata 查询（`GetFileAttributesExW`，一次拿 type/size/mtime/attributes，约 1 次系统调用）：**文件** → fresh SET；**目录** → 新枚举根（子树必须完整枚举，否则新子树里的文件全丢）；
+   - **不存在** ⇒ 精确路径 + 子树前缀 + 覆盖层的丢弃区间（生成 DEL；删目录时子树整段作废）；
+   - **任何不确定**（stat 其它错误 / 隐藏属性 / reparse point / 目录自身 stat 失败 / 名字非法）⇒ 该目录回退整目录枚举；候选与回退互相影响时「重选-重规划」最多 4 轮收敛，仍收敛不了就把全部候选钉成整枚举（保守兜底）。
+4. **正确性不变式**（逐条对应验收要求）：
+   - 目录**自身** mtime 仍更新：定点目录自身总是产生一条新记录/条目，O(1)；
+   - 新增子目录：定点 stat 发现它是目录 ⇒ 作为新的枚举根走完整枚举；
+   - 删除子目录：名字 stat 不到 ⇒ 子树前缀整段丢弃 + 覆盖层同路径区间；
+   - 定点目录从 worklist 摘掉，但子树**不作废**；同时它**不能**进入「被跳过目录」的豁免集合 `kept_set`（否则会把它下面新枚举根里的旧条目错误豁免，留下已删条目）；
+   - 名字超限 / stat 失败 / 隐藏 / reparse / journal 回放等来源一律回退整枚举——**禁止假阴性**。
+
+### 16.3 单测（+14 条；裸全量 350 passed / 0 failed，连跑 3 次）
+
+| 用例 | 断言 |
+|---|---|
+| `event_name_validation_rejects_unroundtrippable_names` | 含 `/`、`U+FFFD`、尾点/尾空格、`.`/`..` 的名字必须回退整枚举 |
+| `dirty_queue_full_marks_override_names` | full 与名字同时存在时 full 优先；先 full 后名字不得降级 |
+| `dirty_queue_name_cap_falls_back_to_full_enum` | 单目录名字 >2,000 ⇒ 名字丢弃、目录钉成整枚举 |
+| `dirty_take_named_keeps_only_queued_dirs` | 孤儿名字被丢弃；不走名字的取法清空名字（不串到下一轮） |
+| `plan_targeted_stat_falls_back_for_missing_dir` | 目录 stat 失败 ⇒ fallback（整枚举） |
+| `plan_targeted_stat_falls_back_for_small_dir` | 已知子项数 < 阈值 ⇒ fallback |
+| `plan_targeted_stat_falls_back_for_bulk_names` | 名字数超限 ⇒ fallback |
+| `plan_targeted_stat_marks_self_and_enum_roots` | 自身记录换新 + 新子目录进枚举根 + 新文件进 fresh |
+| `targeted_stat_matches_full_enumeration` | **逐条等价**：同一夹具（加/改/删/改名/新子树/删子树）两条路径的 DeltaOps 集合完全相同、有效视图一致、且等于磁盘真值 |
+| `targeted_stat_updates_dir_self_mtime_and_entry` | 目录自身 mtime 更新；未点名条目零冗余操作 |
+| `targeted_stat_new_subdir_enumerates_subtree` | 新子目录的整棵子树（含深层文件）被枚举 |
+| `targeted_stat_delete_and_rename_emit_del_and_set` | 删除留墓碑、改名旧路径 DEL / 新路径 SET |
+| `targeted_stat_new_file_is_visible_to_query` | 定点刷新后新文件可被 `query_with` 命中 |
+| `targeted_stat_trusts_event_names_without_full_enumeration` | 语义边界：名字没覆盖的删除定点路径发现不了（证明**确实没整棵重枚举**）；同一状态走整枚举则能清掉——信任由监听层（溢出 ⇒ NEED_FULL_SCAN + 全盘巡）兜底 |
+
+另加 1 条 `#[ignore]` 确定性性能探针 `live_t11h_hotdir_probe`（见 16.4-A）。
+
+**生产事件链路实证**（真实 GUI 二进制 + 隔离 LOCALAPPDATA 跑 `--hidden`，只读观察日志）：`[debug] targeted stat: dirs=1 enum_roots=6 names=55`，且同一轮 `worklist` 里**没有** `F:/cache/temp`（只有 6 个环境噪声目录）——证明监听名字 → 定点路径在真实 `collect_changes` 里已接通。
+
+### 16.4 性能实测
+
+**A. 确定性探针（最有代表性：真实 5 万直子项热目录、同一夹具交替测两条路径）**
+
+`cargo test --release --lib --target-dir target/verify-t11h live_t11h_hotdir_probe -- --ignored --nocapture`
+
+| 路径（每轮改 2 个文件） | P50 | P95 |
+|---|---:|---:|
+| 整目录重枚举（改前行为） | **77,758 µs** | **223,941 µs** |
+| 定点 stat（T1.1h） | **1,751 µs** | **2,674 µs** |
+| 加速比 | **44.4×** | **83.7×** |
+
+⇒ 热目录场景单轮刷新 P95 **2.67 ms**，远低于 50 ms 验收线；夹具 150,000 条（50k 真实文件 + 100k 合成），delta 模式，base 全程未被重建。
+
+**B. 隔离写者 + 真实缓存（v7 585,639,544 B 复制，独立 LOCALAPPDATA，A/B 同窗口并行）**
+
+环境：`target/t11h-cache/base-v7.bin` 复制到各自 iso；`RUST_SEEK_QOS_FORCE=balanced`、`RUST_SEEK_BG_DIRS_PER_SEC=0`（保证两轮起点同速）、`RUST_SEEK_OVERLAY_COMPACT_ENTRIES=200000`；churn 在真实热目录 `F:/cache/temp` 每 100 ms 建/删 1 个文件、每 5 s 新建/删除 1 个子目录；300 s 采样窗口；A = `target/lead-r13`（对称对照），B = `target/verify-t11h`。
+
+| 指标（同窗口，A2 vs B2） | 改前 lead-r13 | 改后 T1.1h |
+|---|---:|---:|
+| 单轮刷新 P50 | **179.7 ms** | **48.8 ms** |
+| 刷新 CPU（窗口内各轮耗时之和，含 I/O 等待） | 51.3 s | 43.5 s |
+| 进程 CPU（300 s 窗口平均，含整机其它任务造成的环境噪声） | 5.87 % | 4.57 % |
+| 热目录进入「整目录枚举 worklist」的轮次 | **47 / 47** | **0 / 53**（定点 53/53） |
+| 新建文件 → 读者可见（只读 seek --use-index 轮询） | 137 ms | 130 ms |
+
+**C. 噪声说明（必须如实记录）**：该窗口的 P95 不能用来判定本改动——本机同时跑着别的 AI 任务，`uv/simple-v15/pypi`、`pytest-of-*`、`playwright_chromiumdev_profile-*`、claude 会话缓存等巨型临时目录被对方反复改写，任何写者都要整棵枚举它们：实测单轮 walk 最长 **13.3 s**，A2 与 B2 各有 8–12 轮 >1 s，P95 分别 4.9 s / 4.3 s。这些轮次的 worklist 里全是上述目录，**没有一个**是热目录场景；两版同样受影响，故 P95 差异不归因于本改动。第一个（非并行）安静窗口里改前基线是 P50 101 ms / P95 **127 ms** / CPU 4.59 %，其中刷新 6.77 s（≈2.26 % 核）**全部来自热目录整枚举**——这 2.26 % 就是本切片消掉的部分。
+
+**D. 未达标 / 无法直接验证的项（不粉饰）**：
+- 「写者 CPU ≤3%」：本机噪声窗口下两版都 >3%（4.57% vs 5.87%，同窗口 **−22%**）；按安静窗口拆分，改前 4.59 % 里 2.26 % 是热目录枚举，改后热目录部分已归零（探针 P50 1.75 ms），推算应 ≈2.3–2.5 %，但**没有在安静窗口里直接量到改后的数字**（B 的两次窗口一次赶上环境噪声、一次赶上 overlay 超限触发 590 MB base compaction，22% CPU 不可用）。
+- 已知回落：若某个热目录在一个去抖窗口内产生 >2,000 条名字事件（别的进程在同一目录狂写），该目录退回整目录枚举；B 窗口里出现 1/59 轮。
+- reparse / 隐藏项出现在被点名的子项上时整目录回退——热目录不含这类项，代价可忽略。
+- 读者可见性的一个既有风险（与本改动无关）：窗口 #2 两版都因 overlimit 触发了 590 MB base compaction，compaction 期间 B2 的可见性实测 4.6 s（A2 403 ms，属于同一现象的不同相位）。常态窗口（无 compaction）两版都是 **130–137 ms**，远小于 3 s。
+
+### 16.5 验收命令
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11h-dev            # 350 passed / 0 failed / 22 ignored（×3）
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11h  # Finished release
+cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11h live_t11h_hotdir_probe -- --ignored --nocapture
+# -> hotdir refresh (150000 entries, 2 files/round): full-enum P50=77758us P95=223941us | targeted P50=1751us P95=2674us
+```
+
+产物：`target/verify-t11h*`（构建目录）、`target/t11h-cache/base-v7.bin`（pristine 夹具）、`target/t11h-iso/<tag>`（隔离 LOCALAPPDATA + 写者日志/采样）、`target/t11h-tools/`（measure/analyze/churn/sample_pair 脚本）。用户实例与真实缓存目录全程未动；isolated 写者只按 `writer.pid` 精确停止。
+
+

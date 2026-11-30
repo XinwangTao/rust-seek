@@ -18,7 +18,7 @@ use crate::fastwalk::{self, Step};
 use crate::integration;
 use crate::searcher::{path_in_noise_dir, path_is_system_root};
 use regex::Regex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -1594,10 +1594,9 @@ fn adopt_cache(cache_unix: u64) {
     JOURNAL_CACHE_UNIX.store(cache_unix, Ordering::Relaxed);
     JOURNAL_READY.store(false, Ordering::Relaxed);
     if let Some(dirs) = journal_replay(cache_unix) {
-        {
-            let mut g = DIRTY_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-            g.extend(dirs);
-        }
+        // T1.1h：journal 回放只能给出「哪个目录变过」，没有具体名字 ⇒ 一律整目录重枚举
+        // （不能让它和监听给的名字混在同一个目录上，否则会漏掉回放那部分变更）。
+        requeue_dirs_full(dirs);
         NEED_FULL_SCAN.store(false, Ordering::Relaxed);
     }
 }
@@ -2095,9 +2094,9 @@ pub fn schedule_refresh() {
 
 /// 监听是否攒着还没应用的变更事件。
 fn has_pending_changes() -> bool {
-    DIRTY_DIRS
+    DIRTY
         .try_lock()
-        .map(|g| !g.is_empty())
+        .map(|g| g.as_ref().map_or(false, |q| !q.dirs.is_empty()))
         .unwrap_or(false)
 }
 
@@ -2452,7 +2451,7 @@ pub fn spawn_refresh_async() -> bool {
         }
         let hint: Vec<String> = dirty.into_iter().map(|(k, _)| k).collect();
         let mut changed = false;
-        if refresh_in_place(index, Some(hint), true) {
+        if refresh_in_place(index, Some(RefreshHint::dirs_only(hint)), true) {
             NEED_FULL_SCAN.store(false, Ordering::Relaxed);
             bump_content_gen();
             changed = true;
@@ -2464,7 +2463,7 @@ pub fn spawn_refresh_async() -> bool {
             if more.is_empty() {
                 break;
             }
-            if !refresh_in_place(index, Some(more), true) {
+            if !refresh_in_place(index, Some(RefreshHint::dirs_only(more)), true) {
                 break;
             }
             // 每一轮都算内容变化：漏加代数会让读者停在更早的快照上
@@ -2517,7 +2516,8 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // NEED_FULL_SCAN=false 表示「我们相信自己对变更的了解是完整的」——
     // 要么监听在跑，要么刚回放过变更日志。这时只应用脏目录，代价可忽略。
     if !NEED_FULL_SCAN.load(Ordering::Relaxed) {
-        let dirty = take_dirty();
+        // T1.1h：连监听给出的具体名字一起取走——热目录靠它走定点 stat。
+        let (dirty, names) = take_dirty_with_names();
         if dirty.is_empty() {
             // 没有任何变更事件：索引就是最新的，只更新新鲜度戳（O(1)）
             index.built_unix = now_unix();
@@ -2562,7 +2562,14 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
                 changed |= diff.is_changed();
             }
             if !rest.is_empty() {
-                if !refresh_in_place(index, Some(rest.clone()), background) {
+                let rest_set: HashSet<&str> = rest.iter().map(|d| d.as_str()).collect();
+                let rest_names: HashMap<String, HashSet<String>> = names
+                    .iter()
+                    .filter(|(d, _)| rest_set.contains(d.as_str()))
+                    .map(|(d, s)| (d.clone(), s.clone()))
+                    .collect();
+                let hint = RefreshHint { dirs: rest.clone(), names: rest_names, limits: None };
+                if !refresh_in_place(index, Some(hint), background) {
                     for d in rest {
                         note_dirty(&d);
                     }
@@ -2577,7 +2584,8 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
             return (true, changed);
         }
         let had_changes = !dirty.is_empty();
-        let ok = refresh_in_place(index, Some(dirty.clone()), background);
+        let hint = RefreshHint { dirs: dirty.clone(), names, limits: None };
+        let ok = refresh_in_place(index, Some(hint), background);
         if ok && had_changes {
             bump_content_gen();
         }
@@ -2610,7 +2618,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     }
     if let Some((dirty, commits)) = __usn {
         let __t2 = Instant::now();
-        let __ok = refresh_in_place(index, Some(dirty.clone()), background);
+        let __ok = refresh_in_place(index, Some(RefreshHint::dirs_only(dirty.clone())), background);
         if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
             eprintln!("[debug] refresh_in_place {:?} ok={}", __t2.elapsed(), __ok);
         }
@@ -2680,7 +2688,151 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
 // 事件直接推过来，我们只记「哪个目录变了」。查询前的刷新只重枚举这几个目录。
 // 监听没起来（或缓冲区溢出丢事件）时退回全量 stat 巡，保证最终一致。
 
-static DIRTY_DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+// ---------- T1.1h：监听给出的具体文件名 → 定点 stat ----------
+//
+// 背景（T1.1f 定位到的硬下界）：热目录 `F:/cache/temp` 有 81,577 条直接子项，
+// 只要它每轮都脏，刷新就必须用 FindNextFile 整棵重枚举它（裸枚举实测 64 ms，
+// 单目录无法并行）⇒ 刷新 P95 永远压不到 64 ms 以下，CPU 也降不下来。
+//
+// 但 `ReadDirectoryChangesW` 的 `FILE_NOTIFY_INFORMATION` 本就带着**具体子项名**：
+// `collect_changes` 之前只用它推导「哪个目录脏」，然后把整个目录重枚举。这里把名字留下，
+// 目录已知子项数够大且名字数量正常时改成「对每个名字做一次定点 stat」（命中=更新/新增，
+// 缺失=删除），不再枚举整棵目录。
+//
+// 正确性口径（宁可慢，不许假阴性）：
+// - 只有监听直接给出名字的目录才允许走定点路径；journal 回放 / USN / FSEvents /
+//   刷新失败回灌等「只能给目录」的来源一律记成整目录重枚举（`full` 集合）；
+// - 同一目录既有名字、又出现过「只能整目录」的来源 ⇒ 以整目录为准（full 单调优先，
+//   名字永远不能把整目录降级）；
+// - 名字数量超限 / 目录已知子项太少 / 名字非法（无法无损往返 UTF-16、含路径分隔符、
+//   以点或空格结尾）/ stat 失败 / 遇到隐藏或 reparse 项 ⇒ 立即回退整目录枚举。
+struct DirtyQueues {
+    /// 脏目录键（可能带重复；消费时排序去重）。
+    dirs: Vec<String>,
+    /// 目录 → 监听给出的具体子项名。只对「名字事件齐全」的目录存在。
+    names: HashMap<String, HashSet<String>>,
+    /// 只能整目录重枚举的目录（full 优先于 names）。
+    full: HashSet<String>,
+    /// `names` 里的名字总数（避免每次事件都 O(目录数) 求和）。
+    names_total: usize,
+}
+
+impl Default for DirtyQueues {
+    fn default() -> Self {
+        Self { dirs: Vec::new(), names: HashMap::new(), full: HashSet::new(), names_total: 0 }
+    }
+}
+
+/// 待处理脏目录上限：疯狂抖动时别把内存吃穿，超了就让下一次退化成全量扫描。
+const DIRTY_DIRS_MAX: usize = 20_000;
+/// 单个目录的名字列表上限：异常批量（解压 5 万文件）下 2 千次 stat 比一次枚举贵，
+/// 超限就退回整目录枚举。
+const DIRTY_NAMES_PER_DIR_MAX: usize = 2_000;
+/// 全进程待处理名字总数上限（环境抖动时防内存无界增长）。
+const DIRTY_NAMES_TOTAL_MAX: usize = 100_000;
+
+static DIRTY: Mutex<Option<DirtyQueues>> = Mutex::new(None);
+
+/// 在单一锁内操作三条脏队列，避免 `dirs` / `names` / `full` 分成三把锁时出现
+/// 「名字已入队、目录还没入队」这类半截状态（那会让定点路径漏掉整目录原因）。
+fn dirty_with<T>(f: impl FnOnce(&mut DirtyQueues) -> T) -> T {
+    let mut g = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(DirtyQueues::default))
+}
+
+/// 事件名能否安全地拼回路径：不能无损往返的一律回退整目录（否则会拼出错误路径，
+/// stat 失败被当成「文件已删除」⇒ 假阴性）。
+fn is_valid_event_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\u{FFFD}')
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
+}
+
+/// 入队一个脏目录：`full=true` 表示「名字列表不可用，必须整目录重枚举」。
+/// 返回 false = 队列溢出（已置 NEED_FULL_SCAN 并清空全部待处理状态）。
+fn dirty_queue_dir(q: &mut DirtyQueues, dir: &str, full: bool) -> bool {
+    if q.dirs.len() >= DIRTY_DIRS_MAX {
+        q.dirs.clear();
+        q.names.clear();
+        q.full.clear();
+        q.names_total = 0;
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        return false;
+    }
+    if full {
+        if let Some(s) = q.names.remove(dir) {
+            q.names_total -= s.len();
+        }
+        q.full.insert(dir.to_string());
+    }
+    q.dirs.push(dir.to_string());
+    true
+}
+
+/// 名字入队（纯队列逻辑，便于单测）：返回 false = 该目录已退化为「整目录重枚举」。
+fn dirty_queue_name(q: &mut DirtyQueues, dir: &str, name: &str) -> bool {
+    if q.dirs.len() >= DIRTY_DIRS_MAX {
+        q.dirs.clear();
+        q.names.clear();
+        q.full.clear();
+        q.names_total = 0;
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        return false;
+    }
+    if q.full.contains(dir) {
+        // 同目录已有「整目录重枚举」原因：名字没有意义（full 单调优先）。
+        q.dirs.push(dir.to_string());
+        return false;
+    }
+    let existing = q.names.get(dir).map_or(0, |s| s.len());
+    if existing >= DIRTY_NAMES_PER_DIR_MAX || q.names_total >= DIRTY_NAMES_TOTAL_MAX {
+        // 名字太多，定点 stat 不划算 ⇒ 退回整目录重枚举。
+        if let Some(s) = q.names.remove(dir) {
+            q.names_total -= s.len();
+        }
+        q.full.insert(dir.to_string());
+        q.dirs.push(dir.to_string());
+        return false;
+    }
+    if q.names.entry(dir.to_string()).or_default().insert(name.to_string()) {
+        q.names_total += 1;
+    }
+    q.dirs.push(dir.to_string());
+    true
+}
+
+/// 取走脏目录（**丢弃**名字列表）。纯队列逻辑。
+fn dirty_take(q: &mut DirtyQueues) -> Vec<String> {
+    let mut v = std::mem::take(&mut q.dirs);
+    v.sort_unstable();
+    v.dedup();
+    q.names.clear();
+    q.full.clear();
+    q.names_total = 0;
+    v
+}
+
+/// 取走脏目录 + 可用的名字列表。纯队列逻辑。
+///
+/// 只保留「本批脏目录」且**没有**整目录原因的目录的名字；其余名字一律丢弃
+/// （丢掉名字只会让下一轮退化成整目录枚举，不会产生假阴性）。
+fn dirty_take_named(q: &mut DirtyQueues) -> (Vec<String>, HashMap<String, HashSet<String>>) {
+    let mut dirs = std::mem::take(&mut q.dirs);
+    dirs.sort_unstable();
+    dirs.dedup();
+    let full = std::mem::take(&mut q.full);
+    let mut names = std::mem::take(&mut q.names);
+    q.names_total = 0;
+    let dir_set: HashSet<&str> = dirs.iter().map(|d| d.as_str()).collect();
+    names.retain(|k, _| dir_set.contains(k.as_str()) && !full.contains(k));
+    (dirs, names)
+}
+
 /// 事件驱动的快速刷新唤醒：监听线程一有变更就置真并唤醒后台线程，
 /// 让它攒 ~1.2s 后只应用脏目录（不落盘）。作用是把写者 journal 的更新延迟
 /// 从「维护循环 30s」压到「~2s」，只读进程的 journal 回放因此接近实时。
@@ -2866,10 +3018,7 @@ fn reset_journal_for(base_unix: u64) {
     if base_unix == 0 {
         return;
     }
-    let pending: Vec<String> = {
-        let g = DIRTY_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-        g.clone()
-    };
+    let pending: Vec<String> = dirty_with(|q| q.dirs.clone());
     let Some(path) = journal_path() else { return };
     let _jg = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !reset_journal_at(&path, base_unix, &pending) {
@@ -3186,20 +3335,50 @@ fn is_hidden_entry(path: &Path, meta: &std::fs::Metadata) -> bool {
 }
 
 
+/// 记一个「只能整目录重枚举」的脏目录（journal 回放 / USN / FSEvents /
+/// 刷新失败回灌 / 名字信息不足以定点的路径）。
 fn note_dirty(dir: &str) {
     let dir = normalize_dir_key(dir);
-    let mut g = DIRTY_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-    // 上限保护：疯狂抖动时别把内存吃穿，超了就让下一次退化成全量扫描
-    if g.len() >= 20_000 {
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-        g.clear();
+    dirty_with(|q| {
+        dirty_queue_dir(q, &dir, true);
+    });
+    mark_pending_and_nudge();
+}
+
+/// 记一个「监听直接给出了具体子项名」的脏目录：定点 stat 路径的输入。
+///
+/// `note_dirty` 与它的先后顺序不影响结果：full 单调优先（一旦整目录重枚举，
+/// 后来再多的名字也不会把口径降级）。
+fn note_dirty_named(dir: &str, name: &str) {
+    let dir = normalize_dir_key(dir);
+    if !is_valid_event_name(name) {
+        // 名字无法安全拼回路径：整目录重枚举（宁可慢，不许假阴性）。
+        note_dirty(&dir);
         return;
     }
-    g.push(dir);
-    drop(g);
-    // T1.1b：事件一到就写「有未发布变更」标记（内部 1 s 节流）。
-    // 读者零命中时据此回放 journal 里的脏目录（毫秒级），所以写者可以把事件刷新
-    // 合并到每 5 s 一次而不让读者漏文件——新鲜度不再依赖刷新频率。
+    dirty_with(|q| {
+        dirty_queue_name(q, &dir, name);
+    });
+    mark_pending_and_nudge();
+}
+
+/// 批量入队「只能整目录重枚举」的目录（journal 回放等），不触发唤醒：
+/// 调用点（载入缓存）自己决定何时刷新。
+fn requeue_dirs_full(dirs: Vec<String>) {
+    dirty_with(|q| {
+        for d in dirs {
+            let key = normalize_dir_key(&d);
+            dirty_queue_dir(q, &key, true);
+        }
+    });
+}
+
+/// 事件到达后的公共收尾：写「有未发布变更」标记 + 唤醒事件驱动刷新线程。
+///
+/// T1.1b：事件一到就写「有未发布变更」标记（内部 1 s 节流）。读者零命中时据此
+/// 回放 journal 里的脏目录（毫秒级），所以写者可以把事件刷新合并到每 5 s 一次而
+/// 不让读者漏文件——新鲜度不再依赖刷新频率。
+fn mark_pending_and_nudge() {
     mark_dirty_pending();
     nudge_fast_refresh();
 }
@@ -3307,12 +3486,14 @@ fn is_drive_root_key(dir: &str) -> bool {
             && dir.as_bytes()[1] == b':')
 }
 
+/// 取走全部脏目录（**丢弃**名字列表）。调用方走整目录重枚举口径。
 fn take_dirty() -> Vec<String> {
-    let mut g = DIRTY_DIRS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v = std::mem::take(&mut *g);
-    v.sort_unstable();
-    v.dedup();
-    v
+    dirty_with(dirty_take)
+}
+
+/// 取走全部脏目录 + 可用的名字列表（T1.1h 定点 stat 的输入）。
+fn take_dirty_with_names() -> (Vec<String>, HashMap<String, HashSet<String>>) {
+    dirty_with(dirty_take_named)
 }
 
 #[cfg(windows)]
@@ -3417,7 +3598,10 @@ fn collect_changes(root: &str, buf: &[u8]) {
                     } else {
                         raw.to_string()
                     };
-                    note_dirty(&dir);
+                    // T1.1h：名字本身就是「哪个子项变了」的答案——热目录靠它做定点 stat，
+                    // 不再每轮 FindNextFile 整棵重枚举。RENAMED_OLD/NEW 会各记一条名字，
+                    // 旧名 stat 不到 ⇒ DEL、新名 stat 得到 ⇒ SET，一对事件正好覆盖改名。
+                    note_dirty_named(&dir, &full[i + 1..]);
                     batch.push(dir);
                 }
             }
@@ -4435,7 +4619,7 @@ fn apply_drive_root_diff_impl(
     background: bool,
 ) -> bool {
     let enum_keys = diff.enum_keys();
-    if !enum_keys.is_empty() && !refresh_in_place(index, Some(enum_keys), background) {
+    if !enum_keys.is_empty() && !refresh_in_place(index, Some(RefreshHint::dirs_only(enum_keys)), background) {
         return false;
     }
     if !apply_direct_child_ops(index, diff) {
@@ -4443,6 +4627,301 @@ fn apply_drive_root_diff_impl(
     }
     index.built_unix = now_unix();
     true
+}
+
+// ---------- T1.1h：定点 stat（用监听给的名字绕开整目录重枚举） ----------
+
+/// 定点 stat 的判定阈值。
+#[derive(Clone, Copy)]
+struct TargetedLimits {
+    /// 目录**已知子项数**达到这个规模才值得走定点 stat。5,000 的来源：整目录枚举在
+    /// 8 万条时实测 64 ms（≈0.8 µs/条），而一次 metadata stat 是几十 µs 量级；
+    /// 小目录整枚举更便宜，没必要为它引入另一条语义。
+    min_entries: usize,
+    /// 单个目录的名字列表上限（与 `DIRTY_NAMES_PER_DIR_MAX` 同口径，
+    /// 这里再兜一层：消费侧也要能拒绝异常批量）。
+    max_names: usize,
+}
+
+impl Default for TargetedLimits {
+    fn default() -> Self {
+        Self { min_entries: 5_000, max_names: DIRTY_NAMES_PER_DIR_MAX }
+    }
+}
+
+/// 一次增量刷新的输入。
+struct RefreshHint {
+    /// 脏目录键（未归一由调用方负责；本结构内一律按归一后的键处理）。
+    dirs: Vec<String>,
+    /// 目录 → 监听给出的具体子项名；空 = 只能整目录重枚举。
+    names: HashMap<String, HashSet<String>>,
+    /// 阈值覆盖：只有单测会传（在小夹具上强制走定点路径，无需 env / 全局可变状态）。
+    limits: Option<TargetedLimits>,
+}
+
+impl RefreshHint {
+    /// 「只能给目录」的刷新（USN / journal / 全盘巡 / 测试默认）。
+    fn dirs_only(dirs: Vec<String>) -> Self {
+        Self { dirs, names: HashMap::new(), limits: None }
+    }
+
+    #[cfg(test)]
+    fn with_names(
+        dirs: Vec<String>,
+        names: HashMap<String, HashSet<String>>,
+        limits: TargetedLimits,
+    ) -> Self {
+        Self { dirs, names, limits: Some(limits) }
+    }
+}
+
+/// 一次 metadata 查询拿齐「类型 / 大小 / mtime / 属性」。
+///
+/// 用 `GetFileAttributesExW` 而不是 `std::fs::symlink_metadata`：后者在 Windows 上
+/// 要 CreateFile 拿句柄再查，单次约 90 µs；前者只查元数据，快一个数量级。
+struct StatEntry {
+    is_dir: bool,
+    size: u64,
+    mtime: u64,
+    attrs: u32,
+}
+
+const ATTR_HIDDEN: u32 = 0x2;
+const ATTR_DIRECTORY: u32 = 0x10;
+const ATTR_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
+fn stat_entry(path: &str) -> Result<StatEntry, u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+    };
+
+    let native = path.replace('/', "\\");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&native)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileAttributesExW(
+            wide.as_ptr(),
+            GetFileExInfoStandard,
+            &mut data as *mut WIN32_FILE_ATTRIBUTE_DATA as *mut core::ffi::c_void,
+        )
+    };
+    if ok == 0 {
+        return Err(unsafe { windows_sys::Win32::Foundation::GetLastError() });
+    }
+    let attrs = data.dwFileAttributes;
+    let is_dir = attrs & ATTR_DIRECTORY != 0;
+    let size = if is_dir {
+        dir_item_size()
+    } else {
+        ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64
+    };
+    let ticks = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | data.ftLastWriteTime.dwLowDateTime as u64;
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    Ok(StatEntry { is_dir, size, mtime: (ticks / 10_000_000).saturating_sub(EPOCH_DIFF_SECS), attrs })
+}
+
+#[cfg(not(windows))]
+fn stat_entry(path: &str) -> Result<StatEntry, u32> {
+    let md = std::fs::symlink_metadata(path).map_err(|e| e.raw_os_error().unwrap_or(0) as u32)?;
+    Ok(StatEntry {
+        is_dir: md.is_dir(),
+        size: if md.is_dir() { dir_item_size() } else { md.len() },
+        mtime: unix_secs(md.modified().ok()),
+        attrs: 0,
+    })
+}
+
+/// 一次「按名字定点 stat」的计划：全部改动都以「相对 base 的丢弃区间 + fresh 条目」
+/// 表达，能直接喂给现有的整表重建 / delta 两条下半程。
+#[derive(Default)]
+struct TargetedPlan {
+    fresh: Vec<RawItem>,
+    fresh_dirs: Vec<(Box<str>, u64)>,
+    item_drop: Vec<(usize, usize)>,
+    dir_drop: Vec<(usize, usize)>,
+    overlay_drop: Vec<(usize, usize)>,
+    /// 新出现/改名的目录：子树必须**完整枚举**（否则新子树里的文件全丢）。
+    enum_roots: Vec<String>,
+    /// 定点处理成功的目录（自身记录/条目要换新，但子树不作废）。
+    self_dirs: Vec<String>,
+    /// 必须整目录重枚举的目录（任何不确定情形）。
+    fallback: Vec<String>,
+}
+
+impl TargetedPlan {
+    /// 记「路径可能已不存在 / 已被替换成别的东西」的丢弃区间：精确路径 +
+    /// （它曾是目录时的）整棵子树 + 覆盖层里的同路径条目。
+    #[allow(clippy::too_many_arguments)]
+    fn push_path_drops(
+        &mut self,
+        path: &str,
+        items_blob: &str,
+        old_items: &[Item],
+        dir_blob: &str,
+        old_dirs: &[DirRec],
+        overlay: &DeltaOverlay,
+    ) {
+        if let Some(i) = item_index_of(items_blob, old_items, path) {
+            self.item_drop.push((i, i + 1));
+        }
+        if let Some(i) = dir_index_of(dir_blob, old_dirs, path) {
+            self.dir_drop.push((i, i + 1));
+        }
+        let prefix = subtree_prefix(path);
+        let (lo, hi) = prefix_bounds_raw(items_blob, old_items, &prefix);
+        if hi > lo {
+            self.item_drop.push((lo, hi));
+        }
+        let (dlo, dhi) = dir_prefix_bounds_raw(dir_blob, old_dirs, &prefix);
+        if dhi > dlo {
+            self.dir_drop.push((dlo, dhi));
+        }
+        if let Ok(i) = overlay.added.binary_search_by(|e| e.0.as_str().cmp(path)) {
+            self.overlay_drop.push((i, i + 1));
+        }
+        let (olo, ohi) = overlay_prefix_bounds(&overlay.added, &prefix);
+        if ohi > olo {
+            self.overlay_drop.push((olo, ohi));
+        }
+    }
+}
+
+/// `path` 是否等于 `dir` 或落在它下面（两者都是不带尾 `/` 的目录键）。
+fn is_under_dir_or_eq(path: &str, dir: &str) -> bool {
+    path == dir || is_under_dir(path, dir)
+}
+
+/// 目录的「已知子项数」是否值得走定点 stat（纯查询，不做任何 stat）。
+///
+/// 用**子树条目数**当枚举成本的上界代理：热目录是平的（直接子项 ≈ 子树条目），
+/// 小目录整枚举更便宜；base 是冻结快照，所以覆盖层里的新增也要计入（新目录的
+/// 子项只存在于覆盖层）。
+fn targeted_stat_worthwhile(
+    items_blob: &str,
+    old_items: &[Item],
+    overlay: &DeltaOverlay,
+    dir: &str,
+    min_entries: usize,
+) -> bool {
+    let prefix = subtree_prefix(dir);
+    let (blo, bhi) = prefix_bounds_raw(items_blob, old_items, &prefix);
+    let (olo, ohi) = overlay_prefix_bounds(&overlay.added, &prefix);
+    let known = bhi.saturating_sub(blo) + ohi.saturating_sub(olo);
+    known >= min_entries
+}
+
+/// 规划「按名字定点 stat」。纯规划 + 只读 stat，不改任何索引状态：
+/// 失败（任何不确定）的目录进 `fallback`，由调用方退回整目录枚举。
+fn plan_targeted_stat(
+    items_blob: &str,
+    old_items: &[Item],
+    dir_blob: &str,
+    old_dirs: &[DirRec],
+    overlay: &DeltaOverlay,
+    candidates: &[(String, HashSet<String>)],
+    limits: TargetedLimits,
+) -> TargetedPlan {
+    let mut plan = TargetedPlan::default();
+    for (dir, names) in candidates {
+        if names.is_empty() || names.len() > limits.max_names {
+            plan.fallback.push(dir.clone());
+            continue;
+        }
+        // 目录已知规模不够大 ⇒ 整枚举更便宜（判定与候选筛选共用同一个函数）。
+        if !targeted_stat_worthwhile(items_blob, old_items, overlay, dir, limits.min_entries) {
+            plan.fallback.push(dir.clone());
+            continue;
+        }
+        let dir_stat = match stat_entry(dir) {
+            Ok(s) => s,
+            // 目录已经不在：整目录枚举（空目录 ⇒ 整棵子树作废），绝不按名字猜。
+            Err(_) => {
+                plan.fallback.push(dir.clone());
+                continue;
+            }
+        };
+        if dir_stat.attrs & ATTR_REPARSE_POINT != 0 {
+            // build 把 reparse 目录只记一条、不往里走；定点路径要保持同一口径太脆，
+            // 直接退整目录枚举（对热目录无影响：它不含 reparse 项）。
+            plan.fallback.push(dir.clone());
+            continue;
+        }
+        let marks = (
+            plan.fresh.len(),
+            plan.fresh_dirs.len(),
+            plan.item_drop.len(),
+            plan.dir_drop.len(),
+            plan.overlay_drop.len(),
+            plan.enum_roots.len(),
+        );
+        // 目录自身：mtime 与自身条目都要更新（一条记录，O(1)）——这是「目录 mtime
+        // 变化仍需更新目录表」不变式。
+        plan.fresh_dirs.push((dir.as_str().into(), dir_stat.mtime));
+        if dir.len() > 2 {
+            plan.fresh.push((dir.as_str().into(), dir_item_size(), dir_stat.mtime));
+        }
+        let mut names_sorted: Vec<&String> = names.iter().collect();
+        names_sorted.sort_unstable();
+        let mut ok = true;
+        for name in names_sorted {
+            let path = format!("{dir}/{name}");
+            // 剪枝项（系统大头目录 / 噪声目录名）索引从来就不收；与整枚举口径一致：
+            // 不产出任何操作（枚举时这些条目根本不会出现在 fresh 里）。
+            if is_pruned_entry(Path::new(&path)) {
+                continue;
+            }
+            match stat_entry(&path) {
+                // 隐藏项：build 的 include_hidden=false 不收它。属性变化不产生名字事件，
+                // 走到这里说明名字事件与索引口径可能不一致 ⇒ 退整目录枚举保等价。
+                Ok(e) if e.attrs & ATTR_HIDDEN != 0 => {
+                    ok = false;
+                    break;
+                }
+                // reparse：与 dir 自身同口径（见上）。build 只记条目、不跟随，
+                // 而 stat 与 FindNextFile 的大小/mtime 语义在链接上可能不一致 ⇒ 退整枚举。
+                Ok(e) if e.attrs & ATTR_REPARSE_POINT != 0 => {
+                    ok = false;
+                    break;
+                }
+                Ok(e) => {
+                    plan.push_path_drops(&path, items_blob, old_items, dir_blob, old_dirs, overlay);
+                    if e.is_dir {
+                        // 新增/改名进来的目录：子树必须完整枚举，否则新子树里的文件全丢。
+                        plan.enum_roots.push(path);
+                    } else {
+                        plan.fresh.push((path.into_boxed_str(), e.size, e.mtime));
+                    }
+                }
+                // 确定不存在 ⇒ 删除（子树整段交给下面的丢弃区间）。
+                Err(code) if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND => {
+                    plan.push_path_drops(&path, items_blob, old_items, dir_blob, old_dirs, overlay);
+                }
+                // 其余任何错误（权限 / 共享冲突 / 介质错误）都不确定 ⇒ 退整目录枚举。
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            plan.fresh.truncate(marks.0);
+            plan.fresh_dirs.truncate(marks.1);
+            plan.item_drop.truncate(marks.2);
+            plan.dir_drop.truncate(marks.3);
+            plan.overlay_drop.truncate(marks.4);
+            plan.enum_roots.truncate(marks.5);
+            plan.fallback.push(dir.clone());
+        } else {
+            plan.self_dirs.push(dir.clone());
+        }
+    }
+    plan
 }
 
 /// 目录级增量刷新（原地、不拷整份 blob）。
@@ -4455,7 +4934,7 @@ fn apply_drive_root_diff_impl(
 ///
 /// T1.1a：包一层增量段捕获的「回滚点」——刷新失败时把这轮已经记下的
 /// SET/DEL 全部丢弃（绝不能把没应用成功的变更写给读者）。
-fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bool) -> bool {
+fn refresh_in_place(index: &mut Index, hint: Option<RefreshHint>, background: bool) -> bool {
     let t_start = Instant::now();
     let mark = delta_mark();
     let ok = refresh_in_place_impl(index, hint, background);
@@ -4483,7 +4962,7 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
 
 fn refresh_in_place_impl(
     index: &mut Index,
-    hint: Option<Vec<String>>,
+    hint: Option<RefreshHint>,
     background: bool,
 ) -> bool {
     // T1.1b：大表走「只写 delta、不动 base」；小表仍整表重建（O(N) 在 10 万条以下更便宜，
@@ -4504,6 +4983,11 @@ fn refresh_in_place_impl(
         STATS_FULL_SCANS.fetch_add(1, Ordering::Relaxed);
     }
     let started = now_unix();
+    // T1.1h：hint 拆成三部分——盘根展开只看目录键，定点 stat 还需要名字与阈值。
+    let (hint_dirs, mut hint_names, hint_limits) = match hint {
+        Some(h) => (Some(h.dirs), h.names, h.limits),
+        None => (None, HashMap::new(), None),
+    };
     let roots: Vec<PathBuf> = integration::local_drives()
         .into_iter()
         .map(|d| PathBuf::from(format!("{d}/")))
@@ -4518,7 +5002,7 @@ fn refresh_in_place_impl(
     // 展开失败（盘没就绪 / 权限 / reparse 目录变了）→ 丢弃这些键并置 NEED_FULL_SCAN，
     // 让退避的全盘巡兜底（绝不静默丢变更）；其余脏目录照旧处理。
     let mut root_diffs: Vec<DriveRootDiff> = Vec::new();
-    let hint = match hint {
+    let hint = match hint_dirs {
         Some(dirs) => {
             let mut keys: Vec<String> = Vec::with_capacity(dirs.len());
             let mut expand_failed = false;
@@ -4623,28 +5107,126 @@ fn refresh_in_place_impl(
         return true;
     }
 
-    // 枚举只从「最上层」的脏目录开始：脏目录的脏后代会被这趟遍历顺着走下去，
-    // 重复当根会把同一棵子树枚举两遍、产出重复条目。
     let dirty_all: HashSet<&str> = dirty.iter().map(|(k, _)| k.as_str()).collect();
+
+    // ---- 枚举根 + T1.1h 定点候选 ----
+    //
+    // 枚举根仍然只取「最上层」的脏目录，但 T1.1h 之后有两条口径：
+    // - **整枚举根**：这趟遍历会顺着走进整棵子树 ⇒ 覆盖它下面所有脏目录；
+    // - **定点目录**：只按名字换自己的直接子项，**不覆盖后代** ⇒ 它下面的脏目录
+    //   必须各自再决策（定点或整枚举）。
+    // 所以不能再用「脏祖先出现 ⇒ 后代被覆盖」，而按脏目录升序遍历、只被整枚举根
+    // 覆盖的才跳过。非 delta / 没有名字列表时，结果与旧逻辑完全等价。
+    let limits = hint_limits.unwrap_or_default();
+    let targeted_enabled = delta_mode && !hint_names.is_empty();
+    let mut targeted = TargetedPlan::default();
     let mut worklist: Vec<String> = Vec::with_capacity(dirty.len());
-    for (key, _) in &dirty {
-        let mut ancestor_dirty = false;
-        let mut probe = key.as_str();
-        while let Some(pos) = probe.rfind('/') {
-            probe = &probe[..pos];
-            // 先判是不是脏祖先，再看要不要停：盘符根（"D:"）本身也可能是脏的
-            // （文件直接建在盘根下时就是这个键）；先 break 会把 D: 和 D:/x 都当根，
-            // 同一棵树枚举两遍 ⇒ 索引里出现重复条目。
-            if dirty_all.contains(probe) {
-                ancestor_dirty = true;
+    if targeted_enabled {
+        // 候选与回退互相影响（某目录退成整枚举后，它下面的候选就没必要了）：
+        // 重选-重规划最多 4 轮，每轮至少把一个目录钉成整枚举，很快收敛。
+        let mut force_full: HashSet<String> = HashSet::new();
+        for round in 0..=3 {
+            let mut cands: Vec<(String, HashSet<String>)> = Vec::new();
+            let mut roots: Vec<String> = Vec::new();
+            for (dir, _) in &dirty {
+                if roots.iter().any(|r| is_under_dir_or_eq(dir, r)) {
+                    continue;
+                }
+                let candidate = !force_full.contains(dir)
+                    && hint_names.get(dir).map_or(false, |n| {
+                        !n.is_empty()
+                            && n.len() <= limits.max_names
+                            && targeted_stat_worthwhile(
+                                index.blob(),
+                                &old_items,
+                                &index.overlay,
+                                dir,
+                                limits.min_entries,
+                            )
+                    });
+                if candidate {
+                    cands.push((dir.clone(), hint_names.get(dir).cloned().unwrap_or_default()));
+                } else {
+                    roots.push(dir.clone());
+                }
+            }
+            if cands.is_empty() {
+                // 没有候选：全部走整枚举（与非定点路径同口径）
+                targeted = TargetedPlan::default();
+                worklist = roots;
                 break;
             }
-            if probe.len() <= 2 {
+            targeted = plan_targeted_stat(
+                index.blob(),
+                &old_items,
+                index.dir_blob(),
+                &old_dirs,
+                &index.overlay,
+                &cands,
+                limits,
+            );
+            if targeted.fallback.is_empty() {
+                // 枚举根 = 选出的整枚举根 + 新名字里出现的新子目录（按最上层归并）
+                let mut all_roots = roots;
+                all_roots.extend(targeted.enum_roots.iter().cloned());
+                all_roots.sort_unstable();
+                let mut minimal: Vec<String> = Vec::with_capacity(all_roots.len());
+                for r in all_roots {
+                    if minimal.iter().any(|m| is_under_dir_or_eq(&r, m)) {
+                        continue;
+                    }
+                    minimal.push(r);
+                }
+                worklist = minimal;
+                if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+                    let names_total: usize = cands.iter().map(|(_, n)| n.len()).sum();
+                    eprintln!(
+                        "[debug] targeted stat: dirs={} enum_roots={} names={} rounds={}",
+                        targeted.self_dirs.len(),
+                        worklist.len(),
+                        names_total,
+                        round
+                    );
+                }
+                break;
+            }
+            for f in &targeted.fallback {
+                force_full.insert(f.clone());
+            }
+            if round == 3 {
+                // 还有目录退不干净：全部候选钉成整枚举、丢弃本轮定点结果（保守兜底）。
+                targeted = TargetedPlan::default();
+                worklist.clear();
+                for (dir, _) in &dirty {
+                    if worklist.iter().any(|r| is_under_dir_or_eq(dir, r)) {
+                        continue;
+                    }
+                    worklist.push(dir.clone());
+                }
                 break;
             }
         }
-        if !ancestor_dirty {
-            worklist.push(key.clone());
+    } else {
+        // 旧口径（非 delta / 无名字）：只取最上层脏目录当枚举根。
+        for (key, _) in &dirty {
+            let mut ancestor_dirty = false;
+            let mut probe = key.as_str();
+            while let Some(pos) = probe.rfind('/') {
+                probe = &probe[..pos];
+                // 先判是不是脏祖先，再看要不要停：盘符根（"D:"）本身也可能是脏的
+                // （文件直接建在盘根下时就是这个键）；先 break 会把 D: 和 D:/x 都当根，
+                // 同一棵树枚举两遍 ⇒ 索引里出现重复条目。
+                if dirty_all.contains(probe) {
+                    ancestor_dirty = true;
+                    break;
+                }
+                if probe.len() <= 2 {
+                    break;
+                }
+            }
+            if !ancestor_dirty {
+                worklist.push(key.clone());
+            }
         }
     }
 
@@ -4749,11 +5331,15 @@ fn refresh_in_place_impl(
         eprintln!("[debug] worklist={:?} walk={:?}ms", worklist, t_start.elapsed().as_millis());
     }
     let mut fresh = fresh_files.into_inner().unwrap_or_default();
+    // T1.1h：定点 stat 产出的条目与遍历产出同构，一起排序去重（同路径以遍历为准：
+    // 定点只覆盖「名字事件」观察到的子项，遍历覆盖整棵子树，后者更权威）。
+    fresh.extend(std::mem::take(&mut targeted.fresh));
     fresh.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     // 兜底去重：万一某棵子树被枚举了两次（重命名的两个事件、重叠的工作根），
     // 也不能把同一路径插进索引两遍——条目表必须严格升序。
     fresh.dedup_by(|a, b| a.0 == b.0);
     let mut fresh_d = fresh_dirs.into_inner().unwrap_or_default();
+    fresh_d.extend(std::mem::take(&mut targeted.fresh_dirs));
     fresh_d.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     fresh_d.dedup_by(|a, b| a.0 == b.0);
     let mut enumer = enumerated.into_inner().unwrap_or_default();
@@ -4805,10 +5391,14 @@ fn refresh_in_place_impl(
     // 即 ~60 万次字符串比较（实测占单轮刷新 15–30 ms）。这里改成一遍归并：
     // 候选是 enumer 子树区间里的旧记录（路径升序），kept 目录也是升序，
     // 逐个候选判「所属豁免目录」= 前缀比较 + 哈希查找，产出等价区间。
+    // T1.1h：定点更新的目录**不算**「被跳过的复用子树」——它的子树从不是被枚举
+    // 子树的候选，若误进 kept_set，会把「新枚举根下面的旧条目」错误豁免掉（那会留下
+    // 已删除的旧条目）。
+    let targeted_self: HashSet<&str> = targeted.self_dirs.iter().map(|d| d.as_str()).collect();
     let kept_dirs: Vec<&str> = fresh_d
         .iter()
         .map(|(k, _)| k.as_ref())
-        .filter(|k| !enumer_set.contains(k))
+        .filter(|k| !enumer_set.contains(k) && !targeted_self.contains(k))
         .collect();
     let kept_set: HashSet<&str> = kept_dirs.iter().copied().collect();
     let keep_sub = exempt_item_ranges_in(
@@ -4828,8 +5418,9 @@ fn refresh_in_place_impl(
     let mut item_drop = subtract(&merge_ranges(enumer_sub), &merge_ranges(keep_sub));
     let mut dir_drop = subtract(&merge_ranges(enumer_dir_sub), &merge_ranges(keep_dir_sub));
 
-    // 脏目录自己的旧记录（挂在没被枚举的父目录下，不在上面任何子树里）换成新 mtime
-    for key in &worklist {
+    // 脏目录自己的旧记录（挂在没被枚举的父目录下，不在上面任何子树里）换成新 mtime。
+    // T1.1h：定点更新的目录同理——自身记录要换新（目录 mtime 变了），但子树不动。
+    for key in worklist.iter().chain(targeted.self_dirs.iter()) {
         if let Ok(i) =
             old_dirs.binary_search_by(|rec| dir_path_of(&index.dir_blob(), rec).cmp(key.as_str()))
         {
@@ -4839,7 +5430,7 @@ fn refresh_in_place_impl(
 
     // 目录自身的旧条目同理：它在自己的子树前缀之外，不会被上面的区间丢覆盖，
     // 不显式丢掉就会和 fresh 里新补的目录条目重复（条目表必须严格升序、路径唯一）。
-    for key in &worklist {
+    for key in worklist.iter().chain(targeted.self_dirs.iter()) {
         if let Ok(i) =
             old_items.binary_search_by(|it| path_of(&index.blob(), it).cmp(key.as_str()))
         {
@@ -4847,6 +5438,9 @@ fn refresh_in_place_impl(
         }
     }
 
+    // T1.1h：定点 stat 算出的「按名字丢弃」区间。
+    item_drop.extend(std::mem::take(&mut targeted.item_drop));
+    dir_drop.extend(std::mem::take(&mut targeted.dir_drop));
     item_drop.sort_unstable();
     dir_drop.sort_unstable();
 
@@ -4859,10 +5453,13 @@ fn refresh_in_place_impl(
     if delta_mode {
         // 覆盖层里落在「被枚举子树 - 跳过子树」的条目：本轮枚举没再出现就是删了
         let mut overlay_drop = overlay_drop_ranges(&index.overlay, &enumer, &enumer_set, &fresh_d);
+        // T1.1h：定点路径按名字算出的覆盖层丢弃区间（删掉的条目要发 DEL）。
+        overlay_drop.extend(std::mem::take(&mut targeted.overlay_drop));
         // T1.1f：工作根目录**自身**的覆盖层记录不在任何「子树前缀」区间里（前缀带尾 /，
         // 不含目录本身），但 fresh 会带它的自身条目。显式并入候选，否则归并版会把
         // 「上一轮新增的目录」当 base 不存在 → 每轮重复发 SET。
-        for key in &worklist {
+        // T1.1h：定点更新的目录同样要看覆盖层自身记录（避免每轮重复发 SET）。
+        for key in worklist.iter().chain(targeted.self_dirs.iter()) {
             if let Ok(i) = index.overlay.added.binary_search_by(|e| e.0.as_str().cmp(key)) {
                 overlay_drop.push((i, i + 1));
             }
@@ -10023,7 +10620,7 @@ mod tests {
         std::fs::write(&probe, b"").expect("写探针文件失败");
         let t_created = t.elapsed();
         assert!(
-            refresh_in_place(&mut index, Some(roots.clone()), false),
+            refresh_in_place(&mut index, Some(RefreshHint::dirs_only(roots.clone())), false),
             "盘根对账刷新失败"
         );
         let visible = t.elapsed();
@@ -10043,7 +10640,7 @@ mod tests {
         let t2 = Instant::now();
         let mut index = slot.take().unwrap();
         assert!(
-            refresh_in_place(&mut index, Some(roots.clone()), false),
+            refresh_in_place(&mut index, Some(RefreshHint::dirs_only(roots.clone())), false),
             "删除后的盘根对账失败"
         );
         let gone = t2.elapsed();
@@ -10304,7 +10901,7 @@ mod tests {
         let _ = delta_take_local();
         std::fs::write(root.join("b.txt"), "yy").unwrap();
         std::fs::remove_file(root.join("a.txt")).unwrap();
-        assert!(refresh_in_place(&mut index, Some(vec![root_key]), false));
+        assert!(refresh_in_place(&mut index, Some(RefreshHint::dirs_only(vec![root_key])), false));
         let ops = delta_take_local();
         assert!(
             ops.iter().any(|o| o.set && o.path.ends_with("/b.txt")),
@@ -11183,7 +11780,7 @@ mod tests {
         std::fs::write(root.join("fresh_probe.txt"), "zz").unwrap();
         std::fs::write(root.join("grow.txt"), "1234567890").unwrap();
         std::fs::remove_file(root.join("gone.txt")).unwrap();
-        assert!(refresh_in_place(&mut index, Some(vec![root_key.clone()]), false));
+        assert!(refresh_in_place(&mut index, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false));
         assert_eq!(index.items().len(), base_len, "delta 模式不得重建/改动 base 表");
         assert!(
             index.overlay.find(&format!("{root_key}/fresh_probe.txt")).is_some(),
@@ -11236,7 +11833,7 @@ mod tests {
         assert!(delta_refresh_mode(&index));
         let base_len = index.items().len();
         let _ = delta_take_local();
-        let ok = refresh_in_place(&mut index, Some(vec![root_key.clone()]), false);
+        let ok = refresh_in_place(&mut index, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false);
         assert!(!ok, "一次丢 >20% 必须拒绝本次刷新");
         assert_eq!(index.items().len(), base_len, "拒绝后 base 必须原样");
         assert!(index.overlay.is_empty(), "拒绝后覆盖层不得有半截改动");
@@ -11307,7 +11904,7 @@ mod tests {
         for i in 0..20 {
             std::fs::write(root.join(format!("probe1_{i}.txt")), b"x").unwrap();
             let t = Instant::now();
-            let ok = refresh_in_place(&mut index, Some(vec![root_key.clone()]), false);
+            let ok = refresh_in_place(&mut index, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false);
             one.push(t.elapsed().as_micros() as u64);
             assert!(ok, "1 脏目录刷新失败");
             let _ = delta_take_local();
@@ -11324,7 +11921,7 @@ mod tests {
             dir_keys.push(normalize_dir_key(&key_of_path(&dir)));
         }
         assert!(
-            refresh_in_place(&mut index, Some(dir_keys.clone()), false),
+            refresh_in_place(&mut index, Some(RefreshHint::dirs_only(dir_keys.clone())), false),
             "50 个新脏目录首次刷新失败"
         );
         let _ = delta_take_local();
@@ -11334,7 +11931,7 @@ mod tests {
                 std::fs::write(format!("{d}/probe{i}.txt"), b"q").unwrap();
             }
             let t = Instant::now();
-            let ok = refresh_in_place(&mut index, Some(dir_keys.clone()), false);
+            let ok = refresh_in_place(&mut index, Some(RefreshHint::dirs_only(dir_keys.clone())), false);
             many.push(t.elapsed().as_micros() as u64);
             assert!(ok, "50 脏目录刷新失败");
             let _ = delta_take_local();
@@ -11355,7 +11952,7 @@ mod tests {
         for i in 0..5 {
             std::fs::write(root.join(format!("legacy_{i}.txt")), b"L").unwrap();
             let t = Instant::now();
-            let ok = refresh_in_place(&mut legacy, Some(vec![root_key.clone()]), false);
+            let ok = refresh_in_place(&mut legacy, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false);
             legacy_times.push(t.elapsed().as_micros() as u64);
             assert!(ok, "旧路径刷新失败");
             let _ = delta_take_local();
@@ -11378,7 +11975,7 @@ mod tests {
         for i in 0..10 {
             std::fs::write(root.join(format!("probe_prod_{i}.txt")), b"P").unwrap();
             let t = Instant::now();
-            let ok = refresh_in_place(&mut prod, Some(vec![root_key.clone()]), false);
+            let ok = refresh_in_place(&mut prod, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false);
             prod_one.push(t.elapsed().as_micros() as u64);
             assert!(ok, "2.9M 规模 delta 刷新失败");
             let _ = delta_take_local();
@@ -11391,7 +11988,7 @@ mod tests {
         for i in 0..5 {
             std::fs::write(root.join(format!("probe_pl_{i}.txt")), b"Q").unwrap();
             let t = Instant::now();
-            let ok = refresh_in_place(&mut prod_legacy, Some(vec![root_key.clone()]), false);
+            let ok = refresh_in_place(&mut prod_legacy, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false);
             prod_legacy_times.push(t.elapsed().as_micros() as u64);
             assert!(ok, "2.9M 规模旧路径刷新失败");
             let _ = delta_take_local();
@@ -12876,6 +13473,621 @@ mod tests {
             CACHE_VERIFIED_KEY.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         );
         drop(ix);
+    }
+
+    // =====================================================================
+    // T1.1h：监听名字 → 定点 stat（热目录不再整棵重枚举）
+    // =====================================================================
+
+    fn t11h_names(pairs: &[(&str, &[&str])]) -> HashMap<String, HashSet<String>> {
+        let mut m = HashMap::new();
+        for (dir, names) in pairs {
+            m.insert((*dir).to_string(), names.iter().map(|s| (*s).to_string()).collect());
+        }
+        m
+    }
+
+    /// 定点路径阈值：单测夹具很小，必须把「目录已知子项数」门槛降到 1。
+    fn t11h_limits() -> TargetedLimits {
+        TargetedLimits { min_entries: 1, max_names: 100 }
+    }
+
+    fn t11h_sorted_ops(mut ops: Vec<DeltaOp>) -> Vec<DeltaOp> {
+        ops.sort_unstable_by(|a, b| {
+            (a.path.as_str(), a.set, a.size, a.mtime)
+                .cmp(&(b.path.as_str(), b.set, b.size, b.mtime))
+        });
+        ops
+    }
+
+    /// `prefix` 子树里的「有效条目视图」（base ± 覆盖层），按路径升序。
+    fn t11h_effective(index: &Index, prefix: &str) -> Vec<(String, u64, u64, bool)> {
+        let blob = index.blob();
+        let mut map: std::collections::BTreeMap<String, (u64, u64, bool)> =
+            std::collections::BTreeMap::new();
+        for it in index.items() {
+            let p = path_of(blob, it);
+            if is_under_dir(p, prefix) {
+                // 目录的 size 在条目表里是标记位（`dir_item_size`），比较口径统一成 0。
+                let is_dir = item_is_dir(it);
+                map.insert(p.to_string(), (if is_dir { 0 } else { item_size(it) }, it.mtime, is_dir));
+            }
+        }
+        // 祖先墓碑：删目录时后代条目各自会拿到 DEL，这里再兜一层，口径与查询一致。
+        let removed = &index.overlay.removed;
+        map.retain(|p, _| {
+            if removed.contains(p) {
+                return false;
+            }
+            let mut probe = p.as_str();
+            while let Some(pos) = probe.rfind('/') {
+                probe = &probe[..pos];
+                if removed.contains(probe) {
+                    return false;
+                }
+                if probe.len() <= 2 {
+                    break;
+                }
+            }
+            true
+        });
+        for e in &index.overlay.added {
+            map.insert(e.0.clone(), (if e.3 { 0 } else { e.1 }, e.2, e.3));
+        }
+        map.into_iter()
+            .filter(|(p, _)| is_under_dir(p, prefix))
+            .map(|(p, (size, mtime, is_dir))| (p, size, mtime, is_dir))
+            .collect()
+    }
+
+    /// 磁盘真值（遍历口径）：证明「等价」不是两条刷新路径一起错。
+    fn t11h_truth(root: &Path, prefix: &str) -> Vec<(String, u64, u64, bool)> {
+        let ix = tree_index(root);
+        t11h_effective(&ix, prefix)
+    }
+
+    fn t11h_delta_index(root: &Path) -> Index {
+        let index = big_index(root, DELTA_REFRESH_MIN_ITEMS);
+        assert!(delta_refresh_mode(&index), "T1.1h 夹具必须走 delta 刷新路径");
+        index
+    }
+
+    /// 用「名字列表」走一次定点刷新，返回 (ok, 本轮净变化 ops)。
+    fn t11h_refresh_named(
+        index: &mut Index,
+        dirs: Vec<String>,
+        names: HashMap<String, HashSet<String>>,
+    ) -> (bool, Vec<DeltaOp>) {
+        let _ = delta_take_local();
+        let ok = refresh_in_place(
+            index,
+            Some(RefreshHint::with_names(dirs, names, t11h_limits())),
+            false,
+        );
+        (ok, t11h_sorted_ops(delta_take_local()))
+    }
+
+    #[test]
+    fn event_name_validation_rejects_unroundtrippable_names() {
+        for ok in ["a.txt", ".env", "123", "t11h_x", "名字.txt"] {
+            assert!(is_valid_event_name(ok), "{ok:?} 必须允许定点");
+        }
+        for bad in ["", ".", "..", "a/b", "a\\b", "bad\u{FFFD}name", "tail.", "tail "] {
+            assert!(!is_valid_event_name(bad), "{bad:?} 必须回退整目录枚举");
+        }
+    }
+
+    #[test]
+    fn dirty_queue_full_marks_override_names() {
+        let mut q = DirtyQueues::default();
+        assert!(dirty_queue_name(&mut q, "F:/x", "a.txt"));
+        assert!(q.names.contains_key("F:/x"), "名字必须先入队");
+        // 同一目录后来出现「只能整目录」来源 ⇒ full 优先，名字必须被丢掉
+        assert!(dirty_queue_dir(&mut q, "F:/x", true));
+        let (dirs, names) = dirty_take_named(&mut q);
+        assert_eq!(dirs, vec!["F:/x".to_string()]);
+        assert!(names.is_empty(), "full 目录不得保留名字（否则会漏掉整目录原因）");
+
+        // 反过来：先 full 再有名字事件，名字不得把口径降级
+        let mut q = DirtyQueues::default();
+        assert!(dirty_queue_dir(&mut q, "F:/y", true));
+        assert!(!dirty_queue_name(&mut q, "F:/y", "b.txt"));
+        let (dirs, names) = dirty_take_named(&mut q);
+        assert_eq!(dirs, vec!["F:/y".to_string()]);
+        assert!(names.is_empty(), "full 之后到达的名字不得降级为定点");
+    }
+
+    #[test]
+    fn dirty_queue_name_cap_falls_back_to_full_enum() {
+        let mut q = DirtyQueues::default();
+        for i in 0..DIRTY_NAMES_PER_DIR_MAX {
+            assert!(dirty_queue_name(&mut q, "F:/big", &format!("f{i}")), "前 {i} 个名字应可定点");
+        }
+        // 超限 ⇒ 该目录退化成整目录枚举，名字全部丢掉
+        assert!(!dirty_queue_name(&mut q, "F:/big", "one-more"));
+        assert!(q.full.contains("F:/big"));
+        let (dirs, names) = dirty_take_named(&mut q);
+        assert_eq!(dirs, vec!["F:/big".to_string()]);
+        assert!(names.is_empty(), "名字超限必须整目录枚举");
+    }
+
+    #[test]
+    fn dirty_take_named_keeps_only_queued_dirs() {
+        let mut q = DirtyQueues::default();
+        assert!(dirty_queue_name(&mut q, "F:/a", "x.txt"));
+        assert!(dirty_queue_name(&mut q, "F:/b", "y.txt"));
+        // 孤儿名字（只有名字、对应目录不在本批待处理里）：必须丢弃，不能配到别的目录上
+        q.names.entry("F:/orphan".to_string()).or_default().insert("z".to_string());
+        let (dirs, names) = dirty_take_named(&mut q);
+        assert_eq!(dirs, vec!["F:/a".to_string(), "F:/b".to_string()]);
+        assert_eq!(names.len(), 2);
+        assert!(!names.contains_key("F:/orphan"));
+
+        // 不走名字的取法：名字必须一并清掉（调用方走整目录口径，留下会串到下一轮）
+        let mut q = DirtyQueues::default();
+        assert!(dirty_queue_name(&mut q, "F:/c", "t.txt"));
+        assert_eq!(dirty_take(&mut q), vec!["F:/c".to_string()]);
+        assert!(q.names.is_empty() && q.names_total == 0);
+    }
+
+    #[test]
+    fn plan_targeted_stat_falls_back_for_missing_dir() {
+        let dir = format!("{}:/__t11h_missing_{}", 'Z', std::process::id());
+        let names = t11h_names(&[(dir.as_str(), &["a.txt"])]);
+        let plan = plan_targeted_stat(
+            "",
+            &[],
+            "",
+            &[],
+            &DeltaOverlay::default(),
+            &[(dir.clone(), names[&dir].clone())],
+            TargetedLimits { min_entries: 0, max_names: 100 },
+        );
+        assert_eq!(plan.fallback, vec![dir], "目录 stat 失败必须回退整目录枚举");
+        assert!(plan.self_dirs.is_empty());
+    }
+
+    #[test]
+    fn plan_targeted_stat_falls_back_for_small_dir() {
+        let root = t13_temp_root("t11h-plan-small");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let base = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let names = t11h_names(&[(root_key.as_str(), &["a.txt"])]);
+        let plan = plan_targeted_stat(
+            base.blob(),
+            base.items(),
+            base.dir_blob(),
+            base.dirs(),
+            &base.overlay,
+            &[(root_key.clone(), names[&root_key].clone())],
+            TargetedLimits::default(),
+        );
+        assert_eq!(plan.fallback, vec![root_key], "小目录整枚举更便宜，必须回退");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_targeted_stat_falls_back_for_bulk_names() {
+        let root = t13_temp_root("t11h-plan-bulk");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let base = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let names = t11h_names(&[(root_key.as_str(), &["a.txt", "b.txt", "c.txt"])]);
+        let plan = plan_targeted_stat(
+            base.blob(),
+            base.items(),
+            base.dir_blob(),
+            base.dirs(),
+            &base.overlay,
+            &[(root_key.clone(), names[&root_key].clone())],
+            TargetedLimits { min_entries: 1, max_names: 2 },
+        );
+        assert_eq!(plan.fallback, vec![root_key], "名字数超限必须回退整目录枚举");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_targeted_stat_marks_self_and_enum_roots() {
+        let root = t13_temp_root("t11h-plan-roots");
+        std::fs::write(root.join("old.txt"), "o").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "k").unwrap();
+        let base = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        // 改盘：新增文件 + 新增子目录（子树必须整枚举）
+        std::fs::write(root.join("new.txt"), "n").unwrap();
+        std::fs::create_dir_all(root.join("sub_new/deep")).unwrap();
+        std::fs::write(root.join("sub_new/deep/x.txt"), "x").unwrap();
+        let names = t11h_names(&[(root_key.as_str(), &["new.txt", "sub_new"])]);
+        let plan = plan_targeted_stat(
+            base.blob(),
+            base.items(),
+            base.dir_blob(),
+            base.dirs(),
+            &base.overlay,
+            &[(root_key.clone(), names[&root_key].clone())],
+            t11h_limits(),
+        );
+        assert!(plan.fallback.is_empty(), "正常夹具不得回退: {:?}", plan.fallback);
+        assert_eq!(plan.self_dirs, vec![root_key.clone()]);
+        assert_eq!(plan.enum_roots, vec![format!("{root_key}/sub_new")], "新目录必须整棵枚举");
+        assert!(
+            plan.fresh.iter().any(|(p, s, _)| p.as_ref() == format!("{root_key}/new.txt") && *s == 1),
+            "新增文件必须进 fresh"
+        );
+        assert!(
+            plan.fresh.iter().any(|(p, _, _)| p.as_ref() == root_key),
+            "定点目录自身也要换新条目（mtime 变了）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 核心等价性：同一份夹具、同一批变更，一条走整目录枚举、一条走按名字定点 stat，
+    /// 产出的 ops 集合与最终有效视图必须**逐条一致**，并与磁盘真值一致。
+    #[test]
+    fn targeted_stat_matches_full_enumeration() {
+        let root = t13_temp_root("t11h-equiv");
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("sub_del")).unwrap();
+        std::fs::write(root.join("existing.txt"), "1").unwrap();
+        std::fs::write(root.join("del.txt"), "d").unwrap();
+        std::fs::write(root.join("ren.txt"), "r").unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "k").unwrap();
+        std::fs::write(root.join("sub/old.txt"), "o").unwrap();
+        std::fs::write(root.join("sub_del/x.txt"), "x").unwrap();
+        // 两份相同的 base 快照：必须先建索引、再改盘
+        let mut full = t11h_delta_index(&root);
+        let mut targeted = t11h_delta_index(&root);
+        let _ = delta_take_local();
+
+        std::fs::write(root.join("added.txt"), "aaa").unwrap();
+        std::fs::write(root.join("existing.txt"), "1234567890").unwrap();
+        std::fs::remove_file(root.join("del.txt")).unwrap();
+        std::fs::rename(root.join("ren.txt"), root.join("renamed.txt")).unwrap();
+        std::fs::create_dir_all(root.join("sub_new/deep")).unwrap();
+        std::fs::write(root.join("sub_new/a.txt"), "a").unwrap();
+        std::fs::write(root.join("sub_new/deep/b.txt"), "b").unwrap();
+        std::fs::remove_dir_all(root.join("sub_del")).unwrap();
+        std::fs::write(root.join("sub/added.txt"), "add").unwrap();
+        std::fs::remove_file(root.join("sub/old.txt")).unwrap();
+
+        let sub_key = normalize_dir_key(&key_of_path(&root.join("sub")));
+        let dirs = vec![root_key.clone(), sub_key.clone()];
+        assert!(refresh_in_place(
+            &mut full,
+            Some(RefreshHint::dirs_only(dirs.clone())),
+            false
+        ));
+        let full_ops = t11h_sorted_ops(delta_take_local());
+
+        let names = t11h_names(&[
+            (
+                root_key.as_str(),
+                &[
+                    "added.txt",
+                    "existing.txt",
+                    "del.txt",
+                    "ren.txt",
+                    "renamed.txt",
+                    "sub_new",
+                    "sub_del",
+                ],
+            ),
+            (sub_key.as_str(), &["added.txt", "old.txt"]),
+        ]);
+        let (ok, targeted_ops) = t11h_refresh_named(&mut targeted, dirs.clone(), names);
+        assert!(ok, "定点刷新必须成功");
+
+        assert_eq!(
+            targeted_ops, full_ops,
+            "定点 path 的 ops 集合必须与整目录枚举逐条一致"
+        );
+        let full_view = t11h_effective(&full, &root_key);
+        assert_eq!(
+            t11h_effective(&targeted, &root_key),
+            full_view,
+            "定点 path 的有效视图必须与整目录枚举一致"
+        );
+        let truth = t11h_truth(&root, &root_key);
+        if full_view != truth {
+            let mut diff: Vec<String> = Vec::new();
+            for (p, s, m, d) in &full_view {
+                if let Some(t) = truth.iter().find(|t| &t.0 == p) {
+                    if t.1 != *s || t.2 != *m || t.3 != *d {
+                        diff.push(format!(
+                            "field {p}: idx size={s} mtime={m} dir={d} | disk size={} mtime={} dir={}",
+                            t.1, t.2, t.3
+                        ));
+                    }
+                } else {
+                    diff.push(format!("idx-only {p} size={s} mtime={m} dir={d}"));
+                }
+            }
+            for t in &truth {
+                if !full_view.iter().any(|f| &f.0 == &t.0) {
+                    diff.push(format!("disk {t:?}"));
+                }
+            }
+            panic!("有效视图与磁盘真值不一致: {diff:?}");
+        }
+        assert!(
+            !full_view.iter().any(|(p, ..)| p.ends_with("/del.txt") || p.ends_with("/ren.txt")),
+            "删除/改名前的旧路径必须消失"
+        );
+        assert!(
+            full_view.iter().any(|(p, s, ..)| p.ends_with("/existing.txt") && *s == 10),
+            "改大小的文件必须带新 size"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targeted_stat_updates_dir_self_mtime_and_entry() {
+        let root = t13_temp_root("t11h-dirmtime");
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("keep.txt"), "k").unwrap();
+        let mut index = t11h_delta_index(&root);
+        std::fs::write(root.join("added.txt"), "a").unwrap();
+        let disk_mtime = dir_mtime_secs(&root_key).expect("目录必须存在");
+        let names = t11h_names(&[(root_key.as_str(), &["added.txt"])]);
+        let (ok, _ops) = t11h_refresh_named(&mut index, vec![root_key.clone()], names);
+        assert!(ok, "定点刷新必须成功");
+
+        let dir_entry = index.overlay.find(&root_key).expect("目录自身必须进覆盖层");
+        assert!(dir_entry.3, "目录自身条目必须带目录标记");
+        assert_eq!(dir_entry.2, disk_mtime, "目录自身 mtime 必须更新为磁盘值");
+        assert_eq!(
+            index.overlay.find(&format!("{root_key}/added.txt")).map(|e| e.1),
+            Some(1),
+            "新文件必须按名字进覆盖层"
+        );
+        // 没被名字点到的条目一条都不该动（这正是「不整棵重枚举」的价值）
+        assert!(
+            index.overlay.find(&format!("{root_key}/keep.txt")).is_none(),
+            "未被点名的条目不得产生冗余操作"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targeted_stat_new_subdir_enumerates_subtree() {
+        let root = t13_temp_root("t11h-newsub");
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("keep.txt"), "k").unwrap();
+        let mut index = t11h_delta_index(&root);
+        std::fs::create_dir_all(root.join("sub_new/deep")).unwrap();
+        std::fs::write(root.join("sub_new/a.txt"), "a").unwrap();
+        std::fs::write(root.join("sub_new/deep/b.txt"), "b").unwrap();
+        let names = t11h_names(&[(root_key.as_str(), &["sub_new"])]);
+        let (ok, _ops) = t11h_refresh_named(&mut index, vec![root_key.clone()], names);
+        assert!(ok);
+        for p in [
+            format!("{root_key}/sub_new"),
+            format!("{root_key}/sub_new/a.txt"),
+            format!("{root_key}/sub_new/deep"),
+            format!("{root_key}/sub_new/deep/b.txt"),
+        ] {
+            assert!(index.overlay.find(&p).is_some(), "新子目录的整棵子树必须被枚举: {p}");
+        }
+        assert!(
+            index.overlay.find(&format!("{root_key}/sub_new/deep/b.txt")).map(|e| e.1) == Some(1),
+            "深层文件必须带 size"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targeted_stat_delete_and_rename_emit_del_and_set() {
+        let root = t13_temp_root("t11h-delrename");
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("keep.txt"), "k").unwrap();
+        std::fs::write(root.join("gone.txt"), "g").unwrap();
+        std::fs::write(root.join("ren.txt"), "r").unwrap();
+        let mut index = t11h_delta_index(&root);
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        std::fs::rename(root.join("ren.txt"), root.join("renamed.txt")).unwrap();
+        let names = t11h_names(&[(
+            root_key.as_str(),
+            &["gone.txt", "ren.txt", "renamed.txt"],
+        )]);
+        let (ok, ops) = t11h_refresh_named(&mut index, vec![root_key.clone()], names);
+        assert!(ok);
+        assert!(
+            index.overlay.removed.contains(&format!("{root_key}/gone.txt")),
+            "被删文件必须留墓碑"
+        );
+        assert!(
+            index.overlay.removed.contains(&format!("{root_key}/ren.txt")),
+            "改名前旧路径必须留墓碑"
+        );
+        assert!(
+            index.overlay.find(&format!("{root_key}/renamed.txt")).is_some(),
+            "改名后新路径必须进覆盖层"
+        );
+        assert!(ops.iter().any(|o| !o.set && o.path.ends_with("/gone.txt")));
+        assert!(ops.iter().any(|o| o.set && o.path.ends_with("/renamed.txt")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 定点路径的语义边界：**只信任监听给出的名字**，不再扫整棵目录。
+    ///
+    /// 断言方式：磁盘上删掉一个「没有被名字事件覆盖」的文件，定点刷新后它仍在索引里
+    /// （说明真的没整棵重枚举）；同一份夹具走整目录枚举则会把它清掉。
+    /// 这条信任由监听层兜底：缓冲区溢出 / 句柄失效 / 非名字来源都会置 NEED_FULL_SCAN
+    /// 并退回整盘巡，绝不静默漏变更。
+    #[test]
+    fn targeted_stat_trusts_event_names_without_full_enumeration() {
+        let root = t13_temp_root("t11h-trust");
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("a_known.txt"), "a").unwrap();
+        std::fs::write(root.join("b_untold.txt"), "b").unwrap();
+        let mut index = t11h_delta_index(&root);
+        // 只删「没有被名字覆盖」的那个：定点路径不该发现它
+        std::fs::remove_file(root.join("b_untold.txt")).unwrap();
+        let names = t11h_names(&[(root_key.as_str(), &["a_new.txt"])]);
+        std::fs::write(root.join("a_new.txt"), "new").unwrap();
+        let (ok, _ops) = t11h_refresh_named(&mut index, vec![root_key.clone()], names);
+        assert!(ok);
+        assert!(
+            index.overlay.find(&format!("{root_key}/a_new.txt")).is_some(),
+            "被名字覆盖的新文件必须可见"
+        );
+        assert!(
+            t11h_effective(&index, &root_key)
+                .iter()
+                .any(|(p, ..)| p.ends_with("/b_untold.txt")),
+            "没被名字覆盖的删除不会被定点路径发现（= 确实没有整棵重枚举）"
+        );
+        // 同一份状态走整目录枚举：漏掉的删除必须被清掉（对照，证明差异只来自「枚举」）
+        assert!(refresh_in_place(
+            &mut index,
+            Some(RefreshHint::dirs_only(vec![root_key.clone()])),
+            false
+        ));
+        assert!(
+            !t11h_effective(&index, &root_key)
+                .iter()
+                .any(|(p, ..)| p.ends_with("/b_untold.txt")),
+            "整目录枚举必须清掉漏报的删除"
+        );
+        let _ = delta_take_local();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T1.1h 确定性性能探针（默认忽略；release 下才有代表性）。
+    ///
+    /// 造一个 **5 万条直接子项**的热目录（真实磁盘、真实 FindNextFile），在其上建 delta
+    /// 大表夹具，然后交替测两条路径：
+    /// - 对照组：只给目录键（整目录重枚举，= 改前行为）；
+    /// - 定点组：额外给「本次改了哪些名字」（T1.1h 行为）。
+    /// 两份测量在同一台盘、同一份夹具上交替进行，把「机器环境噪声」压成共模项；这正是
+    /// 隔离写者实测里无法消除的变量（本机其它 AI 任务在 uv/pytest/playwright 缓存里狂写，
+    /// 单轮 walk 能到 13 s）。
+    ///
+    /// 运行：cargo test --release --lib live_t11h_hotdir_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t11h_hotdir_probe() {
+        fn pct(mut v: Vec<u64>, p: f64) -> u64 {
+            v.sort_unstable();
+            let i = (((v.len() as f64 - 1.0) * p).round() as usize).min(v.len() - 1);
+            v[i]
+        }
+        // 5 万条直接子项的热目录（与生产热目录同量级；建在临时盘上、可重复）
+        let hot = std::env::temp_dir().join(format!("rust-seek-t11h-hot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hot);
+        std::fs::create_dir_all(&hot).unwrap();
+        let t_fill = Instant::now();
+        for i in 0..50_000 {
+            std::fs::write(hot.join(format!("seed_{i:05}.dat")), b"x").unwrap();
+        }
+        println!("hot dir 50,000 files filled in {:?}", t_fill.elapsed());
+        let hot_key = normalize_dir_key(&key_of_path(&hot));
+        let t_build = Instant::now();
+        let mut index = big_index(&hot, DELTA_REFRESH_MIN_ITEMS);
+        println!(
+            "probe index: {} entries (build {:?}), hot dir known subtree below",
+            index.items().len(),
+            t_build.elapsed()
+        );
+        assert!(delta_refresh_mode(&index), "探针必须走 delta 刷新路径");
+        let base_len = index.items().len();
+        let _ = delta_take_local();
+        // 同一份夹具上交替各跑 12 轮：每轮在热目录里改 1–2 个文件。
+        let mut full_us: Vec<u64> = Vec::with_capacity(12);
+        let mut target_us: Vec<u64> = Vec::with_capacity(12);
+        for i in 0..12 {
+            let names: Vec<String> = (0..2)
+                .map(|k| format!("t11h_probe_{i}_{k}.tmp"))
+                .collect();
+            for n in &names {
+                std::fs::write(hot.join(n), b"probe").unwrap();
+            }
+            let nameset: HashSet<String> = names.iter().cloned().collect();
+            // 对照组（整目录枚举）
+            let t = Instant::now();
+            assert!(
+                refresh_in_place(&mut index, Some(RefreshHint::dirs_only(vec![hot_key.clone()])), false),
+                "对照组刷新失败"
+            );
+            full_us.push(t.elapsed().as_micros() as u64);
+            let _ = delta_take_local();
+            for n in &names {
+                std::fs::remove_file(hot.join(n)).unwrap();
+            }
+            // 定点组（只按名字）
+            let mut names_map: HashMap<String, HashSet<String>> = HashMap::new();
+            names_map.insert(hot_key.clone(), nameset);
+            let t = Instant::now();
+            assert!(
+                refresh_in_place(
+                    &mut index,
+                    Some(RefreshHint::with_names(
+                        vec![hot_key.clone()],
+                        names_map,
+                        TargetedLimits::default()
+                    )),
+                    false
+                ),
+                "定点组刷新失败"
+            );
+            target_us.push(t.elapsed().as_micros() as u64);
+            let look = names[0].clone();
+            let _ = delta_take_local();
+            // 正确性：定点组看到的最后状态必须是「已被删掉」
+            assert!(
+                !t11h_effective(&index, &hot_key)
+                    .iter()
+                    .any(|(p, ..)| p.ends_with(&look)),
+                "定点组必须按名字发出 DEL（假阴性即失败）"
+            );
+        }
+        assert_eq!(index.items().len(), base_len, "delta 模式不得重建 base");
+        let (f50, f95) = (pct(full_us.clone(), 0.5), pct(full_us.clone(), 0.95));
+        let (t50, t95) = (pct(target_us.clone(), 0.5), pct(target_us.clone(), 0.95));
+        println!(
+            "hotdir refresh ({} entries, 2 files/round): full-enum P50={}us P95={}us | targeted P50={}us P95={}us | speedup P50={:.1}x P95={:.1}x",
+            base_len,
+            f50,
+            f95,
+            t50,
+            t95,
+            f50 as f64 / t50.max(1) as f64,
+            f95 as f64 / t95.max(1) as f64
+        );
+        // P50 是稳健项（P95 受本机杀软/过滤器偶发阻塞影响，只打印不硬判）。
+        if !cfg!(debug_assertions) {
+            assert!(t50 <= 5_000, "定点路径 P50 {t50}us 必须 ≤ 5 ms（目标 50 ms）");
+            assert!(t95 <= 50_000, "定点路径 P95 {t95}us 必须 ≤ 50 ms（验收线）");
+            assert!(
+                f50 >= t50 * 3,
+                "整目录枚举必须明显更贵：full P50={f50}us targeted P50={t50}us"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&hot);
+    }
+
+    #[test]
+    fn targeted_stat_new_file_is_visible_to_query() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("t11h-query");
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("keep.txt"), "k").unwrap();
+        let mut index = t11h_delta_index(&root);
+        let probe = format!("{root_key}/t11h_probe_new.txt");
+        std::fs::write(root.join("t11h_probe_new.txt"), "probe").unwrap();
+        let names = t11h_names(&[(root_key.as_str(), &["t11h_probe_new.txt"])]);
+        let (ok, _ops) = t11h_refresh_named(&mut index, vec![root_key.clone()], names);
+        assert!(ok);
+        let roots = vec![format!("{root_key}/")];
+        let mut slot = Some(index);
+        let hits = query_installed(&mut slot, &roots, "^t11h_probe_new\\.txt$");
+        assert_eq!(hits, vec![probe], "定点刷新后的新文件必须可被查询命中");
+        *lock() = None;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
