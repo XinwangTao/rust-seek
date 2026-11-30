@@ -21,6 +21,13 @@ use std::time::{Duration, Instant};
 #[path = "perf.rs"]
 pub mod perf;
 
+// T4.2/T4.3 新增模块：预览读取器与 Frecency 存储。同样用 #[path] 挂到 app 下，
+// 避免改 lib.rs（并行 worker 正在改它）。
+#[path = "preview.rs"]
+pub mod preview;
+#[path = "frecency.rs"]
+pub mod frecency;
+
 enum SearchMsg {
     Result(SearchResult),
     /// 中途状态提示（如「索引零命中，正在深度扫描」）
@@ -105,6 +112,9 @@ enum SortKey {
     Path,
     Modified,
     Size,
+    /// 常用/智能：按 Frecency（打开次数 + 最近打开程度）+ pinned 置顶排序。
+    /// 默认排序仍是 Path，不改变既有行为。
+    Frecency,
 }
 
 /// 一次文件名查询的匹配计划：已有的正则路径，或 Everything 风格语法查询。
@@ -164,9 +174,10 @@ impl SortKey {
             SortKey::Path => "路径",
             SortKey::Modified => "修改时间",
             SortKey::Size => "大小",
+            SortKey::Frecency => "常用",
         }
     }
-    const ALL: [SortKey; 3] = [SortKey::Path, SortKey::Modified, SortKey::Size];
+    const ALL: [SortKey; 4] = [SortKey::Path, SortKey::Modified, SortKey::Size, SortKey::Frecency];
 }
 
 /// 搜索范围
@@ -291,6 +302,9 @@ struct Prefs {
     /// 整机搜索时跳过系统大头目录（Windows / Program Files / ProgramData…）
     #[serde(default = "default_true")]
     prune_system: bool,
+    /// 记录打开过的文件（Frecency「常用」排序的数据来源）；默认开、可一键关闭/清空
+    #[serde(default = "default_true")]
+    frecency_enabled: bool,
 }
 
 impl Prefs {
@@ -322,6 +336,62 @@ fn write_prefs_file(p: &std::path::Path, s: &str) {
     let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, p).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 预览抽屉的 UI 侧状态（内容读取在 preview::Worker 线程里，UI 线程零文件 I/O）。
+struct PreviewUi {
+    open: bool,
+    /// 面板宽度（可拖拽，限制 320–420 px）；下次打开沿用上次宽度
+    width: f32,
+    /// 懒创建的读取线程：不开预览就不会起线程、不会碰文件
+    worker: Option<preview::Worker>,
+    data: Option<preview::PreviewData>,
+    texture: Option<egui::TextureHandle>,
+    texture_seq: u64,
+    loading: bool,
+    error: Option<String>,
+    /// 防抖：选中变化后 120 ms 才真正发读取请求（连续 ↓ 浏览不反复读盘）
+    due: Option<(String, Instant)>,
+    /// 已发出请求的路径（同一路径不重复读）
+    requested: Option<String>,
+    /// 上一帧的选中路径（检测选中变化）
+    last_target: Option<String>,
+}
+
+/// 预览防抖间隔：选中变化 120 ms 后才发读取请求。
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
+
+impl Default for PreviewUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            width: 360.0,
+            worker: None,
+            data: None,
+            texture: None,
+            texture_seq: 0,
+            loading: false,
+            error: None,
+            due: None,
+            requested: None,
+            last_target: None,
+        }
+    }
+}
+
+impl PreviewUi {
+    fn ensure_worker(&mut self) {
+        if self.worker.is_none() {
+            self.worker = Some(preview::Worker::new());
+        }
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.loading = false;
+        self.due = None;
+        self.error = None;
     }
 }
 
@@ -398,6 +468,17 @@ pub struct App {
     clip: ClipUi,
     /// 帧计时（默认关闭；RUST_SEEK_FRAME_LOG 时才记录）
     perf: perf::FrameStats,
+    // —— T4.2 预览抽屉 ——
+    preview: PreviewUi,
+    /// 最近一次交互是否在结果列表里导航（键盘 ↑/↓ 或鼠标点选行）。
+    /// 用于让 Space 在「列表导航模式」下切换预览（并吃掉空格事件，避免同时插入搜索框），
+    /// 而用户正在输入查询时 Space 仍正常输入空格。
+    list_nav: bool,
+    // —— T4.3 Frecency 常用度（可关闭；关闭后不读不写、不参与排序）——
+    frecency: frecency::Store,
+    frecency_path: Option<std::path::PathBuf>,
+    frecency_dirty: bool,
+    frecency_save_at: Option<Instant>,
 }
 
 impl App {
@@ -405,6 +486,7 @@ impl App {
         let prefs = Prefs::load();
         let prefs_sort_key = prefs.sort_key;
         let prefs_sort_asc = prefs.sort_asc;
+        let frecency_enabled = prefs.frecency_enabled;
         let prefs_syntax = prefs.syntax;
         let prefs_ext = prefs.ext_filter.clone();
         let cwd = if prefs.last_path.is_empty() {
@@ -488,6 +570,18 @@ impl App {
         };
         clip.refresh();
 
+        // T4.3：Frecency 存储懒加载——关闭开关时不读不写，内存里也是空表。
+        // 隔离验收实例由 frecency::store_path() 自动落到临时目录，绝不碰真实用户记录。
+        let frecency_path = frecency::store_path();
+        let frecency = if frecency_enabled {
+            frecency_path
+                .as_deref()
+                .map(frecency::Store::load_from)
+                .unwrap_or_default()
+        } else {
+            frecency::Store::default()
+        };
+
         Self {
             pattern: String::new(),
             search_path: cwd,
@@ -546,6 +640,12 @@ impl App {
             view: PanelView::Search,
             clip,
             perf: perf::FrameStats::from_env(),
+            preview: PreviewUi::default(),
+            list_nav: false,
+            frecency,
+            frecency_path,
+            frecency_dirty: false,
+            frecency_save_at: None,
         }
         .with_active_preset()
     }
@@ -598,6 +698,29 @@ impl App {
                 };
                 primary.then_with(|| a.path.cmp(&b.path))
             }),
+            SortKey::Frecency => {
+                // 先算一次分数表（避免比较器里反复查表 O(n log n) 次查找）。
+                // pinned 永远排最前；同组内按分数（默认降序，点箭头变升序）；最后路径兜底。
+                let now = frecency::now_unix();
+                let ranks: std::collections::HashMap<String, (bool, f64)> = self
+                    .results
+                    .iter()
+                    .map(|r| (r.path.clone(), self.frecency.rank_key(&r.path, now)))
+                    .collect();
+                self.results.sort_unstable_by(|a, b| {
+                    let (pa, sa) = ranks.get(&a.path).copied().unwrap_or((false, 0.0));
+                    let (pb, sb) = ranks.get(&b.path).copied().unwrap_or((false, 0.0));
+                    pb.cmp(&pa)
+                        .then_with(|| {
+                            if asc {
+                                sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                            } else {
+                                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                        })
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+            }
         }
     }
 
@@ -1175,6 +1298,7 @@ impl App {
         self.cancel_search();
         self.searched_pattern = self.pattern.clone();
         self.selected_path = None;
+        self.list_nav = false;
         self.research_at = None;
 
         if record_history {
@@ -1598,6 +1722,9 @@ impl App {
         // 消费外部呼出事件（Win32 显示已完成，这里做 egui 侧善后）
         self.poll_bridge_events();
 
+        // T4.3：Frecency 延迟落盘（打开动作最多 1 秒合并写一次；关闭开关时零写盘）
+        self.frecency_tick(ctx);
+
         // 关闭窗口 = 隐藏到托盘（托盘菜单“退出”才真正退出）
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.force_quit {
@@ -1717,11 +1844,15 @@ impl App {
             }
         });
 
-        // Esc: 搜索中取消；否则（停靠模式）隐藏窗口
+        // Esc 优先级：取消搜索 > 关闭预览 > 收起窗口。
+        // 预览打开时 Esc 必须先关预览（不能把整个面板收掉），这是 T4.2 的明确要求。
         let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if self.searching && esc_pressed {
             self.cancel_search();
             self.status = "已取消".to_string();
+        } else if esc_pressed && self.preview.open && !self.show_settings {
+            self.preview.close();
+            self.status = "已关闭预览（Esc 再按一次收起窗口）".to_string();
         } else if esc_pressed && self.prefs.dock_bottom && !self.show_settings {
             self.hide_window(ctx);
         }
@@ -1816,6 +1947,37 @@ impl App {
             self.selected_paths.insert(path.clone());
             self.select_anchor = Some(path.clone());
             self.selected_path = Some(path);
+            self.list_nav = true;
+        }
+        // Space 开关预览：
+        // - 列表导航模式（刚按过 ↑/↓ 或点选过结果）：Space 归预览，并吃掉空格事件，
+        //   避免同一个空格又被输入框插入（键盘链路：输入 -> ↓ 选中 -> Space 预览）；
+        // - 否则仅在输入框没有焦点时响应，用户打字时空格仍是普通空格。
+        let space_pressed = ctx.input(|i| i.key_pressed(egui::Key::Space));
+        let space_allowed = space_pressed
+            && !self.show_settings
+            && self.view == PanelView::Search
+            && (self.list_nav || !ctx.wants_keyboard_input());
+        if space_allowed {
+            ctx.input_mut(|i| {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == " "));
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            });
+            self.toggle_preview();
+        }
+        // Ctrl+P：切换当前选中项的置顶（Everything 式 pin；纯键盘可达）
+        let pin_pressed = ctx.input(|i| {
+            i.key_pressed(egui::Key::P) && (i.modifiers.ctrl || i.modifiers.command)
+        });
+        if pin_pressed && !self.show_settings {
+            if let Some(path) = self.selected_path.clone() {
+                self.toggle_pin(&path);
+            } else if let Some(&idx) = visible.first() {
+                let path = self.results[idx].path.clone();
+                self.toggle_pin(&path);
+            } else {
+                self.status = "先选中一条结果再按 Ctrl+P 置顶".to_string();
+            }
         }
         // Ctrl+A 全选可见结果；Ctrl+C 复制选中（无选中则复制全部可见）
         let (select_all, copy_sel) = ctx.input(|i| {
@@ -1864,7 +2026,11 @@ impl App {
                     .and_then(|p| self.results.iter().find(|r| r.path == p))
                     .map(|r| r.win_path.clone())
                 {
-                    let _ = open::that(&win);
+                    if open::that(&win).is_ok() {
+                        if let Some(p) = target.as_deref() {
+                            self.record_open(p);
+                        }
+                    }
                     if self.prefs.dock_bottom {
                         self.hide_window(ctx);
                     }
@@ -2123,6 +2289,19 @@ impl App {
             ui.horizontal(|ui| {
                 if self.searching { ui.spinner(); }
                 ui.label(RichText::new(&self.status).color(Color32::GRAY).small());
+                // T4.2：预览加载中/失败必须可见（不静默）
+                if self.preview.open {
+                    let hint = if let Some(err) = &self.preview.error {
+                        Some((format!("预览失败：{err}"), Color32::from_rgb(255, 130, 130)))
+                    } else if self.preview.loading {
+                        Some(("预览读取中…".to_string(), Color32::GRAY))
+                    } else {
+                        None
+                    };
+                    if let Some((text, color)) = hint {
+                        ui.label(RichText::new(text).color(color).small());
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("▾").on_hover_text("收起（Esc / 热键 / 点其他地方）").clicked() {
                         self.hide_window(ctx);
@@ -2141,6 +2320,13 @@ impl App {
                 });
             });
         });
+
+        // T4.2：右侧预览抽屉。先跑 tick（收后台结果 + 防抖发请求），再渲染面板；
+        // 面板必须在 CentralPanel 之前加入，才能把右侧空间让出来。
+        self.preview_tick(ctx);
+        if self.preview.open {
+            self.show_preview_panel(ctx);
+        }
 
         // Results
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -2163,6 +2349,13 @@ impl App {
                     if ui.small_button("📋 复制全部路径").clicked() {
                         let all = self.results.iter().map(|r| r.path.as_str()).collect::<Vec<_>>().join("\n");
                         ctx.copy_text(all);
+                    }
+                    if ui
+                        .small_button(if self.preview.open { "👁 关闭预览" } else { "👁 预览" })
+                        .on_hover_text("Space 切换预览（Esc 只关预览，不关窗口）")
+                        .clicked()
+                    {
+                        self.toggle_preview();
                     }
                     let sel_n = self.selected_paths.len();
                     if sel_n > 0 {
@@ -2199,8 +2392,14 @@ impl App {
                     ui.separator();
                     ui.label(RichText::new("排序:").small());
                     for k in SortKey::ALL {
+                        let hint = match k {
+                            SortKey::Path => "按路径",
+                            SortKey::Modified => "按修改时间",
+                            SortKey::Size => "按文件大小",
+                            SortKey::Frecency => "常用/智能：按打开次数 + 最近打开程度排序，置顶项恒在最前",
+                        };
                         if ui.selectable_label(self.sort == k, k.label())
-                            .on_hover_text(if k == SortKey::Modified { "按修改时间" } else if k == SortKey::Size { "按文件大小" } else { "按路径" })
+                            .on_hover_text(hint)
                             .clicked()
                         {
                             self.sort = k;
@@ -2231,6 +2430,8 @@ impl App {
             let mut select_range: Option<String> = None;
             let mut copy_selection = false;
             let mut export_selection = false;
+            let mut opened_path: Option<String> = None;
+            let mut pin_toggle: Option<String> = None;
 
             // —— 结果列表虚拟化 ——
             // 只对落在视口内的行调用 render_result，跳过的部分用 add_space 占位。
@@ -2275,6 +2476,7 @@ impl App {
                     let result = &self.results[visible[pos]];
                     let is_selected = self.selected_paths.contains(result.path.as_str())
                         || self.selected_path.as_deref() == Some(result.path.as_str());
+                    let is_pinned = self.frecency.is_pinned(&result.path);
                     let is_collapsed = self.collapsed.contains(&result.path);
                     let is_expanded = self.expanded.contains(&result.path);
                     let shown = if self.mode == SearchMode::Text && !is_collapsed {
@@ -2285,13 +2487,15 @@ impl App {
                         && result.matches.len() > COLLAPSE_THRESHOLD
                         && !is_expanded;
 
-                    match render_result(ui, result, self.mode, is_collapsed, shown, has_more, ctx, is_selected) {
+                    match render_result(ui, result, self.mode, is_collapsed, shown, has_more, ctx, is_selected, is_pinned) {
                         RowAction::ToggleCollapse(p) => toggle_collapse = Some(p),
                         RowAction::ToggleExpand(p)   => toggle_expand = Some(p),
                         RowAction::SelectToggle(p)   => select_toggle = Some(p),
                         RowAction::SelectRange(p)    => select_range = Some(p),
                         RowAction::CopySelection     => copy_selection = true,
                         RowAction::ExportSelection   => export_selection = true,
+                        RowAction::Opened(p)         => opened_path = Some(p),
+                        RowAction::TogglePin(p)      => pin_toggle = Some(p),
                         RowAction::None => {}
                     }
                 }
@@ -2307,6 +2511,7 @@ impl App {
                 self.expanded.insert(p);
             }
             if let Some(p) = select_toggle {
+                self.list_nav = true;
                 if !self.selected_paths.remove(&p) {
                     self.selected_paths.insert(p.clone());
                 }
@@ -2315,6 +2520,7 @@ impl App {
                 self.status = format!("已选中 {} 条", self.selected_paths.len());
             }
             if let Some(p) = select_range {
+                self.list_nav = true;
                 // 从锚点到当前行的区间（按可见顺序）
                 let anchor = self.select_anchor.clone().unwrap_or_else(|| p.clone());
                 let pos = |path: &str| visible.iter().position(|&i| self.results[i].path == path);
@@ -2328,6 +2534,14 @@ impl App {
                     self.select_anchor = Some(anchor);
                     self.status = format!("已选中 {} 条（Shift 区间）", self.selected_paths.len());
                 }
+            }
+            if let Some(path) = opened_path {
+                // 鼠标点击打开也要计入 Frecency（键盘 Enter 已在上面单独记录）
+                self.list_nav = false;
+                self.record_open(&path);
+            }
+            if let Some(path) = pin_toggle {
+                self.toggle_pin(&path);
             }
             if copy_selection {
                 let text = if self.selected_paths.is_empty() {
@@ -2350,6 +2564,368 @@ impl App {
 
         // 窗口隐藏后 winit 停止派发重绘，帧循环自然停摆；
         // 热键/托盘通过 Win32 直接显示窗口，可见后帧循环自动恢复。
+    }
+}
+
+// ---------- T4.2/T4.3：预览抽屉与 Frecency ----------
+
+impl App {
+    /// 预览抽屉开关（Space / 结果区工具栏按钮）。打开时给当前选中项安排一次防抖读取。
+    fn toggle_preview(&mut self) {
+        if self.preview.open {
+            self.preview.close();
+            self.status = "已关闭预览".to_string();
+            return;
+        }
+        self.preview.open = true;
+        self.preview.ensure_worker();
+        let Some(path) = self.selected_path.clone() else {
+            return;
+        };
+        self.preview.last_target = Some(path.clone());
+        if self.preview.data.as_ref().map(|d| d.path.as_str()) != Some(path.as_str()) {
+            self.preview.data = None;
+            self.preview.texture = None;
+            self.preview.requested = None;
+            self.preview.error = None;
+            self.preview.loading = true;
+            self.preview.due = Some((path, Instant::now()));
+        }
+    }
+
+    /// 预览的一帧：收后台结果（try_recv）+ 选中变化防抖 + 到点发请求。全程不阻塞 UI。
+    fn preview_tick(&mut self, ctx: &egui::Context) {
+        if !self.preview.open {
+            return;
+        }
+        self.preview.ensure_worker();
+
+        // 1) 收结果：先在局部拿 worker，避免与 self.preview 其它字段的借用打架
+        let mut got = None;
+        if let Some(mut worker) = self.preview.worker.take() {
+            got = worker.try_recv();
+            self.preview.worker = Some(worker);
+        }
+        if let Some(data) = got {
+            if self.selected_path.as_deref() == Some(data.path.as_str()) {
+                self.preview.loading = false;
+                self.preview.error = match &data.kind {
+                    preview::PreviewKind::Error { message } => Some(message.clone()),
+                    _ => None,
+                };
+                self.preview.texture = None;
+                if let preview::PreviewKind::Png { rgba, width, height } = &data.kind {
+                    let expected = (*width as usize) * (*height as usize) * 4;
+                    if *width > 0 && *height > 0 && rgba.len() == expected {
+                        self.preview.texture_seq += 1;
+                        let name = format!(
+                            "preview-thumb-{}-{}",
+                            std::process::id(),
+                            self.preview.texture_seq
+                        );
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [*width as usize, *height as usize],
+                            rgba,
+                        );
+                        self.preview.texture = Some(ctx.load_texture(
+                            name,
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                self.preview.data = Some(data);
+            }
+        }
+
+        // 2) 选中变化：清掉旧内容并进入 120 ms 防抖
+        if self.selected_path != self.preview.last_target {
+            self.preview.last_target = self.selected_path.clone();
+            self.preview.data = None;
+            self.preview.texture = None;
+            self.preview.requested = None;
+            self.preview.error = None;
+            self.preview.loading = self.selected_path.is_some();
+            self.preview.due = self.selected_path.clone().map(|p| (p, Instant::now()));
+        }
+
+        // 3) 防抖到点：发请求（同一路径不重复读）
+        if let Some((path, since)) = self.preview.due.clone() {
+            if since.elapsed() >= PREVIEW_DEBOUNCE {
+                self.preview.due = None;
+                if self.preview.requested.as_deref() != Some(path.as_str()) {
+                    self.preview.requested = Some(path.clone());
+                    self.preview.loading = true;
+                    if let Some(mut worker) = self.preview.worker.take() {
+                        worker.request(&path);
+                        self.preview.worker = Some(worker);
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(PREVIEW_DEBOUNCE - since.elapsed());
+            }
+        }
+
+        // 4) 结果还在路上：低频唤醒（仅加载期，最多几帧），保证后台读完尽快上屏
+        if self.preview.loading && self.preview.due.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    /// 右侧预览面板（宽 320–420 px，可拖拽；左上角 ✕ 关闭）。
+    fn show_preview_panel(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let width = self.preview.width;
+        let resp = egui::SidePanel::right("preview_drawer")
+            .resizable(true)
+            .default_width(width)
+            .width_range(320.0..=420.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("👁 快速预览").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("✕")
+                            .on_hover_text("Esc 关闭预览（不会关窗）")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                self.preview_content_ui(ui);
+            });
+        self.preview.width = resp.response.rect.width();
+        if close {
+            self.preview.close();
+            self.status = "已关闭预览".to_string();
+        }
+    }
+
+    fn preview_content_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(data) = self.preview.data.as_ref() else {
+            if let Some(err) = &self.preview.error {
+                ui.label(
+                    RichText::new(format!("预览失败：{err}"))
+                        .color(Color32::from_rgb(255, 130, 130)),
+                );
+            } else if self.preview.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("读取中…（后台线程，不阻塞界面）").color(Color32::GRAY));
+                });
+            } else if self.selected_path.is_some() {
+                ui.label(RichText::new("按 Space 或稍候…").color(Color32::GRAY));
+            } else {
+                ui.label(RichText::new("在左侧选中一条结果，按 Space 预览").color(Color32::GRAY));
+            }
+            return;
+        };
+
+        let name = data.path.rsplit('/').next().unwrap_or(&data.path).to_string();
+        let parent = data
+            .path
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        ui.label(RichText::new(name).strong());
+        if !parent.is_empty() {
+            ui.label(RichText::new(parent).color(Color32::DARK_GRAY).small());
+        }
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                fmt_size(data.size),
+                data.modified.map(fmt_time).unwrap_or_else(|| "修改时间未知".to_string())
+            ))
+            .color(Color32::GRAY)
+            .small(),
+        );
+        ui.add_space(4.0);
+
+        match &data.kind {
+            preview::PreviewKind::Text { lines, truncated } => {
+                if lines.is_empty() {
+                    ui.label(RichText::new("（空文件）").color(Color32::GRAY));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (i, line) in lines.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:>4}", i + 1))
+                                            .color(Color32::DARK_GRAY)
+                                            .monospace()
+                                            .small(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(line.as_str()).monospace())
+                                            .wrap(),
+                                    );
+                                });
+                            }
+                            if *truncated {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("已截断：仅显示前 60 行 / 前 64 KB")
+                                        .color(Color32::from_rgb(255, 180, 60))
+                                        .small(),
+                                );
+                            }
+                        });
+                }
+            }
+            preview::PreviewKind::Png { width, height, .. } => {
+                if let Some(tex) = self.preview.texture.as_ref() {
+                    let max_w = ui.available_width().max(64.0);
+                    let scale = (max_w / *width as f32).min(1.0);
+                    let size = egui::vec2(*width as f32 * scale, *height as f32 * scale);
+                    ui.image((tex.id(), size));
+                    ui.label(
+                        RichText::new(format!("{width}×{height} px 缩略图（最长边 ≤512）"))
+                            .color(Color32::GRAY)
+                            .small(),
+                    );
+                } else {
+                    ui.label(RichText::new("图片纹理未就绪").color(Color32::GRAY));
+                }
+            }
+            preview::PreviewKind::Dir { entries } => {
+                if entries.is_empty() {
+                    ui.label(RichText::new("（空目录）").color(Color32::GRAY));
+                } else {
+                    for e in entries {
+                        ui.horizontal(|ui| {
+                            ui.label(if e.is_dir { "📁" } else { "📄" });
+                            ui.label(RichText::new(&e.name).small());
+                            if !e.is_dir {
+                                ui.label(
+                                    RichText::new(fmt_size(e.size))
+                                        .color(Color32::DARK_GRAY)
+                                        .small(),
+                                );
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("仅显示前 {} 项", preview::MAX_DIR_ENTRIES))
+                            .color(Color32::GRAY)
+                            .small(),
+                    );
+                }
+            }
+            preview::PreviewKind::Other { reason } => {
+                ui.label(
+                    RichText::new("不可预览")
+                        .strong()
+                        .color(Color32::from_rgb(255, 170, 0)),
+                );
+                ui.label(RichText::new(reason).small());
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("大小：{}", fmt_size(data.size)))
+                        .color(Color32::GRAY)
+                        .small(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "修改时间：{}",
+                        data.modified.map(fmt_time).unwrap_or_else(|| "未知".to_string())
+                    ))
+                    .color(Color32::GRAY)
+                    .small(),
+                );
+                ui.label(RichText::new(&data.path).color(Color32::DARK_GRAY).small());
+            }
+            preview::PreviewKind::Error { message } => {
+                ui.label(
+                    RichText::new(format!("预览失败：{message}"))
+                        .color(Color32::from_rgb(255, 130, 130))
+                        .strong(),
+                );
+                ui.label(RichText::new(&data.path).color(Color32::DARK_GRAY).small());
+            }
+        }
+    }
+
+    // ---------- T4.3 Frecency ----------
+
+    /// Frecency 延迟落盘：打开动作最多 1 秒合并写一次，避免每次打开都写盘。
+    fn frecency_tick(&mut self, ctx: &egui::Context) {
+        if !self.frecency_dirty || !self.prefs.frecency_enabled {
+            return;
+        }
+        let elapsed = self
+            .frecency_save_at
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::from_secs(10));
+        if elapsed >= Duration::from_millis(1000) {
+            self.save_frecency_now();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1000) - elapsed);
+        }
+    }
+
+    fn save_frecency_now(&mut self) {
+        if !self.prefs.frecency_enabled {
+            self.frecency_dirty = false;
+            self.frecency_save_at = None;
+            return;
+        }
+        if let Some(path) = self.frecency_path.as_deref() {
+            // 原子写；失败静默（记录是辅助功能，坏盘/无权限不该打断搜索）
+            let _ = self.frecency.save_to(path);
+        }
+        self.frecency_dirty = false;
+        self.frecency_save_at = None;
+    }
+
+    /// 记录一次「打开文件」。关闭开关时零读写。
+    fn record_open(&mut self, path: &str) {
+        if !self.prefs.frecency_enabled || path.is_empty() {
+            return;
+        }
+        if self.frecency.record_open(path, frecency::now_unix()) {
+            self.frecency_dirty = true;
+            if self.frecency_save_at.is_none() {
+                self.frecency_save_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// 切换置顶（Ctrl+P / 右键菜单）；立即落盘并（常用排序下）重排。
+    fn toggle_pin(&mut self, path: &str) {
+        if !self.prefs.frecency_enabled {
+            self.status = "常用记录已关闭：先在设置里开启才能置顶".to_string();
+            return;
+        }
+        let pinned = self.frecency.toggle_pinned(path, frecency::now_unix());
+        self.status = if pinned {
+            format!("已置顶（常用排序下恒在最前）：{path}")
+        } else {
+            format!("已取消置顶：{path}")
+        };
+        self.save_frecency_now();
+        if self.sort == SortKey::Frecency {
+            self.sort_results();
+        }
+    }
+
+    /// 清空常用记录：内存 + 磁盘文件一起删除（隐私入口）。
+    fn clear_frecency(&mut self) {
+        self.frecency.clear();
+        if let Some(path) = self.frecency_path.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.frecency_dirty = false;
+        self.frecency_save_at = None;
+        if self.sort == SortKey::Frecency {
+            self.sort_results();
+        }
     }
 }
 
@@ -2515,6 +3091,51 @@ impl App {
                         integration::ensure_panel_style(hwnd, dock);
                     }
                 }
+                ui.separator();
+
+                // T4.3：常用文件记录（Frecency）——默认开、可关闭、可一键清空
+                ui.label(RichText::new("常用文件（Frecency）").strong().small());
+                let mut frecency_on = self.prefs.frecency_enabled;
+                if ui
+                    .checkbox(&mut frecency_on, "记录打开过的文件（本地保存，用于「常用」排序）")
+                    .changed()
+                {
+                    self.prefs.frecency_enabled = frecency_on;
+                    self.save_prefs();
+                    if frecency_on {
+                        self.frecency = self
+                            .frecency_path
+                            .as_deref()
+                            .map(frecency::Store::load_from)
+                            .unwrap_or_default();
+                        self.status = "已开启常用文件记录".into();
+                    } else {
+                        self.frecency.clear();
+                        self.frecency_dirty = false;
+                        self.frecency_save_at = None;
+                        self.status = "已关闭常用文件记录（不读不写，不再参与排序）".into();
+                    }
+                    if self.sort == SortKey::Frecency {
+                        self.sort_results();
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("清空常用记录").clicked() {
+                        self.clear_frecency();
+                        self.status = "已清空常用记录（frecency.json 已删除）".into();
+                    }
+                    ui.label(
+                        RichText::new(format!("当前记录 {} 条", self.frecency.len()))
+                            .weak()
+                            .small(),
+                    );
+                });
+                ui.label(
+                    RichText::new("只在本机保存路径 / 打开次数 / 最近打开时间，不上传；关闭后不读不写。")
+                        .weak()
+                        .small(),
+                );
+
                 ui.add_space(4.0);
                 ui.label(RichText::new(
                     "关闭窗口 = 隐藏到托盘；完全退出请用托盘图标右键 → 退出。")
@@ -2536,6 +3157,10 @@ enum RowAction {
     CopySelection,
     /// 导出选中结果
     ExportSelection,
+    /// 鼠标打开成功（用于记录 Frecency；打开失败不记录）
+    Opened(String),
+    /// 切换置顶 / 取消置顶（右键菜单）
+    TogglePin(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2548,6 +3173,7 @@ fn render_result(
     has_more: bool,
     ctx: &egui::Context,
     is_selected: bool,
+    pinned: bool,
 ) -> RowAction {
     let mut action = RowAction::None;
 
@@ -2562,6 +3188,10 @@ fn render_result(
 
     // File header row
     ui.horizontal(|ui| {
+        // T4.3：置顶徽标（pinned 在「常用」排序下恒排最前）
+        if pinned {
+            ui.label(RichText::new("📌")).on_hover_text("已置顶（Ctrl+P 取消）");
+        }
         if mode == SearchMode::Text {
             let arrow = if is_collapsed { "▶" } else { "▼" };
             if ui.small_button(arrow).clicked() {
@@ -2600,8 +3230,8 @@ fn render_result(
                 action = RowAction::SelectToggle(result.path.clone());
             } else if mods.shift {
                 action = RowAction::SelectRange(result.path.clone());
-            } else {
-                let _ = open::that(&result.win_path);
+            } else if open::that(&result.win_path).is_ok() {
+                action = RowAction::Opened(result.path.clone());
             }
         }
 
@@ -2618,7 +3248,14 @@ fn render_result(
                 reveal_in_explorer(&result.win_path); ui.close_menu();
             }
             if ui.button("▶  打开").clicked() {
-                let _ = open::that(&result.win_path); ui.close_menu();
+                if open::that(&result.win_path).is_ok() {
+                    action = RowAction::Opened(result.path.clone());
+                }
+                ui.close_menu();
+            }
+            if ui.button(if pinned { "📌  取消置顶（Ctrl+P）" } else { "📌  置顶（Ctrl+P）" }).clicked() {
+                action = RowAction::TogglePin(result.path.clone());
+                ui.close_menu();
             }
             ui.separator();
             if ui.button("📋  复制路径").clicked() {

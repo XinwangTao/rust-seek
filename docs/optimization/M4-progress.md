@@ -70,3 +70,118 @@ cargo build --release --bins --target-dir F:\projects\rust-seek\target\lead-veri
 pwsh -NoProfile -File F:\projects\rust-seek\target\acceptance\run-t41-isolated.ps1
 pwsh -NoProfile -File F:\projects\rust-seek\target\acceptance\run-t41-resume.ps1
 ```
+
+---
+
+# T4.2 预览抽屉 + T4.3 Frecency（2026-11-30，子切片 t42-preview-frecency）
+
+> 写范围：src/preview.rs（新）、src/frecency.rs（新）、src/app.rs、本文件。未改 lib.rs / Cargo.toml，未新增依赖，未 commit。
+> 设计文档数值与任务卡不一致时**按任务卡**（更保守、不改默认行为）实现，见 §8.1。
+
+## 6. T4.2 快速预览抽屉
+
+### 6.1 交付
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 读取器 | `src/preview.rs`（新） | `read_preview(path)` 纯函数 + `Worker` 后台线程（std::sync::mpsc；每帧 try_recv）。本模块不依赖 egui，可直接单测 |
+| 抽屉 UI | `src/app.rs` | 右侧 `SidePanel`（可拖拽，宽 320–420 px，默认 360）；结果区「👁 预览」按钮；左上角 ✕ |
+| 快捷键 | `src/app.rs` | `Space` 开关预览；`Esc` 优先级：取消搜索 > 关预览 > 收起窗口（预览打开时 Esc 不会关窗） |
+| 异步/防抖 | `src/app.rs` | 选中变化 120 ms 后才发读取；同一路径不重复读；旧 generation 响应丢弃；加载期每帧 `request_repaint_after(16ms)` |
+| 状态可见 | `src/app.rs` | 状态栏显示「预览读取中…」/「预览失败：…」；面板内也有同样的加载/错误提示 |
+| UI 线程零 I/O | 结构保证 | 文件读取/PNG 解码/降采样全部在 preview worker；UI 只 `ctx.load_texture` 与渲染 |
+
+内容分支（全部有界）：
+
+- 文本/代码：读前 **64 KB**，最多 **60 行**，行号 + 等宽，超限显示「已截断」；
+- PNG：`png` 0.18 解码（normalize_to_color8，解码前按 64 M 像素拒绝超大图），worker 内最近邻降采样到最长边 ≤ **512 px**，UI 只上传纹理；
+- 目录：前 **20** 个直接子项（名称 + 目录/文件 + 文件大小，按名称排序）；
+- 其它图片（jpg/webp/gif/…）：显示「仅支持 PNG 预览」原因（无通用图片解码依赖，不加依赖）；
+- 二进制（前 8 KB 有 NUL 或替换/控制字符占比 >10%）/ 其它：显示大小、修改时间、完整路径与原因；
+- 不存在/无权限：`Error` 原因，不 panic。
+
+### 6.2 Space 键位细节（避免和输入框抢空格）
+
+- 用户正在输入查询（文本输入控件有焦点）时：`Space` 仍是普通空格，不切预览；
+- 列表导航模式（刚按过 ↑/↓，或 Ctrl 点选过结果）时：`Space` 归预览，并**消费该按键事件**（`InputState::consume_key` + 去掉 `Event::Text(" ")`），避免同一个空格既开预览又插进搜索框；
+- 鼠标/工具栏「👁 预览」按钮始终可用。
+
+### 6.3 单测（11 条，`cargo test --lib preview` 全绿）
+
+文本行截断与 CRLF、64 KB 前缀截断、二进制判定（NUL / 控制字符 / UTF-8 中文）、二进制 → Other、目录 20 项上限与排序、PNG → RGBA、PNG 降采样 ≤512、非 PNG 图片不支持、缺失路径 → Error、worker 通道往返、旧 generation 丢弃。
+
+### 6.4 实机（隔离实例，见 §8.2）
+
+窗口隐藏启动 → Win32 `ShowWindow`+`SetForegroundWindow` 显示（`foreground_ok=True`）→ 每 20–25 ms 投递 `WM_MOUSEMOVE` 驱动帧（窗口事件驱动，静止时本来就不重绘，T4.1 同口径）→ 读帧日志：
+
+| 场景（最终 `target/verify-t42` 构建） | frames | P50 | P95 | max |
+|---|---:|---:|---:|---:|
+| 可见、空结果（基线） | 671 | 91 µs | **154 µs** | 104,048 µs |
+| 可见 + 预览抽屉打开（空结果） | 1166 | 103 µs | **154 µs** | 104,048 µs |
+| 可见 + live search 结果 **97 条**（输入 `seek`，范围目录 F:/projects/rust-seek，后缀 exe） | 702 | 437 µs | **654 µs** | 108,426 µs |
+| 同日更早几次运行（同口径，供参考） | 854–1495 | 80–120 µs | 138–177 µs | 94–109 ms |
+
+- P95 均 **≪ 16 ms**（最差 0.654 ms）。max 的 ~100 ms 来自「隐藏→显示」那一次切换帧（T4.1 的历史日志同样有 ~100 ms max），P95 在样本 >20 后不受其影响。
+- 截图证据：`target/acceptance/t42-results-seek.png`（97 条结果 + 新「常用」排序 chip 可见）、`t42-preview.png` / `t42-visible.png`（右侧预览抽屉已打开）。
+- **未测**：预览面板带内容（文本/图片）时的帧耗时。用 `SendInput/SendKeys` 注入键盘时受系统中文 IME 候选框干扰，未能稳定走到「选中结果 → Space」；预览内容各分支由 §6.3 单测覆盖，UI 渲染 60 行/1 张 ≤512px 纹理的边际成本很小。
+- 隔离实例未写真实缓存：`RUST_SEEK_READONLY=1` + `RUST_SEEK_FRECENCY_PATH` 指向 target/acceptance（本次无打开动作，文件未生成），结束后按 PID 杀掉自建实例，未触碰用户实例。
+
+## 7. T4.3 Frecency（常用/智能排序 + 置顶）
+
+### 7.1 交付
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 存储/计分 | `src/frecency.rs`（新） | `{version, entries:[{path, opens, last_open_unix, pinned}]}`；`score = 2.0*min(opens,20) + 1.0*decay(age)`；decay 分段 ≤1h=100 / ≤1d=60 / ≤7d=30 / ≤30d=10 / 其它=0（纯函数，单测锁定边界） |
+| 持久化 | 同上 | `%LOCALAPPDATA%/rust-seek/frecency.json`；tmp+rename 原子写；损坏 JSON → 空表不 panic；容量 **2000**，超出淘汰「最久未打开」的非 pinned 项（pinned 永不淘汰） |
+| 覆盖路径 | 同上 | `RUST_SEEK_FRECENCY_PATH` 覆盖文件路径；`RUST_SEEK_TEST_ISOLATED=1` 时自动落进程级临时目录（验收绝不读写真实用户记录） |
+| 排序 | `src/app.rs` | `SortKey::Frecency`，UI 标签「常用」（tooltip：打开次数+最近打开，置顶恒最前）；**默认排序仍是「路径」**，不改既有行为 |
+| 置顶 | `src/app.rs` | `Ctrl+P` 切换当前选中项置顶；右键菜单「📌 置顶/取消置顶」；结果行显示 📌 徽标；pinned 在「常用」排序下恒排最前，同 pinned 内按分数 |
+| 记录 | `src/app.rs` | 打开动作：Enter、鼠标点击文件名、右键「打开」成功后 `record_open(path)`；写盘 1 s 防抖（最多每秒合并写一次） |
+| 隐私 | `src/app.rs` | 设置窗口「常用文件（Frecency）」：开关（关=不读不写、不参与排序）+「清空常用记录」（删文件、清内存）+ 记录条数 + 本地明文说明 |
+
+### 7.2 单测（9 条，`cargo test --lib frecency` 全绿）
+
+decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 封顶与权重、record_open 累加/刷新、pinned 优先于高分常用项、toggle pin 创建条目并保留置顶、容量 2000 淘汰最久未打开但保留 pinned、损坏 JSON 容错（5 种坏输入 + 缺字段老格式 + 文件不存在）、原子写往返且不残留 tmp、清空。
+
+### 7.3 未做/限制
+
+- 设计稿 M4-ux.md §2.2 的「默认 Relevance 排序」未采用：任务卡要求默认排序不变，Frecency 是**可选**排序键（默认仍是路径）。
+- pinned 只在「常用」排序下强制置顶；路径/时间/大小排序保持旧语义（避免默认行为突变）。
+- 不记录「在文件夹中显示」（设计稿有，任务卡只要求打开动作，避免污染常用度）。
+- 「可见态带结果」P95 已测（见 §6.4，654 µs）；预览**带内容**的 P95 未测（原因见 §6.4）。
+
+## 8. 决策、边界与复现
+
+### 8.1 与设计稿数值的差异（按任务卡实现）
+
+| 项 | M4-ux.md 设计稿 | 本切片（任务卡） |
+|---|---|---|
+| 文本预览 | 200 行 / 256 KB | **60 行 / 64 KB** |
+| 抽屉宽度 | 300–520 px | **320–420 px**，默认 360 |
+| 缩略图 | 最长边 320 px | **最长边 512 px** |
+| 目录子项 | 200 | **20** |
+| 图片格式 | PNG + Shell 缩略图（需加 Cargo feature） | **仅 PNG**（不加依赖、不改 Cargo.toml） |
+| Frecency 容量 | 5000 | **2000** |
+| 默认排序 | 新增 Relevance 为默认 | **默认不变**，Frecency 为可选「常用」 |
+| 计分 | 每次打开累加分、clamp 10000 | **opens 计数式**：2.0*min(opens,20)+1.0*decay（任务卡公式） |
+
+### 8.2 隔离验收环境（复现）
+
+隔离实例（绝不碰用户实例 / 真实缓存）：
+
+    RUST_SEEK_INSTANCE_SUFFIX=lead-t42
+    RUST_SEEK_TEST_ISOLATED=1
+    RUST_SEEK_READONLY=1
+    RUST_SEEK_NO_UPDATE=1
+    RUST_SEEK_FRAME_LOG=F:/projects/rust-seek/target/acceptance/frames-t42.json
+    RUST_SEEK_FRECENCY_PATH=F:/projects/rust-seek/target/acceptance/frecency-t42.json
+    target/verify-t42/release/rust-seek.exe --hidden
+
+脚本放在仓库外 `F:/cache/temp/run-t42-acceptance.ps1`（避免越过本切片写范围）：ShowWindow+SetForegroundWindow → WM_MOUSEMOVE 驱动帧 → 读 frames-t42.json 的 p50/p95 → `Stop-Process -Id <自建 PID>`。截图：`target/acceptance/t42-*.png`。
+
+### 8.3 命令
+
+    cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t42-dev
+    cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t42
+
