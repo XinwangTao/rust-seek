@@ -358,6 +358,10 @@ struct Prefs {
     /// "performance" = 性能优先。只改进程内 QoS 档位，不改变索引/搜索语义。
     #[serde(default)]
     perf_preset: Option<String>,
+    /// T4.7 首次启动 3 步引导的版本号：0 = 未完成（显示引导条），
+    /// 1 = 已完成/已跳过（不再自动出现）。升 ONBOARDING_VERSION 才会对老用户再弹一次。
+    #[serde(default)]
+    onboarding_version: u32,
 }
 
 impl Prefs {
@@ -379,6 +383,18 @@ impl Prefs {
 }
 
 fn prefs_path() -> Option<std::path::PathBuf> {
+    // 隔离验收实例（RUST_SEEK_TEST_ISOLATED=1）绝不碰真实用户 prefs：
+    // 与 frecency（进程级临时目录）和 RUST_SEEK_STATE_DIR 的隔离约定一致，
+    // 验收里「清空 prefs 看首启引导」才能安全地真的清空。
+    if crate::integration::test_isolated() {
+        let dir = std::env::var_os("RUST_SEEK_STATE_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("rust-seek-test-{}", std::process::id()))
+            });
+        return Some(dir.join("prefs.json"));
+    }
     Some(dirs::data_local_dir()?.join("rust-seek").join("prefs.json"))
 }
 
@@ -389,6 +405,92 @@ fn write_prefs_file(p: &std::path::Path, s: &str) {
     let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, p).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+// ============================================================================
+// T4.7：首次启动 3 步引导（非模态引导条）
+// ============================================================================
+//
+// 设计约束（M4-ux.md §2.6 + 任务卡 T4.7）：
+// - 首次启动（prefs.onboarding_version < ONBOARDING_VERSION）在搜索面板上方显示
+//   可关闭的引导条：不是模态窗、不抢输入焦点、不阻塞搜索与输入；
+// - 3 步：① 呼出热键（显示 prefs 里实际生效的热键）→ ② 索引状态
+//   （index::stats() 的 entries / load_ms，通俗文案）→ ③ 完成（写版本号 1）；
+// - 「跳过」在任何一步都写版本号；设置面板可把版本号清 0 重新显示。
+
+/// 引导版本号：升到 2 才会对老用户再弹一次（0 = 未完成）。
+const ONBOARDING_VERSION: u32 = 1;
+/// 引导步数（任务卡要求 3 步）。
+const ONBOARDING_STEPS: u8 = 3;
+
+/// 引导条状态机（纯数据，可单测）。
+///
+/// 步进只改内存状态；版本号只在「完成 / 跳过」时由 `App::finish_onboarding`
+/// 写入 prefs —— 单测因此不需要触碰任何真实配置文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnboardingState {
+    visible: bool,
+    step: u8,
+}
+
+impl OnboardingState {
+    /// 按已持久化的版本号决定是否显示（< ONBOARDING_VERSION 才显示）。
+    fn for_version(version: u32) -> Self {
+        Self {
+            visible: version < ONBOARDING_VERSION,
+            step: 0,
+        }
+    }
+
+    /// 当前是否最后一步。
+    fn is_last(&self) -> bool {
+        self.step + 1 >= ONBOARDING_STEPS
+    }
+
+    /// 前进一步；已在最后一步返回 false（调用方据此显示「知道了」）。
+    fn next(&mut self) -> bool {
+        if self.is_last() {
+            return false;
+        }
+        self.step += 1;
+        true
+    }
+
+    fn prev(&mut self) {
+        self.step = self.step.saturating_sub(1);
+    }
+
+    /// 跳过 / 完成：本进程内不再显示（版本号由调用方持久化）。
+    fn skip(&mut self) {
+        self.visible = false;
+    }
+}
+
+/// 某一步的通俗文案。
+///
+/// `entries` / `load_ms` 来自 `index::stats()`；`entries == 0` 是首次启动
+/// 索引还没建好时的常态，此时不显示「0 个文件」这种误导性数字。
+fn onboarding_step_text(step: u8, hotkey_label: &str, entries: usize, load_ms: u64) -> String {
+    match step {
+        0 => format!(
+            "① 随时呼出：按 {hotkey_label} 打开搜索面板（也可点任务栏托盘图标）。\
+输入关键词即搜，↑↓ 选中，Enter 打开，Esc 收起。"
+        ),
+        1 => {
+            if entries == 0 {
+                "② 索引准备中：首次启动会在后台为整机建立索引（通常几分钟，期间照常可搜、只是稍慢）；建好后整机搜索是毫秒级，新文件会自动纳入。"
+                    .to_string()
+            } else {
+                format!(
+                    "② 索引就绪：已收录 {entries} 个文件/文件夹（载入耗时 {load_ms} ms），\
+整机搜索是毫秒级，新文件会自动纳入。"
+                )
+            }
+        }
+        _ => "③ 完成：Ctrl+K 打开动作面板（复制路径/文件名/内容、在终端打开、复制 Markdown 链接），\
+Space 预览，Ctrl+P 置顶。设置里可重新显示本引导。"
+            .to_string(),
     }
 }
 
@@ -892,6 +994,14 @@ pub struct App {
     // —— T4.6 状态胶囊 ——
     /// 后台读 qos.json / stats.json 的只读快照（每 2 s 一次，UI 线程零文件 I/O）
     capsule: CapsuleReader,
+    // —— T4.7 首次启动引导 ——
+    /// 引导条状态机（版本号在 prefs 里，步进只在内存）
+    onboarding: OnboardingState,
+    /// 进入「索引状态」那一步时取的 index::stats() 快照（entries, load_ms）。
+    /// 只取一次，避免引导条每帧在 UI 线程读索引/stat 文件。
+    onboarding_index: Option<(usize, u64)>,
+    // —— T4.5 动作面板（Ctrl+K）——
+    action_panel: Option<ActionPanelState>,
 }
 
 impl App {
@@ -905,6 +1015,7 @@ impl App {
         let perf_preset = PerfPreset::from_pref(prefs.perf_preset.as_deref());
         let prefs_syntax = prefs.syntax;
         let prefs_ext = prefs.ext_filter.clone();
+        let prefs_onboarding_version = prefs.onboarding_version;
         let cwd = if prefs.last_path.is_empty() {
             std::env::current_dir().unwrap_or_default()
                 .to_string_lossy().replace('\\', "/")
@@ -1076,6 +1187,9 @@ impl App {
             fuzzy_enabled,
             fuzzy_pattern: None,
             capsule,
+            onboarding: OnboardingState::for_version(prefs_onboarding_version),
+            onboarding_index: None,
+            action_panel: None,
         }
         .with_active_preset()
     }
@@ -2323,10 +2437,16 @@ impl App {
             }
         });
 
-        // Esc 优先级：取消搜索 > 关闭预览 > 收起窗口。
-        // 预览打开时 Esc 必须先关预览（不能把整个面板收掉），这是 T4.2 的明确要求。
+        // Esc 优先级：关闭动作面板 > 取消搜索 > 关闭预览 > 收起窗口。
+        // 预览打开时 Esc 必须先关预览（不能把整个面板收掉），这是 T4.2 的明确要求；
+        // 动作面板（T4.5）打开时 Esc 只关面板，不取消搜索、不收起窗口。
         let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if self.searching && esc_pressed {
+        if esc_pressed && self.action_panel.is_some() {
+            self.close_action_panel();
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+        } else if self.searching && esc_pressed {
             self.cancel_search();
             self.status = "已取消".to_string();
         } else if esc_pressed && self.preview.open && !self.show_settings {
@@ -2403,6 +2523,44 @@ impl App {
             .map(|r| self.result_visible(r, &exts, &filter_lc))
             .collect();
         let visible: Vec<usize> = (0..self.results.len()).filter(|&i| vis_flags[i]).collect();
+
+        // —— T4.5 动作面板：Ctrl+K 打开；打开期间 ↑/↓/Enter/Esc 全部归面板 ——
+        if self.action_panel.is_some() {
+            self.handle_action_panel_keys(ctx);
+        } else {
+            // Ctrl+Enter：在文件夹中显示（动作面板里同一动作的快捷键）
+            let ctrl_enter = ctx.input(|i| {
+                i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)
+            });
+            if ctrl_enter && !self.show_settings && self.view == PanelView::Search {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter);
+                });
+                let targets = self.action_targets(&visible);
+                if let Some(path) = targets.first().cloned() {
+                    self.execute_action(ctx, ResultAction::Reveal, &[path]);
+                } else {
+                    self.status = "先选中一条结果再按 Ctrl+Enter".to_string();
+                }
+            }
+            // Ctrl+K：打开动作面板（无结果时给可见提示，不静默）
+            let ctrl_k = ctx.input(|i| {
+                i.key_pressed(egui::Key::K) && (i.modifiers.ctrl || i.modifiers.command)
+            });
+            if ctrl_k && !self.show_settings && self.view == PanelView::Search {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
+                });
+                let targets = self.action_targets(&visible);
+                if targets.is_empty() {
+                    self.status = "先搜索并选中一条结果，再按 Ctrl+K 打开动作面板".to_string();
+                } else {
+                    self.action_panel = Some(ActionPanelState { targets, cursor: 0 });
+                    self.status =
+                        "动作面板：↑↓ 选择 · Enter 执行 · Esc 关闭".to_string();
+                }
+            }
+        }
 
         // —— 键盘导航：↑/↓ 选中，Enter 打开（无结果时 Enter 触发搜索）——
         let (down, up, enter) = ctx.input(|i| (
@@ -2516,6 +2674,9 @@ impl App {
                 }
             }
         }
+
+        // T4.7：首次启动 3 步引导条（非模态，位于搜索面板上方，不阻塞搜索）
+        self.show_onboarding_banner(ctx);
 
         // Toolbar
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -2840,6 +3001,19 @@ impl App {
                     {
                         self.toggle_preview();
                     }
+                    // T4.5：动作面板入口（鼠标用户；键盘 Ctrl+K）
+                    if ui
+                        .small_button("⚡ 动作 (Ctrl+K)")
+                        .on_hover_text("打开动作面板：↑↓ 选择 · Enter 执行 · Esc 关闭")
+                        .clicked()
+                    {
+                        let targets = self.action_targets(&visible);
+                        if targets.is_empty() {
+                            self.status = "先选中一条结果再打开动作面板".to_string();
+                        } else {
+                            self.action_panel = Some(ActionPanelState { targets, cursor: 0 });
+                        }
+                    }
                     let sel_n = self.selected_paths.len();
                     if sel_n > 0 {
                         ui.label(RichText::new(format!("✅ 已选 {sel_n} 条")).color(Color32::from_rgb(120, 200, 255)).small());
@@ -2915,6 +3089,8 @@ impl App {
             let mut export_selection = false;
             let mut opened_path: Option<String> = None;
             let mut pin_toggle: Option<String> = None;
+            // T4.5：右键菜单选中的动作（面板外统一执行，避免在行内直接改 self）
+            let mut row_action: Option<(ResultAction, String)> = None;
 
             // —— 结果列表虚拟化 ——
             // 只对落在视口内的行调用 render_result，跳过的部分用 add_space 占位。
@@ -2979,6 +3155,7 @@ impl App {
                         RowAction::ExportSelection   => export_selection = true,
                         RowAction::Opened(p)         => opened_path = Some(p),
                         RowAction::TogglePin(p)      => pin_toggle = Some(p),
+                        RowAction::Act(a, p)         => row_action = Some((a, p)),
                         RowAction::None => {}
                     }
                 }
@@ -3040,7 +3217,14 @@ impl App {
             if export_selection {
                 self.export_results();
             }
+            // T4.5：右键菜单动作 → 与 Ctrl+K 面板同一条执行路径
+            if let Some((action, path)) = row_action {
+                self.execute_action(ctx, action, &[path]);
+            }
         });
+
+        // T4.5：动作面板（Ctrl+K）
+        self.show_action_panel(ctx);
 
         // 系统集成设置窗口
         self.show_settings_window(ctx);
@@ -3413,6 +3597,321 @@ impl App {
 }
 
 impl App {
+    // ---------------- T4.5：动作面板执行层 ----------------
+
+    /// 当前动作面板的目标：优先多选集合，其次键盘/点击选中的那条，最后可见首条。
+    fn action_targets(&self, visible: &[usize]) -> Vec<String> {
+        if !self.selected_paths.is_empty() {
+            let picked: Vec<String> = self
+                .results
+                .iter()
+                .filter(|r| self.selected_paths.contains(&r.path))
+                .map(|r| r.path.clone())
+                .collect();
+            if !picked.is_empty() {
+                return picked;
+            }
+        }
+        if let Some(path) = self.selected_path.clone() {
+            if self.results.iter().any(|r| r.path == path) {
+                return vec![path];
+            }
+        }
+        visible
+            .first()
+            .map(|&i| vec![self.results[i].path.clone()])
+            .unwrap_or_default()
+    }
+
+    /// 关闭动作面板（Esc / 再次 Ctrl+K / 执行完）。
+    fn close_action_panel(&mut self) {
+        if self.action_panel.take().is_some() {
+            self.status = "已关闭动作面板".to_string();
+        }
+    }
+
+    /// 面板打开时的键盘：↑↓ 移光标、Enter 执行、Esc/Ctrl+K 关闭。
+    /// 这些键一律从 egui 事件队列消费掉，避免同一帧又移动结果列表选中项。
+    fn handle_action_panel_keys(&mut self, ctx: &egui::Context) {
+        let (up, down, enter, esc, ctrl_k) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::K) && (i.modifiers.ctrl || i.modifiers.command),
+            )
+        });
+        ctx.input_mut(|i| {
+            for key in [
+                egui::Key::ArrowUp,
+                egui::Key::ArrowDown,
+                egui::Key::Enter,
+                egui::Key::Escape,
+            ] {
+                i.consume_key(egui::Modifiers::NONE, key);
+            }
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
+        });
+        if esc || ctrl_k {
+            self.close_action_panel();
+            return;
+        }
+        let n = ResultAction::ALL.len();
+        let chosen = {
+            let Some(panel) = self.action_panel.as_mut() else {
+                return;
+            };
+            if down {
+                panel.cursor = (panel.cursor + 1) % n;
+            }
+            if up {
+                panel.cursor = (panel.cursor + n - 1) % n;
+            }
+            if enter {
+                Some(ResultAction::ALL[panel.cursor])
+            } else {
+                None
+            }
+        };
+        if let Some(action) = chosen {
+            let targets = self
+                .action_panel
+                .as_ref()
+                .map(|p| p.targets.clone())
+                .unwrap_or_default();
+            self.action_panel = None;
+            self.execute_action(ctx, action, &targets);
+        }
+    }
+
+    /// 执行一个结果动作（右键菜单与 Ctrl+K 面板唯一执行路径）。
+    /// 任何失败都写 self.status，绝不静默。
+    fn execute_action(&mut self, ctx: &egui::Context, action: ResultAction, paths: &[String]) {
+        let Some(first) = paths.first().cloned() else {
+            self.status = "没有可操作的结果".to_string();
+            return;
+        };
+        match action {
+            ResultAction::CopyPath => {
+                self.copy_action_text(
+                    ctx,
+                    paths.join("\n"),
+                    format!("已复制 {} 条路径", paths.len()),
+                );
+            }
+            ResultAction::CopyFileName => {
+                let text = paths
+                    .iter()
+                    .map(|p| file_name_of(p))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.copy_action_text(ctx, text, format!("已复制 {} 个文件名", paths.len()));
+            }
+            ResultAction::CopyMarkdownLink => {
+                let text = paths
+                    .iter()
+                    .map(|p| markdown_link(p))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.copy_action_text(
+                    ctx,
+                    text,
+                    format!("已复制 {} 条 Markdown 链接", paths.len()),
+                );
+            }
+            ResultAction::CopyContent => {
+                if paths.len() > 1 {
+                    self.status = "复制文件内容一次只能选一个文件".to_string();
+                    return;
+                }
+                match read_text_for_copy(&first, COPY_CONTENT_MAX_BYTES) {
+                    Ok(text) => {
+                        let bytes = text.len() as u64;
+                        self.copy_action_text(
+                            ctx,
+                            text,
+                            format!("已复制文件内容（{}）", fmt_size(bytes)),
+                        );
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            ResultAction::Open => {
+                let ActionPlan::OpenFile(win) = plan_action(action, &first, false) else {
+                    return;
+                };
+                match open::that(&win) {
+                    Ok(()) => {
+                        self.record_open(&first);
+                        self.status = format!("已打开 {}", file_name_of(&first));
+                        if self.prefs.dock_bottom {
+                            self.hide_window(ctx);
+                        }
+                    }
+                    Err(e) => self.status = format!("打开失败：{e}"),
+                }
+            }
+            ResultAction::Reveal => match reveal_in_explorer_checked(&first) {
+                Ok(()) => {
+                    self.status = format!("已在资源管理器中选中 {}", file_name_of(&first));
+                }
+                Err(e) => self.status = e,
+            },
+            ResultAction::OpenTerminal => {
+                let ActionPlan::Spawn(spec) = plan_action(action, &first, wt_available()) else {
+                    return;
+                };
+                match spec.command().spawn() {
+                    Ok(_) => {
+                        self.status = format!("已在终端打开 {}", parent_dir_of(&first));
+                    }
+                    Err(e) => self.status = format!("打开终端失败：{e}"),
+                }
+            }
+        }
+    }
+
+    /// 写系统剪贴板并给状态栏反馈；系统剪贴板被占用时退回 egui 剪贴板并说明原因。
+    fn copy_action_text(&mut self, ctx: &egui::Context, text: String, ok_status: String) {
+        if text.is_empty() {
+            self.status = "没有可复制的内容".to_string();
+            return;
+        }
+        match crate::clipboard::set_clipboard_text(&text) {
+            Ok(()) => self.status = ok_status,
+            Err(e) => {
+                ctx.copy_text(text);
+                self.status = format!("系统剪贴板被占用，已改用界面剪贴板：{e}");
+            }
+        }
+    }
+
+    // ---------------- T4.7：首启引导条 ----------------
+
+    /// 搜索面板上方的 3 步引导条（非模态、可关闭、不阻塞搜索）。
+    fn show_onboarding_banner(&mut self, ctx: &egui::Context) {
+        if !self.onboarding.visible {
+            return;
+        }
+        let step = self.onboarding.step;
+        // 「索引状态」那一步只取一次 index::stats() 快照（UI 线程不做每帧文件 I/O）
+        if step == 1 && self.onboarding_index.is_none() {
+            let stats = index::stats();
+            self.onboarding_index = Some((stats.entries, stats.load_ms));
+        }
+        let (entries, load_ms) = self.onboarding_index.unwrap_or((0, 0));
+        let hotkey = self.hotkey_label();
+        let text = onboarding_step_text(step, &hotkey, entries, load_ms);
+        let last = self.onboarding.is_last();
+        let mut next = false;
+        let mut prev = false;
+        let mut finish = false;
+        let mut skip = false;
+        egui::TopBottomPanel::top("onboarding_banner").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("新手引导 {}/{}", step + 1, ONBOARDING_STEPS))
+                        .strong()
+                        .small(),
+                );
+                ui.separator();
+                ui.label(RichText::new(text).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("跳过")
+                        .on_hover_text("不再显示；设置里可重新打开")
+                        .clicked()
+                    {
+                        skip = true;
+                    }
+                    if last {
+                        if ui.button("知道了").clicked() {
+                            finish = true;
+                        }
+                    } else if ui.small_button("下一步 ▶").clicked() {
+                        next = true;
+                    }
+                    if step > 0 && ui.small_button("◀ 上一步").clicked() {
+                        prev = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        });
+        if skip {
+            self.finish_onboarding("已跳过新手引导（设置里可重新显示）");
+        } else if finish {
+            self.finish_onboarding("新手引导已完成");
+        } else if next {
+            self.onboarding.next();
+            self.onboarding_index = None;
+            self.status = format!(
+                "新手引导 {}/{}",
+                self.onboarding.step + 1,
+                ONBOARDING_STEPS
+            );
+        } else if prev {
+            self.onboarding.prev();
+            self.onboarding_index = None;
+        }
+    }
+
+    /// 引导「完成 / 跳过」：隐藏并持久化版本号（重启不再出现）。
+    fn finish_onboarding(&mut self, status: &str) {
+        self.onboarding.skip();
+        self.prefs.onboarding_version = ONBOARDING_VERSION;
+        self.save_prefs();
+        self.status = status.to_string();
+    }
+
+    // ---------------- T4.5：动作面板 UI ----------------
+
+    fn show_action_panel(&mut self, ctx: &egui::Context) {
+        let Some(panel) = self.action_panel.clone() else {
+            return;
+        };
+        let mut chosen: Option<ResultAction> = None;
+        let title = if panel.targets.len() == 1 {
+            format!("⚡ 动作 · {}", file_name_of(&panel.targets[0]))
+        } else {
+            format!("⚡ 动作 · 已选 {} 项", panel.targets.len())
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                for (i, action) in ResultAction::ALL.iter().enumerate() {
+                    let selected = i == panel.cursor;
+                    let label = format!(
+                        "{}{}",
+                        if selected { "▶ " } else { "   " },
+                        action.label()
+                    );
+                    if ui
+                        .selectable_label(selected, label)
+                        .on_hover_text(action.hint())
+                        .clicked()
+                    {
+                        chosen = Some(*action);
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("↑↓ 选择 · Enter 执行 · Esc 关闭 · Ctrl+K 再次打开")
+                        .weak()
+                        .small(),
+                );
+            });
+        if let Some(action) = chosen {
+            self.action_panel = None;
+            self.execute_action(ctx, action, &panel.targets);
+        }
+    }
+
     fn show_settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -3698,6 +4197,28 @@ impl App {
                         .small(),
                 );
 
+                ui.separator();
+                // T4.7：重新显示新手引导（把版本号清 0，关闭设置后引导条重新出现）
+                ui.label(RichText::new("新手引导").strong().small());
+                if ui
+                    .small_button("重新显示新手引导")
+                    .on_hover_text("把引导版本号清 0；首次启动的 3 步提示会再次显示")
+                    .clicked()
+                {
+                    self.prefs.onboarding_version = 0;
+                    self.onboarding = OnboardingState::for_version(0);
+                    self.onboarding_index = None;
+                    self.save_prefs();
+                    self.status = "已重新开启新手引导（关闭设置后可见）".to_string();
+                }
+                ui.label(
+                    RichText::new(
+                        "首次启动的 3 步提示（热键 / 索引状态 / 完成）；跳过或完成后不再出现。",
+                    )
+                    .weak()
+                    .small(),
+                );
+
                 ui.add_space(4.0);
                 ui.label(RichText::new(
                     "关闭窗口 = 隐藏到托盘；完全退出请用托盘图标右键 → 退出。")
@@ -3708,8 +4229,241 @@ impl App {
     }
 }
 
+// ============================================================================
+// T4.5：结果动作面板（Ctrl+K）—— 动作枚举、命令映射、复制内容读取
+// ============================================================================
+//
+// 设计约束（M4-ux.md §2.4 + 任务卡 T4.5）：
+// - 右键菜单与动作面板共用 ResultAction 一套枚举 + plan_action 一份映射，
+//   新增动作只改枚举，避免两处逻辑分叉；
+// - 所有动作失败都要写 self.status（可见提示），不许静默失败；
+// - 动作 → 命令参数 / 复制文本 / 内容读取都是纯函数，单测不驱动窗口。
+
+/// 复制文件内容的最大字节数（任务卡：文本文件 ≤ 256 KB）。
+const COPY_CONTENT_MAX_BYTES: usize = 256 * 1024;
+
+/// 结果动作（动作面板与右键菜单共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultAction {
+    Open,
+    Reveal,
+    CopyPath,
+    CopyFileName,
+    CopyContent,
+    OpenTerminal,
+    CopyMarkdownLink,
+}
+
+impl ResultAction {
+    /// 动作面板 / 右键菜单的固定顺序（默认动作「打开」永远在最前）。
+    const ALL: [ResultAction; 7] = [
+        ResultAction::Open,
+        ResultAction::Reveal,
+        ResultAction::CopyPath,
+        ResultAction::CopyFileName,
+        ResultAction::CopyContent,
+        ResultAction::OpenTerminal,
+        ResultAction::CopyMarkdownLink,
+    ];
+
+    /// 菜单/面板文案（同一份，避免两处不一致）。
+    fn label(self) -> &'static str {
+        match self {
+            ResultAction::Open => "▶  打开",
+            ResultAction::Reveal => "📂  在文件夹中显示",
+            ResultAction::CopyPath => "📋  复制路径",
+            ResultAction::CopyFileName => "📋  复制文件名",
+            ResultAction::CopyContent => "📋  复制文件内容",
+            ResultAction::OpenTerminal => "💻  在终端打开所在目录",
+            ResultAction::CopyMarkdownLink => "🔗  复制为 Markdown 链接",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            ResultAction::Open => "Enter / 双击（默认动作）",
+            ResultAction::Reveal => "在资源管理器中选中该文件（Ctrl+Enter 亦可）",
+            ResultAction::CopyPath => "复制完整路径（多选按行）",
+            ResultAction::CopyFileName => "只复制文件名，不含目录",
+            ResultAction::CopyContent => "复制文本文件内容（≤ 256 KB；二进制拒绝并提示）",
+            ResultAction::OpenTerminal => {
+                "在该文件所在目录打开 Windows Terminal；没有 wt.exe 时回退 PowerShell"
+            }
+            ResultAction::CopyMarkdownLink => "复制 [文件名](file:///路径) 形式的链接",
+        }
+    }
+}
+
+/// 外部命令（程序 + 参数），单测可直接断言参数而不真的启动进程。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommandSpec {
+    program: String,
+    args: Vec<String>,
+}
+
+impl CommandSpec {
+    fn command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args);
+        cmd
+    }
+}
+
+/// 动作的纯映射结果（执行层据此复制文本 / 起进程 / 打开文件）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActionPlan {
+    /// 用系统关联程序打开（Windows 原生路径）
+    OpenFile(String),
+    /// 启动外部命令（Explorer / 终端）
+    Spawn(CommandSpec),
+    /// 复制给定文本
+    CopyText(String),
+    /// 读取文件内容再复制（路径为结果里的原始正斜杠路径）
+    CopyContent(String),
+}
+
+/// 结果路径（正斜杠）→ Windows 原生反斜杠路径。
+fn native_path(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
+/// 路径里的文件名（无目录部分）。
+fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// 路径所在目录（原样正斜杠形态；无目录时返回空串）。
+fn parent_dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
+}
+
+/// 文件 URL：百分号编码。非 ASCII（中文）与空格 / # / ? / ( / ) 等全部编码，
+/// 编辑器/浏览器点开都能定位；盘符后的冒号与路径分隔符保留。
+fn file_url(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    out.push_str("file:///");
+    for &b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Markdown 链接：[文件名](file:///百分号编码后的路径)。
+fn markdown_link(path: &str) -> String {
+    format!("[{}]({})", file_name_of(path), file_url(path))
+}
+
+/// 终端打开：优先 Windows Terminal（wt.exe -d <dir>），不可用回退 PowerShell。
+/// wt_available 作为参数注入，单测两个分支都能覆盖。
+fn terminal_spec(dir: &str, wt_available: bool) -> CommandSpec {
+    // 无目录部分（裸文件名结果）时在进程当前目录打开终端，别传空参数
+    let native = if dir.is_empty() {
+        ".".to_string()
+    } else {
+        native_path(dir)
+    };
+    if wt_available {
+        CommandSpec {
+            program: "wt.exe".to_string(),
+            args: vec!["-d".to_string(), native],
+        }
+    } else {
+        // PowerShell 单引号字符串里 ' 要写成 ''（Windows 文件名允许单引号）
+        let literal = native.replace('\'', "''");
+        CommandSpec {
+            program: "powershell.exe".to_string(),
+            args: vec![
+                "-NoExit".to_string(),
+                "-Command".to_string(),
+                format!("Set-Location -LiteralPath '{literal}'"),
+            ],
+        }
+    }
+}
+
+/// 动作 → 执行计划。多选时执行层对复制类动作逐项拼接，这里只负责单项映射。
+fn plan_action(action: ResultAction, path: &str, wt_available: bool) -> ActionPlan {
+    match action {
+        ResultAction::Open => ActionPlan::OpenFile(native_path(path)),
+        ResultAction::Reveal => ActionPlan::Spawn(CommandSpec {
+            program: "explorer.exe".to_string(),
+            args: vec!["/select,".to_string(), native_path(path)],
+        }),
+        ResultAction::CopyPath => ActionPlan::CopyText(path.to_string()),
+        ResultAction::CopyFileName => ActionPlan::CopyText(file_name_of(path).to_string()),
+        ResultAction::CopyContent => ActionPlan::CopyContent(path.to_string()),
+        ResultAction::OpenTerminal => {
+            ActionPlan::Spawn(terminal_spec(parent_dir_of(path), wt_available))
+        }
+        ResultAction::CopyMarkdownLink => ActionPlan::CopyText(markdown_link(path)),
+    }
+}
+
+/// 系统里是否有 wt.exe（PATH 扫描；WindowsApps 别名目录也在 PATH 里）。
+/// 只查 PATH、不启动进程，避免每次动作都等 where.exe。
+fn wt_available() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join("wt.exe").is_file())
+}
+
+/// 读文本文件内容（≤ max_bytes）。二进制 / 超限 / 读失败都返回中文原因，
+/// 由调用方写进状态栏（不许静默）。
+fn read_text_for_copy(path: &str, max_bytes: usize) -> Result<String, String> {
+    let native = native_path(path);
+    let p = std::path::Path::new(&native);
+    let meta = std::fs::metadata(p).map_err(|e| format!("读取失败：{e}"))?;
+    if meta.is_dir() {
+        return Err("这是文件夹，没有可复制的文本内容".to_string());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "文件 {} KB 超过 {} KB 上限，未复制",
+            (meta.len() + 1023) / 1024,
+            max_bytes / 1024
+        ));
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("读取失败：{e}"))?;
+    decode_text(&bytes)
+}
+
+/// 文本解码：带 BOM 的 UTF-16LE 与 UTF-8；含 NUL 的一律当二进制拒绝。
+fn decode_text(bytes: &[u8]) -> Result<String, String> {
+    if is_utf16_le_bom(bytes) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units).map_err(|_| "UTF-16 文本损坏，未复制".to_string());
+    }
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Err("二进制文件（含 NUL 字节），未复制".to_string());
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| "不是 UTF-8/UTF-16 文本（疑似二进制），未复制".to_string())
+}
+
+fn is_utf16_le_bom(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE
+}
+
+/// Ctrl+K 动作面板的打开态：目标路径（多选时多项）+ 键盘光标。
+#[derive(Clone, Debug)]
+struct ActionPanelState {
+    targets: Vec<String>,
+    cursor: usize,
+}
+
 enum RowAction {
     None,
+    /// T4.5：执行一个结果动作（右键菜单与动作面板共用同一执行路径）
+    Act(ResultAction, String),
     ToggleCollapse(String),
     ToggleExpand(String),
     /// Ctrl+点击：切换多选
@@ -3807,22 +4561,30 @@ fn render_result(
         }
 
         link.context_menu(|ui| {
-            if ui.button("📂  在文件夹中显示").clicked() {
-                reveal_in_explorer(&result.win_path); ui.close_menu();
-            }
-            if ui.button("▶  打开").clicked() {
-                if open::that(&result.win_path).is_ok() {
-                    action = RowAction::Opened(result.path.clone());
+            // T4.5：菜单动作与 Ctrl+K 动作面板共用 ResultAction 枚举 + 同一执行路径，
+            // 标签与失败提示不会两处分叉；默认动作仍是「打开」。
+            for a in [ResultAction::Open, ResultAction::Reveal] {
+                if ui.button(a.label()).on_hover_text(a.hint()).clicked() {
+                    action = RowAction::Act(a, result.path.clone());
+                    ui.close_menu();
                 }
-                ui.close_menu();
             }
             if ui.button(if pinned { "📌  取消置顶（Ctrl+P）" } else { "📌  置顶（Ctrl+P）" }).clicked() {
                 action = RowAction::TogglePin(result.path.clone());
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("📋  复制路径").clicked() {
-                ctx.copy_text(result.path.clone()); ui.close_menu();
+            for a in [
+                ResultAction::CopyPath,
+                ResultAction::CopyFileName,
+                ResultAction::CopyContent,
+                ResultAction::OpenTerminal,
+                ResultAction::CopyMarkdownLink,
+            ] {
+                if ui.button(a.label()).on_hover_text(a.hint()).clicked() {
+                    action = RowAction::Act(a, result.path.clone());
+                    ui.close_menu();
+                }
             }
             if ui.button("📋  复制文件夹路径").clicked() {
                 let p = result.path.rsplit_once('/').map(|(p,_)| p).unwrap_or("").to_string();
@@ -4016,21 +4778,27 @@ fn explorer_reveal_command(path: &str) -> std::process::Command {
     cmd
 }
 
-fn reveal_in_explorer(path: &str) {
-    // Explorer 的解析不是普通 argv 语义：`/select,` 必须单独一项，路径是下一项。
-    // 合成 `/select,C:\a\b` 一个参数时，进程能启动、甚至返回退出码 1，但目录不会打开。
-    // 索引结果使用正斜杠，顺手归一成 Windows 原生形式，避免不同结果来源行为不一致。
-    if let Err(e) = explorer_reveal_command(path).spawn() {
-        eprintln!("rust-seek: 无法在文件夹中显示 {path}: {e}");
-    }
+/// 「在文件夹中显示」的可报错版本：失败原因交给调用方写进状态栏（T4.5 要求失败可见）。
+fn reveal_in_explorer_checked(path: &str) -> Result<(), String> {
+    explorer_reveal_command(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法在文件夹中显示 {path}: {e}"))
 }
+
+// 说明（T4.5）：Explorer 的解析不是普通 argv 语义：`/select,` 必须单独一项，
+// 路径是下一项。合成 `/select,C:\a\b` 一个参数时，进程能启动、甚至返回退出码 1，
+// 但目录不会打开。索引结果使用正斜杠，explorer_reveal_command 里归一成原生形式。
 
 #[cfg(test)]
 mod explorer_reveal_tests {
     #[test]
     #[ignore]
     fn live_reveal_opens_real_explorer() {
-        super::reveal_in_explorer("C:/Users/Administrator/rust-seek/target/release/rust-seek.exe");
+        super::reveal_in_explorer_checked(
+            "C:/Users/Administrator/rust-seek/target/release/rust-seek.exe",
+        )
+        .expect("live reveal");
     }
 
     #[test]
@@ -4331,4 +5099,240 @@ mod capsule_preset_tests {
         assert_eq!(legacy.perf_preset, None);
     }
 }
+
+/// T4.5 / T4.7 单测：动作枚举 → 命令参数映射（含 Windows 路径转义）、
+/// 复制内容大小上限与二进制拒绝、引导步骤状态机、版本号持久化往返。
+///
+/// 全部不驱动窗口、不写真实用户目录：需要文件的用例只落进程级临时目录，
+/// 引导/版本号用例只用纯状态机与 serde 往返。
+#[cfg(test)]
+mod action_onboarding_tests {
+    use super::*;
+
+    fn forward(p: &std::path::Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    fn temp_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-t45-{}-{}-{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let p = dir.join("sample.txt");
+        std::fs::write(&p, bytes).expect("写临时文件");
+        p
+    }
+
+    // --- T4.5 动作枚举 → 命令参数映射 ---
+
+    #[test]
+    fn action_enum_order_starts_with_open_and_labels_unique() {
+        assert_eq!(ResultAction::ALL.len(), 7);
+        assert_eq!(
+            ResultAction::ALL[0],
+            ResultAction::Open,
+            "默认动作必须是「打开」，Enter/双击语义不变"
+        );
+        let mut labels: Vec<&str> = ResultAction::ALL.iter().map(|a| a.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), 7, "动作标签不能重复（面板/菜单共用）");
+    }
+
+    #[test]
+    fn reveal_maps_to_explorer_select_with_native_path() {
+        match plan_action(ResultAction::Reveal, "D:/项目/报告 1.md", false) {
+            ActionPlan::Spawn(spec) => {
+                assert_eq!(spec.program, "explorer.exe");
+                assert_eq!(spec.args, ["/select,", r"D:\项目\报告 1.md"]);
+            }
+            other => panic!("Reveal 必须是 Spawn，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_and_copy_actions_map_to_expected_values() {
+        assert_eq!(
+            plan_action(ResultAction::Open, "C:/a/b c.txt", false),
+            ActionPlan::OpenFile(r"C:\a\b c.txt".to_string())
+        );
+        assert_eq!(
+            plan_action(ResultAction::CopyPath, "C:/a/b c.txt", false),
+            ActionPlan::CopyText("C:/a/b c.txt".to_string())
+        );
+        assert_eq!(
+            plan_action(ResultAction::CopyFileName, "C:/a/b c.txt", false),
+            ActionPlan::CopyText("b c.txt".to_string())
+        );
+        assert_eq!(
+            plan_action(ResultAction::CopyContent, "D:/a b/x.txt", false),
+            ActionPlan::CopyContent("D:/a b/x.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn markdown_link_percent_encodes_spaces_hash_and_chinese() {
+        assert_eq!(
+            markdown_link("D:/a b/报告 #1(终稿).md"),
+            "[报告 #1(终稿).md](file:///D:/a%20b/%E6%8A%A5%E5%91%8A%20%231%28%E7%BB%88%E7%A8%BF%29.md)"
+        );
+        // 纯 ASCII 路径不被多编码（盘符冒号保留、空格编码）
+        assert_eq!(markdown_link("C:/x/y.txt"), "[y.txt](file:///C:/x/y.txt)");
+    }
+
+    #[test]
+    fn terminal_prefers_wt_and_falls_back_to_powershell() {
+        assert_eq!(
+            terminal_spec("D:/a b", true),
+            CommandSpec {
+                program: "wt.exe".to_string(),
+                args: vec!["-d".to_string(), r"D:\a b".to_string()],
+            }
+        );
+        assert_eq!(
+            terminal_spec("D:/a b", false),
+            CommandSpec {
+                program: "powershell.exe".to_string(),
+                args: vec![
+                    "-NoExit".to_string(),
+                    "-Command".to_string(),
+                    r"Set-Location -LiteralPath 'D:\a b'".to_string(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_fallback_escapes_single_quote_in_path() {
+        let spec = terminal_spec("D:/it's", false);
+        assert_eq!(spec.args[2], r"Set-Location -LiteralPath 'D:\it''s'");
+    }
+
+    #[test]
+    fn terminal_action_opens_parent_directory() {
+        match plan_action(ResultAction::OpenTerminal, "D:/a b/c.txt", true) {
+            ActionPlan::Spawn(spec) => {
+                assert_eq!(spec.program, "wt.exe");
+                assert_eq!(spec.args, ["-d", r"D:\a b"]);
+            }
+            other => panic!("OpenTerminal 必须是 Spawn，得到 {other:?}"),
+        }
+        // 裸文件名（无目录部分）回退到当前目录，别传空参数
+        match plan_action(ResultAction::OpenTerminal, "c.txt", true) {
+            ActionPlan::Spawn(spec) => assert_eq!(spec.args, ["-d", "."]),
+            other => panic!("OpenTerminal 必须是 Spawn，得到 {other:?}"),
+        }
+    }
+
+    // --- T4.5 复制文件内容：大小上限 / 二进制拒绝 / 编码 ---
+
+    #[test]
+    fn copy_content_reads_utf8_and_utf16_bom_text() {
+        let p = temp_file("utf8", "hello 世界\n".as_bytes());
+        assert_eq!(
+            read_text_for_copy(&forward(&p), COPY_CONTENT_MAX_BYTES).expect("UTF-8 文本"),
+            "hello 世界\n"
+        );
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "hi".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let p2 = temp_file("utf16", &utf16);
+        assert_eq!(
+            read_text_for_copy(&forward(&p2), COPY_CONTENT_MAX_BYTES).expect("UTF-16LE 文本"),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn copy_content_rejects_binary_with_visible_reason() {
+        // 含 NUL（如 PE/压缩包）→ 明确提示二进制
+        let p = temp_file("bin", &[0x50, 0x4B, 0x00, 0x01, 0x02]);
+        let err = read_text_for_copy(&forward(&p), COPY_CONTENT_MAX_BYTES).unwrap_err();
+        assert!(err.contains("二进制"), "二进制必须拒绝并说明原因，得到：{err}");
+        // 非法 UTF-8（无 NUL）也不能静默复制乱码
+        let p2 = temp_file("latin", &[0xC3, 0x28, 0xA0]);
+        let err2 = read_text_for_copy(&forward(&p2), COPY_CONTENT_MAX_BYTES).unwrap_err();
+        assert!(err2.contains("文本"), "{err2}");
+    }
+
+    #[test]
+    fn copy_content_rejects_oversize_before_reading() {
+        let big = vec![b'a'; 300 * 1024];
+        let p = temp_file("big", &big);
+        let err = read_text_for_copy(&forward(&p), COPY_CONTENT_MAX_BYTES).unwrap_err();
+        assert!(err.contains("256 KB"), "超限要说清上限，得到：{err}");
+        // 上限之下照常可复制
+        let p2 = temp_file("small", &vec![b'b'; 1024]);
+        assert!(read_text_for_copy(&forward(&p2), COPY_CONTENT_MAX_BYTES).is_ok());
+    }
+
+    // --- T4.7 引导状态机与文案 ---
+
+    #[test]
+    fn onboarding_state_machine_walks_three_steps() {
+        let mut s = OnboardingState::for_version(0);
+        assert!(s.visible);
+        assert_eq!(s.step, 0);
+        assert!(s.next());
+        assert_eq!(s.step, 1);
+        assert!(s.next());
+        assert_eq!(s.step, 2);
+        assert!(s.is_last());
+        assert!(!s.next(), "最后一步显示「知道了」，不能再前进");
+        assert_eq!(s.step, 2);
+        s.prev();
+        assert_eq!(s.step, 1);
+        s.skip();
+        assert!(!s.visible, "跳过/完成后本进程不再显示");
+    }
+
+    #[test]
+    fn onboarding_version_gates_visibility() {
+        assert!(OnboardingState::for_version(0).visible, "0 = 首启显示");
+        assert!(!OnboardingState::for_version(ONBOARDING_VERSION).visible);
+        assert!(!OnboardingState::for_version(ONBOARDING_VERSION + 1).visible);
+        // 「重新显示新手引导」= 版本号清 0
+        assert!(OnboardingState::for_version(0).visible);
+    }
+
+    #[test]
+    fn onboarding_text_uses_real_hotkey_and_index_numbers() {
+        let t0 = onboarding_step_text(0, "Ctrl+Alt+S", 0, 0);
+        assert!(t0.contains("Ctrl+Alt+S"), "必须显示 prefs 里的实际热键：{t0}");
+        let t1_preparing = onboarding_step_text(1, "Ctrl+Alt+S", 0, 0);
+        assert!(t1_preparing.contains("索引准备中"), "{t1_preparing}");
+        assert!(!t1_preparing.contains("0 个文件"), "没建好时不显示误导性的 0：{t1_preparing}");
+        let t1_ready = onboarding_step_text(1, "Ctrl+Alt+S", 1_234_567, 880);
+        assert!(t1_ready.contains("1234567"), "{t1_ready}");
+        assert!(t1_ready.contains("880"), "必须带 load_ms：{t1_ready}");
+        let t2 = onboarding_step_text(2, "Ctrl+Alt+S", 0, 0);
+        assert!(t2.contains("Ctrl+K"), "{t2}");
+    }
+
+    #[test]
+    fn prefs_roundtrip_keeps_onboarding_version() {
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.onboarding_version, 0, "默认未完成 → 首启显示引导");
+        prefs.onboarding_version = ONBOARDING_VERSION;
+        let text = serde_json::to_string(&prefs).expect("序列化 prefs");
+        assert!(text.contains("\"onboarding_version\":1"), "{text}");
+        let back: Prefs = serde_json::from_str(&text).expect("反序列化 prefs");
+        assert_eq!(back.onboarding_version, ONBOARDING_VERSION);
+        assert!(!OnboardingState::for_version(back.onboarding_version).visible);
+        // 旧版 prefs（没有该字段）落到 0 = 会显示引导
+        let legacy: Prefs = serde_json::from_str(
+            r#"{"path_history":[],"pattern_history":[],"last_path":""}"#,
+        )
+        .expect("旧 prefs 兼容");
+        assert_eq!(legacy.onboarding_version, 0);
+        assert!(OnboardingState::for_version(legacy.onboarding_version).visible);
+    }
+}
+
 

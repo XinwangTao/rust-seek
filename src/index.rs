@@ -390,6 +390,8 @@ static STATS_DELTA_BYTES: AtomicU64 = AtomicU64::new(0);
 static DELTA_DEGRADED: AtomicBool = AtomicBool::new(false);
 /// T1.1a：由增量段触发的 base 整份重写（compaction）次数
 static STATS_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
+/// T1.1d：写者侧「只重写 delta」的自压缩次数（不动 base）
+static STATS_DELTA_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
 /// T1.1a：delta 追加失败（磁盘错误 / 抢不到租约 / 损坏需重建 base）——只有置位后
 /// `persist_if_dirty` 才允许回退「整份 publish」；delta 可用时绝不整份重写。
 static DELTA_FALLBACK_NEEDED: AtomicBool = AtomicBool::new(false);
@@ -1274,6 +1276,8 @@ pub struct IndexStats {
     pub delta_degraded: bool,
     /// T1.1a：由增量段触发的 base 整份重写（compaction）次数
     pub compactions: u64,
+    /// T1.1d：写者侧「只重写 delta」的自压缩次数（把历史段折叠成 1 段，不动 base）
+    pub delta_compactions: u64,
 }
 
 impl IndexStats {
@@ -1285,7 +1289,8 @@ impl IndexStats {
                 "\"mode\":\"{}\",\"delta_len\":{},\"tombstone_len\":{},",
                 "\"last_refresh_us\":{},\"last_query_us\":{},\"last_scanned\":{},",
                 "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
-                "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},\"compactions\":{}}}"
+                "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
+                "\"compactions\":{},\"delta_compactions\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -1305,13 +1310,14 @@ impl IndexStats {
             self.delta_bytes,
             self.delta_degraded,
             self.compactions,
+            self.delta_compactions,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1330,6 +1336,7 @@ impl IndexStats {
             self.delta_bytes,
             self.delta_degraded,
             self.compactions,
+            self.delta_compactions,
         )
     }
 }
@@ -1362,6 +1369,7 @@ pub fn stats() -> IndexStats {
         delta_bytes: STATS_DELTA_BYTES.load(Ordering::Relaxed),
         delta_degraded: DELTA_DEGRADED.load(Ordering::Relaxed),
         compactions: STATS_COMPACTIONS.load(Ordering::Relaxed),
+        delta_compactions: STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed),
     }
 }
 
@@ -6131,6 +6139,52 @@ fn delta_max_bytes() -> u64 {
         .unwrap_or(DELTA_MAX_BYTES_DEFAULT)
 }
 
+/// T1.1d：写者侧 delta **自压缩**阈值——只重写 delta 文件本身，不动 base。
+///
+/// 与下方的 base compaction（32 MB / 8192 段，整份重写约 460 MB base）是两条独立
+/// 路径：自压缩把「历史段」折叠成 1 段，代价是几 MB 写盘，换来新进程
+/// `load_delta_overlay` 只解码一小段而不是几百段。
+const DELTA_SELF_COMPACT_SEGMENTS_DEFAULT: u64 = 64;
+const DELTA_SELF_COMPACT_BYTES_DEFAULT: u64 = 4 * 1024 * 1024;
+
+fn delta_self_compact_segments() -> u64 {
+    std::env::var("RUST_SEEK_DELTA_COMPACT_SEGMENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DELTA_SELF_COMPACT_SEGMENTS_DEFAULT)
+}
+
+fn delta_self_compact_bytes() -> u64 {
+    std::env::var("RUST_SEEK_DELTA_COMPACT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DELTA_SELF_COMPACT_BYTES_DEFAULT)
+}
+
+/// 纯函数：是否该自压缩。
+///
+/// - 段数**超过**阈值 ⇒ 必压（折掉历史段的解码成本）；
+/// - 体积超过阈值 ⇒ 只在能显著缩小时压（折叠后体积 < 当前的 3/4）。否则「覆盖层
+///   本身就有好几 MB」时每次 append 都会重写同样大的 delta，写放大反而比不压更差。
+/// - 只有 1 段时不压：没有历史段可折，重写只会白付一次 IO。
+fn delta_self_compact_wanted(
+    segments: u64,
+    bytes: u64,
+    folded_bytes: u64,
+    max_segments: u64,
+    max_bytes: u64,
+) -> bool {
+    if segments <= 1 {
+        return false;
+    }
+    if segments > max_segments {
+        return true;
+    }
+    bytes > max_bytes && folded_bytes.saturating_mul(4) < bytes.saturating_mul(3)
+}
+
 fn delta_path_for(base: &Path) -> PathBuf {
     base.with_file_name("index-v1.delta")
 }
@@ -7233,6 +7287,145 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
     DeltaAppend::Ok
 }
 
+// ---- T1.1d：delta 自压缩（只重写 delta，不动 base） ----
+
+/// 把 `ops` 编码成**单个新段**，原子替换 `<base>.delta`：先写同目录唯一临时文件并
+/// `sync_all`，再 `rename` 覆盖。失败（写盘 / base 换代 / rename）时删掉临时文件、
+/// **旧 delta 原样保留**，绝不让读者丢变更。
+///
+/// 新段 `seq` 固定为 1：文件被整份重写过，旧的「增量前缀」不再成立；读者侧
+/// `attach_delta_overlay` 会因为「文件变短 / 末尾字节不是段头 / seq 不连续」自动退回
+/// 全量重解析——rename 的原子性保证读者只会看到完整的旧文件或完整的新文件。
+fn compact_delta_file(base_path: &Path, ops: &[DeltaOp]) -> bool {
+    let Some((base_unix, tag)) = read_base_identity(base_path) else { return false };
+    let dpath = delta_path_for(base_path);
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dpath.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let buf = encode_delta_segment(1, base_unix, tag, ops);
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&buf)?;
+        f.flush()?;
+        f.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    // base 在写临时文件期间可能被别的进程整份发布（换代）：此时新段标签已过期，
+    // 贴上去只会被读者当 Stale 忽略，还会覆盖掉真正的当前 delta ⇒ 放弃本次压缩。
+    match read_base_identity(base_path) {
+        Some((b, t)) if b == base_unix && t == tag => {}
+        _ => {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    if std::fs::rename(&tmp, &dpath).is_err() {
+        // Windows：目标只读 / 磁盘错误 / 目标被占用。旧文件仍在原处。
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    let len = buf.len() as u64;
+    {
+        let mut st = DELTA_WSTATE.lock().unwrap_or_else(|e| e.into_inner());
+        *st = DeltaWriteState { inited: true, len, seq: 1, base_unix, tag };
+    }
+    STATS_DELTA_SEGMENTS.store(1, Ordering::Relaxed);
+    STATS_DELTA_BYTES.store(len, Ordering::Relaxed);
+    DELTA_DEGRADED.store(false, Ordering::Relaxed);
+    STATS_DELTA_COMPACTIONS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// 自压缩要写入的等效操作集：**磁盘上现有 delta 的有效视图**（可能来自一个已退出
+/// 的写者进程）+ **本进程内存覆盖层**（同一路径以内存为准，它代表更新的文件系统
+/// 观测）。返回 `Some((段数, 字节数, ops))`；`None` = 文件损坏 / 换代不匹配，此时
+/// 一律不动它，交给 base compaction 兜底。
+fn delta_compaction_ops(
+    raw: &[u8],
+    base_unix: u64,
+    base_tag: u32,
+) -> Option<(u64, u64, Vec<DeltaOp>)> {
+    let segments = scan_delta_segments(raw)?;
+    if segments
+        .iter()
+        .any(|s| s.base_unix != base_unix || s.tag != base_tag)
+    {
+        return None;
+    }
+    let mut file_ops: Vec<DeltaOp> = Vec::new();
+    for seg in &segments {
+        let mut o = decode_delta_ops(raw, seg)?;
+        file_ops.append(&mut o);
+    }
+    let mut eff = DeltaOverlay::from_ops(&file_ops);
+    if let Some(ix) = lock().as_ref() {
+        let mut mem: Vec<DeltaOp> = Vec::with_capacity(ix.overlay.entries());
+        for (p, size, mtime, is_dir) in &ix.overlay.added {
+            mem.push(DeltaOp::set(p, *size, *mtime, *is_dir));
+        }
+        for p in &ix.overlay.removed {
+            mem.push(DeltaOp::del(p));
+        }
+        eff.apply_ops(&mem);
+    }
+    let mut ops: Vec<DeltaOp> = Vec::with_capacity(eff.entries());
+    for (p, size, mtime, is_dir) in &eff.added {
+        ops.push(DeltaOp::set(p, *size, *mtime, *is_dir));
+    }
+    for p in &eff.removed {
+        ops.push(DeltaOp::del(p));
+    }
+    Some((segments.len() as u64, raw.len() as u64, ops))
+}
+
+/// 检查阈值并执行一次自压缩（调用方负责跨进程租约；测试直接调本函数）。
+/// 返回 true = 本次确实重写了 delta。任何异常都返回 false 且不碰旧文件。
+fn self_compact_delta(base: &Path) -> bool {
+    let dpath = delta_path_for(base);
+    let Ok(md) = std::fs::metadata(&dpath) else { return false };
+    if !md.is_file() {
+        return false;
+    }
+    let Some((base_unix, tag)) = read_base_identity(base) else { return false };
+    let Ok(raw) = std::fs::read(&dpath) else { return false };
+    let Some((segments, bytes, ops)) = delta_compaction_ops(&raw, base_unix, tag) else {
+        return false;
+    };
+    let folded_bytes = (DELTA_HDR
+        + ops
+            .iter()
+            .map(|o| DELTA_OP_HDR + o.path.len().min(u16::MAX as usize))
+            .sum::<usize>()) as u64;
+    if !delta_self_compact_wanted(
+        segments,
+        bytes,
+        folded_bytes,
+        delta_self_compact_segments(),
+        delta_self_compact_bytes(),
+    ) {
+        return false;
+    }
+    compact_delta_file(base, &ops)
+}
+
+/// 生产入口：追加成功后检查一次（写者侧）。跨进程租约与 append 共用，保证
+/// 「别的进程正在 append」时本次直接跳过（下一轮再试），绝不会和 append 交错。
+fn self_compact_delta_if_needed() -> bool {
+    if reader_mode() {
+        return false;
+    }
+    let Some(base) = cache_path() else { return false };
+    let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
+        crate::lease::Acquire::Busy => return false,
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
+    self_compact_delta(&base)
+}
+
 /// 生产写法：拿跨进程发布租约再 append，保证同一时刻只有一个进程写 delta。
 fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
     let Some(base) = cache_path() else { return DeltaAppend::Fail };
@@ -7241,7 +7434,12 @@ fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
-    append_delta_to(&base, ops)
+    let out = append_delta_to(&base, ops);
+    // T1.1d：追加成功后检查自压缩阈值。失败只记「保持现状」，绝不回滚/丢本次追加。
+    if out == DeltaAppend::Ok {
+        let _ = self_compact_delta_if_needed();
+    }
+    out
 }
 
 // ---- 刷新 → 增量段的捕获 ----
@@ -10056,6 +10254,278 @@ mod tests {
         assert!(!delta_mtime_within(now + 1, 1_700_000_000_000_000_000, 120));
         assert!(!delta_mtime_within(now, 0, 120), "没有 delta 不算新鲜");
         assert!(!delta_mtime_within(now, 1_700_000_000_000_000_000, 0), "阈值 0 不算新鲜");
+    }
+
+
+    // =====================================================================
+    // T1.1d：delta 自压缩（只重写 delta，不动 base）
+    // =====================================================================
+
+    fn t11d_ops(round: usize) -> Vec<DeltaOp> {
+        // 路径重复出现（a0..a4 / d0..d4）⇒ 历史段远多于有效条目，压缩后体积必减。
+        vec![
+            DeltaOp::set(&format!("D:/t11d/a{}.txt", round % 5), round as u64 + 1, 10, false),
+            DeltaOp::set(&format!("D:/t11d/d{}", round % 5), dir_item_size(), round as u64, true),
+            DeltaOp::del(&format!("D:/t11d/gone{round}.txt")),
+        ]
+    }
+
+    fn t11d_append_rounds(path: &std::path::Path, rounds: usize) -> Vec<DeltaOp> {
+        let mut all: Vec<DeltaOp> = Vec::new();
+        for r in 0..rounds {
+            let ops = t11d_ops(r);
+            assert_eq!(append_delta_to(path, &ops), DeltaAppend::Ok, "第 {r} 轮 append 失败");
+            all.extend(ops);
+        }
+        all
+    }
+
+    fn t11d_segments_and_bytes(dpath: &std::path::Path) -> (usize, u64) {
+        let raw = std::fs::read(dpath).unwrap();
+        let segs = scan_delta_segments(&raw).expect("delta 段结构必须可扫");
+        (segs.len(), raw.len() as u64)
+    }
+
+    /// 阈值是「超过才压缩」：等于阈值不抖；段数超限必压；体积超限只在能显著缩小时压；
+    /// 只有 1 段（或折叠后一样大）不压——否则会变成每次 append 都重写一遍的写放大。
+    #[test]
+    fn delta_self_compact_wanted_thresholds() {
+        let (seg, bytes) = (64u64, 4 * 1024 * 1024u64);
+        // 段数维度
+        assert!(!delta_self_compact_wanted(seg, 0, 0, seg, bytes), "等于阈值不能触发");
+        assert!(delta_self_compact_wanted(seg + 1, 0, 0, seg, bytes), "段数超限必须触发");
+        assert!(!delta_self_compact_wanted(1, 0, 0, seg, bytes), "只有 1 段没有历史可折，不压");
+        // 体积维度：必须能缩掉 1/4 以上
+        assert!(delta_self_compact_wanted(2, bytes + 1, bytes / 2, seg, bytes), "体积超限且能显著缩小");
+        assert!(!delta_self_compact_wanted(2, bytes + 1, bytes, seg, bytes), "体积超限但折不小，不能白写");
+        assert!(!delta_self_compact_wanted(2, bytes, bytes / 4, seg, bytes), "等于阈值不能触发");
+        assert!(!delta_self_compact_wanted(2, 1024, 512, u64::MAX, u64::MAX));
+    }
+
+    /// 核心等价性：N 段历史压成 1 段后，覆盖层必须与「把全部历史操作重放一遍」逐元素一致，
+    /// 体积必须下降（重复路径被折叠）。
+    #[test]
+    fn delta_self_compact_folds_history_into_single_segment() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-fold");
+        let dpath = delta_path_for(&path);
+        let all = t11d_append_rounds(&path, 70);
+        let (segs_before, bytes_before) = t11d_segments_and_bytes(&dpath);
+        assert_eq!(segs_before, 70);
+        assert!(delta_self_compact_wanted(segs_before as u64, bytes_before, 0, 64, 4 << 20));
+
+        assert!(self_compact_delta(&path), "超过阈值必须自压缩成功");
+        let (segs_after, bytes_after) = t11d_segments_and_bytes(&dpath);
+        assert_eq!(segs_after, 1, "压缩后必须只剩 1 段");
+        assert!(bytes_after < bytes_before, "折叠重复路径后体积必须下降：{bytes_before} -> {bytes_after}");
+
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let load = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(load.state, DeltaState::Loaded);
+        assert_eq!(load.segments, 1);
+        assert_eq!(load.bytes, bytes_after);
+        let expect = DeltaOverlay::from_ops(&all);
+        assert_eq!(load.overlay.added, expect.added, "压缩前后 added 必须逐元素一致");
+        assert_eq!(load.overlay.removed, expect.removed, "压缩前后 removed 必须逐元素一致");
+        // 写侧状态必须指向新文件尾部：紧接着 append 必须成功且 seq 连续。
+        assert_eq!(append_delta_to(&path, &[DeltaOp::set("D:/t11d/after.txt", 1, 2, false)]), DeltaAppend::Ok);
+        let (segs2, _) = t11d_segments_and_bytes(&dpath);
+        assert_eq!(segs2, 2, "压缩后第一次 append 必须落在新文件里");
+        let raw = std::fs::read(&dpath).unwrap();
+        let segs = scan_delta_segments(&raw).unwrap();
+        assert_eq!(segs[0].seq, 1, "压缩后新段 seq 必须从 1 重新开始");
+        assert_eq!(segs[1].seq, 2, "后续 append 必须与新文件 seq 连续");
+        t11c_cleanup(&dir);
+    }
+
+    /// 内存覆盖层必须叠在「磁盘上已有段」之上（同路径以内存为准）：写者重启后自己
+    /// 的覆盖层是空的，机械地只写内存覆盖层会把上一个进程记录的变更全部抹掉。
+    #[test]
+    fn delta_self_compact_merges_disk_and_memory_overlay() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-merge");
+        let dpath = delta_path_for(&path);
+        // 磁盘段：65 轮历史变更（超过默认 64 段阈值），其中 a0 会被内存覆盖层改写。
+        t11d_append_rounds(&path, 65);
+        assert_eq!(
+            append_delta_to(
+                &path,
+                &[
+                    DeltaOp::set("D:/t11d/keep.txt", 2, 2, false),
+                    DeltaOp::del("D:/t11d/gone-disk-only.txt"),
+                ],
+            ),
+            DeltaAppend::Ok
+        );
+        // 内存覆盖层：a0 更新值、扫掉 keep、加上一条 append 失败还没落盘的 pending。
+        let mut mem = tiny_index();
+        mem.overlay = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/t11d/a0.txt", 9, 9, false),
+            DeltaOp::del("D:/t11d/keep.txt"),
+            DeltaOp::set("D:/t11d/pending.txt", 7, 7, false),
+        ]);
+        *lock() = Some(Box::new(mem));
+        assert!(self_compact_delta(&path), "压缩必须成功");
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let load = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(load.state, DeltaState::Loaded);
+        assert_eq!(load.segments, 1);
+        let a0 = load.overlay.find("D:/t11d/a0.txt").expect("a0 必须仍在");
+        assert_eq!((a0.1, a0.2), (9, 9), "同路径以内存覆盖层为准");
+        assert!(load.overlay.find("D:/t11d/keep.txt").is_none(), "内存里的 DEL 必须生效");
+        assert!(load.overlay.removed.contains("D:/t11d/keep.txt"));
+        assert!(load.overlay.find("D:/t11d/pending.txt").is_some(), "未落盘的 pending 必须被折进新段");
+        // 只存在于磁盘历史里的变更不能被丢掉。
+        assert!(load.overlay.find("D:/t11d/a3.txt").is_some(), "磁盘历史里有、内存没有的条目必须保留");
+        assert!(load.overlay.removed.contains("D:/t11d/gone-disk-only.txt"));
+        t11c_cleanup(&dir);
+    }
+
+    /// 压缩失败（目标只读 ⇒ rename 失败）必须原样保留旧 delta，一个字节都不能变。
+    #[cfg(windows)]
+    #[test]
+    fn compact_delta_file_failure_keeps_old_delta_intact() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-fail-ro");
+        let dpath = delta_path_for(&path);
+        t11d_append_rounds(&path, 3);
+        let before = std::fs::read(&dpath).unwrap();
+        let compactions_before = STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed);
+
+        let mut perms = std::fs::metadata(&dpath).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&dpath, perms).unwrap();
+        let ok = compact_delta_file(&path, &[DeltaOp::set("D:/t11d/x.txt", 1, 1, false)]);
+        let mut perms2 = std::fs::metadata(&dpath).unwrap().permissions();
+        perms2.set_readonly(false);
+        std::fs::set_permissions(&dpath, perms2).unwrap();
+
+        assert!(!ok, "只读目标上 rename 必失败，压缩必须返回 false");
+        assert_eq!(std::fs::read(&dpath).unwrap(), before, "失败时旧 delta 必须原样保留");
+        assert_eq!(
+            STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed),
+            compactions_before,
+            "失败不能计入自压缩次数"
+        );
+        t11c_cleanup(&dir);
+    }
+
+    /// base 不可读（目录/身份缺失）时压缩必须拒绝，且不产生/不修改任何 delta 文件。
+    #[test]
+    fn compact_delta_file_missing_base_is_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-t11d-nobase-{}-{}",
+            std::process::id(),
+            CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index-v1.bin"); // 故意不创建 base
+        let dpath = delta_path_for(&path);
+        std::fs::write(&dpath, b"old-delta-bytes").unwrap();
+        assert!(!compact_delta_file(&path, &[DeltaOp::set("D:/t11d/x.txt", 1, 1, false)]));
+        assert_eq!(std::fs::read(&dpath).unwrap(), b"old-delta-bytes");
+        assert!(!dpath.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发读者：读者手里是旧文件的增量前缀，压缩（rename 原子替换）后再次挂载
+    /// 必须拿到完整的新一代覆盖层，绝不出现「旧前缀 + 新文件」拼接。
+    #[test]
+    fn compact_delta_reader_sees_exactly_one_generation() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-reader");
+        let dpath = delta_path_for(&path);
+        let mut reader = load_cache_from(&path).expect("载入 base 失败");
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_applied_bytes, 0);
+
+        t11d_append_rounds(&path, 5);
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_segments, 5, "压缩前读者按增量挂上 5 段");
+        assert!(reader.overlay.find("D:/t11d/a0.txt").is_some());
+
+        // 显式压缩一次（5 段未到默认阈值，模拟阈值触发后的状态）。
+        let (built, tag) = read_base_identity(&path).unwrap();
+        let raw = std::fs::read(&dpath).unwrap();
+        let (_, _, ops) = delta_compaction_ops(&raw, built, tag).expect("当前文件必须可折叠");
+        assert!(compact_delta_file(&path, &ops), "压缩必须成功");
+        let new_len = std::fs::metadata(&dpath).unwrap().len();
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_state, DeltaState::Loaded);
+        assert_eq!(reader.delta_segments, 1, "读者必须只看到新一代的 1 段");
+        assert_eq!(reader.delta_applied_bytes, new_len, "已应用字节必须覆盖整份新文件");
+        let full = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(reader.overlay.added, full.overlay.added, "不得残留旧代前缀");
+        assert_eq!(reader.overlay.removed, full.overlay.removed);
+        assert!(reader.overlay.find("D:/t11d/a0.txt").is_some());
+        assert!(reader.overlay.removed.contains("D:/t11d/gone0.txt"));
+        t11c_cleanup(&dir);
+    }
+
+    /// 换代不匹配 / 结构损坏的 delta 一律拒绝压缩（交给 base compaction 兜底），
+    /// 因为此时「折叠」可能把别的 base 代的变更写进当前 delta。
+    #[test]
+    fn delta_compaction_ops_rejects_stale_and_degraded() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-reject");
+        let dpath = delta_path_for(&path);
+        t11d_append_rounds(&path, 2);
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let raw = std::fs::read(&dpath).unwrap();
+        let ok = delta_compaction_ops(&raw, built, tag).expect("当前代必须可折叠");
+        assert_eq!(ok.0, 2, "应识别出 2 段");
+        assert!(delta_compaction_ops(&raw, built + 1, tag).is_none(), "built_unix 不符必须拒绝");
+        assert!(delta_compaction_ops(&raw, built, tag ^ 1).is_none(), "base 标签不符必须拒绝");
+        assert!(delta_compaction_ops(b"NOT-A-DELTA", built, tag).is_none(), "损坏文件必须拒绝");
+        let truncated = &raw[..raw.len() - 3];
+        assert!(delta_compaction_ops(truncated, built, tag).is_none(), "截断文件必须拒绝");
+        t11c_cleanup(&dir);
+    }
+
+    /// 未到阈值时压缩是 no-op：不写盘、不改状态、不计次数。
+    #[test]
+    fn delta_self_compact_noop_below_threshold() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-noop");
+        let dpath = delta_path_for(&path);
+        t11d_append_rounds(&path, 2);
+        let before = std::fs::read(&dpath).unwrap();
+        let compactions_before = STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed);
+        assert!(!self_compact_delta(&path), "2 段远低于阈值，不该压缩");
+        assert_eq!(std::fs::read(&dpath).unwrap(), before, "未触发时文件必须原样");
+        assert_eq!(STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed), compactions_before);
+        t11c_cleanup(&dir);
+    }
+
+    /// stats 暴露自压缩次数：成功压缩后段数为 1、计数器 +1，JSON/逐行都带字段。
+    #[test]
+    fn delta_self_compact_updates_index_stats() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11d-stats");
+        let dpath = delta_path_for(&path);
+        t11d_append_rounds(&path, 70);
+        let before = STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed);
+        assert!(self_compact_delta(&path), "70 段必须触发自压缩");
+        assert_eq!(STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed), before + 1);
+        assert_eq!(STATS_DELTA_SEGMENTS.load(Ordering::Relaxed), 1, "自压缩后段数统计必须是 1");
+        let len = std::fs::metadata(&dpath).unwrap().len();
+        assert_eq!(STATS_DELTA_BYTES.load(Ordering::Relaxed), len);
+        let st = stats();
+        assert_eq!(st.delta_segments, 1);
+        assert!(st.delta_compactions >= 1, "stats 必须读到自压缩计数");
+        let json = st.to_json();
+        assert!(json.contains("\"delta_compactions\":"), "stats JSON 必须暴露 delta_compactions：{json}");
+        assert!(json.contains("\"delta_segments\":1"), "stats JSON 段数错误：{json}");
+        let lines = st.to_lines();
+        assert!(lines.contains("\ndelta_compactions: "), "stats 逐行输出必须带 delta_compactions");
+        t11c_cleanup(&dir);
     }
 
     /// C：delta 损坏时状态为 Degraded、覆盖层清空（严格按 base 作答，禁止半截覆盖）。
