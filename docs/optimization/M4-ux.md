@@ -143,6 +143,8 @@
 
 ### T4.1 帧计时 + 结果列表虚拟化
 
+> **Lead 实测补注（2026-11-30，P0）**：已部署 GUI 在隐藏、无人操作时主线程持续 97.5% CPU（整进程 110–125% 单核），确认存在「隐藏态持续重绘 + 大列表全量布局」缺陷。T4.1 必须同时交付：帧计时（P50/P95/max）、隐藏窗口抑制（不请求重绘、暂停/取消实时搜索、停动画/光标闪烁）、结果列表 `show_rows` 虚拟化；验收改为「隐藏且无输入 60 s，主线程 CPU ≤2%」。详见 [M4-idle-cpu-finding.md](./M4-idle-cpu-finding.md)。
+
 - 改动：`perf::FrameTimer`（update 首尾、600 帧环、CSV 落盘）；结果区 `ScrollArea::vertical().show`（app.rs:2126）改为 `show_rows(ui, row_h, visible.len())`，文件名模式固定行高 22–24 px；文本模式按「文件头 + 展开的匹配行」预计算行高表后虚拟化（每文件展开 ≤5 行）。
 - 验收：① 2000 条结果填满列表，滚动/输入时帧 P95 ≤ 16 ms（frame log 采样 60 s，`tools/frame-p95.ps1` 退出码 0）；② 滚到底部行数与 `显示 x/y` 一致、无空白/错位；③ 多选高亮、右键菜单、深浅色下虚拟化渲染正确（手测清单）。
 - 验证命令：`RUST_SEEK_FRAME_LOG=target/frames.csv target/release/rust-seek.exe`，脚本化操作后 `powershell -File tools/frame-p95.ps1 -Csv target/frames.csv -MaxP95 16`。

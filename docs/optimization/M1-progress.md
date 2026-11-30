@@ -36,6 +36,23 @@
   - MCP：`tools/list` 含 `index_stats`（`inputSchema={"type":"object","properties":{}}`），`tools/call` 返回同一份 JSON 文本，进程退出码 0
 - 遗留：GUI 状态胶囊未接；`qos_level` 待 `qos` 提供只读口径；「下一步」列表里 T1.4 一行可勾掉。
 
+## T1.5 ≥600 万条目合成索引基准
+
+- 状态：✅ 已完成（2026-11-30；Lead 独立复跑 1 次，3 次 worker 运行 + 1 次 Lead 运行数字一致）
+- 产物：`scripts/acceptance/make_synthetic_index.ps1`（造 v7 缓存，内嵌 C# 单遍顺序写 + 回读自检 + 真实缓存护栏）、`scripts/acceptance/bench_scale.ps1`（LOCALAPPDATA 隔离 + 只读子进程 + 四项加载断言）、`docs/optimization/scale-bench.md`、`target/acceptance/scale-mcp-6000000*.json`。
+- 合成规模：6,000,000 条（目录 5,995 + 文件 5,994,005），缓存 360,107,984 B。
+- 实测（全表口径：hit `0001234` 命中 12 条不早停；zero `zzz_no_hit_scale`；dense `0001` 早停补充）：
+
+  | 组 | run1 P95 | run2 P95 | run3 P95 | Lead 复跑 P95 | 门槛 |
+  |---|---:|---:|---:|---:|---|
+  | hit（全表） | 7.69 ms | 8.81 ms | 8.41 ms | 7.47 ms | ≤ 30 ms PASS |
+  | zero（全表） | 8.17 ms | 9.04 ms | 11.99 ms | 7.69 ms | ≤ 30 ms PASS |
+  | dense（早停） | 1.78 ms | 1.91 ms | 2.48 ms | 1.92 ms | 补充口径 |
+
+  峰值 WS ≈ 360 MiB（mmap 常驻）；进程启动→initialize 54–71 ms；首次 search 加载代理 46–53 ms（**不是 load_ms**；官方 load_ms 由 T1.4 给出 29–34 ms）。
+- 结论：**M1 查询侧门槛在目标规模（600 万）成立，余量 2.5–3.9×**。因此 M1 剩余的真实工作不是“把查询做快”，而是 **T1.3（盘根变更误触发全盘巡）与 T1.1（刷新耗时 + 写盘放大 + 写者 CPU）**。
+- caveat：合成路径短（15–28 B）/扩展名单一（对缓存与匹配更友好），绝对值不可与真实 288 万索引横向比较；fixture 超 120 s 会被判 stale 并自动重建（见 scale-bench.md §2.4）。
+
 ## T1.3 盘根非递归对账
 
 - 状态：⏳ 待实施（方案已随本文件修订）
@@ -86,7 +103,9 @@
 
 ## 下一步（按风险从低到高）
 
-1. T1.4 stats（无行为变更，纯度量）
-2. T1.3 盘根对账（两处 `NEED_FULL_SCAN` 同改）
-3. T1.2 扩展名倒排
-4. T1.1a 发布增量段 → T1.1b Delta 刷新 → T1.1c compaction + v8
+1. ✅ T1.4 stats（已提交 7c9f90a）
+2. ✅ T1.5 600 万合成基准（查询侧门槛 PASS）
+3. T1.3 盘根对账（两处 `NEED_FULL_SCAN` 同改）
+4. T1.1a 发布增量段（写盘放大，P0）→ T1.1b Delta 刷新（刷新 P95 ≤ 15 ms）→ T1.1c compaction + v8 兼容
+5. T1.2 扩展名倒排（查询已达标，降为 P1）
+6. M2 前置：写者常驻 CPU 归因（当前 110–125% 单核，主线程隐藏态自旋 97.5% 归 M4 T4.1）

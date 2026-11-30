@@ -9,6 +9,8 @@
 | `scripts/acceptance/bench_mcp.ps1` | MCP 同进程热查询（命中/零命中各 20 次，2 次预热） | `baseline-mcp.json` / `current-mcp.json` |
 | `scripts/acceptance/bench_cli.ps1` | `seek.exe` 冷启动查询 5 次 | `baseline-cli.json` |
 | `scripts/acceptance/verify.ps1` | 读 JSON 与阈值比对，输出 PASS/FAIL/SKIP | 退出码 0/1 + 表格 |
+| `scripts/acceptance/make_synthetic_index.ps1` | 生成 v7 合成索引（默认 600 万条，LOCALAPPDATA 隔离） | `target/synthetic/rust-seek/index-v1.bin` |
+| `scripts/acceptance/bench_scale.ps1` | ≥600 万条目全表口径热查询（断言 source=index / entries 匹配） | `scale-mcp-<entries>.json` + [scale-bench.md](./scale-bench.md) |
 | `scripts/acceptance/qos_interference.ps1`（M2 新建） | 并发负载干扰对照实验 | `qos-interference.json` |
 
 固定条件：同一台机、同一索引缓存快照、GUI 写者存活（reader 模式）、`RUST_SEEK_READONLY=1`、关闭自动更新（`RUST_SEEK_NO_UPDATE=1`）。每次测量记录 exe sha256、缓存大小与 mtime。
@@ -49,6 +51,7 @@
 - [ ] `--install-mcp --dry-run` 输出合法配置片段
 
 ### M4
+- [ ] **隐藏态空闲 CPU：GUI 隐藏且无输入 60 s，主线程 CPU ≤ 2%（当前实测 97.5%，见 M4-idle-cpu-finding.md）**
 - [ ] UI 单帧 ≤ 16 ms（帧计时埋点采样 60 s，P95）
 - [ ] 纯键盘完成「呼出→输入→预览→打开/复制」；Esc 关闭
 - [ ] 拼音首字母/路径缩写用例表 100% 命中，且不与正则/语法冲突
