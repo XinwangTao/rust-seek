@@ -8,7 +8,7 @@
 |---|---|---|
 | `scripts/acceptance/bench_mcp.ps1` | MCP 同进程热查询（命中/零命中各 20 次，2 次预热） | `baseline-mcp.json` / `current-mcp.json` |
 | `scripts/acceptance/bench_cli.ps1` | `seek.exe` 冷启动查询 5 次 | `baseline-cli.json` |
-| `scripts/acceptance/verify.ps1` | 读 JSON 与阈值比对，输出 PASS/FAIL/SKIP | 退出码 0/1 + 表格 |
+| `scripts/acceptance/verify.ps1` | 读 JSON 与阈值比对，输出 PASS/FAIL/SKIP；给 `-SeekExe <path>` 时用官方 `index::stats().load_ms`（否则退回「首次 search」代理口径并在表中标注） | 退出码 0/1 + 表格 |
 | `scripts/acceptance/make_synthetic_index.ps1` | 生成 v7 合成索引（默认 600 万条，LOCALAPPDATA 隔离） | `target/synthetic/rust-seek/index-v1.bin` |
 | `scripts/acceptance/bench_scale.ps1` | ≥600 万条目全表口径热查询（断言 source=index / entries 匹配） | `scale-mcp-<entries>.json` + [scale-bench.md](./scale-bench.md) |
 | `scripts/acceptance/qos_interference.ps1`（M2 新建） | 并发负载干扰对照实验 | `qos-interference.json` |

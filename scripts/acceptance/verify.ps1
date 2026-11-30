@@ -31,7 +31,11 @@ param(
     [double]$CliColdMs   = 500,
     [double]$IndexLoadMs = 50,
     [string]$Milestone   = 'M1',
-    [string]$LogFile     = ''
+    [string]$LogFile     = '',
+    # T1.4 起索引载入有官方字段（index::stats 的 load_ms）。给了 seek.exe 就用它，
+    # 否则退回 bench_mcp 的「首次 search」代理口径并显式标注。
+    [string]$SeekExe     = '',
+    [string]$StatsOut    = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +83,23 @@ function Read-JsonFile {
 $mcpFile = Read-JsonFile -Path $Mcp -Name 'MCP 基线 JSON'
 $cliFile = Read-JsonFile -Path $Cli -Name 'CLI 基线 JSON'
 
+# 官方 load_ms（T1.4）：有 seek.exe 就跑一次 --stats --json（只读、不建库），
+# 拿不到就退回代理口径并在结论里标出来。
+$script:Stats = $null
+if ($SeekExe -and (Test-Path -LiteralPath $SeekExe)) {
+    try {
+        $raw = & $SeekExe --stats --json 2>$null | Select-Object -Last 1
+        if ($raw) {
+            $script:Stats = $raw | ConvertFrom-Json
+            if ($StatsOut) {
+                Set-Content -LiteralPath $StatsOut -Value $raw -Encoding utf8NoBOM
+            }
+        }
+    } catch {
+        $script:Stats = $null
+    }
+}
+
 Write-Log ("rust-seek 性能门禁（{0}）  时间 {1}" -f $Milestone, (Get-Date).ToString('o'))
 Write-Log ("  MCP: {0}" -f $Mcp)
 Write-Log ("  CLI: {0}" -f $Cli)
@@ -103,9 +124,9 @@ $metricDefs = @(
     },
     [ordered]@{
         key       = 'index-load'
-        label     = '首次 search（索引加载代理）'
-        source    = 'mcp'
-        path      = 'first_search_ms'
+        label     = if ($script:Stats) { '索引载入 load_ms（官方字段）' } else { '首次 search（索引加载代理）' }
+        source    = if ($script:Stats) { 'stats' } else { 'mcp' }
+        path      = if ($script:Stats) { 'load_ms' } else { 'first_search_ms' }
         threshold = $IndexLoadMs
         unit      = 'ms'
     },
@@ -121,15 +142,24 @@ $metricDefs = @(
 
 $rows = @()
 foreach ($def in $metricDefs) {
-    $file = if ($def.source -eq 'mcp') { $mcpFile } else { $cliFile }
     $value = $null
     $skipReason = ''
-    if (-not $file.ok) {
-        $skipReason = $file.reason
+    if ($def.source -eq 'stats') {
+        if ($null -eq $script:Stats) {
+            $skipReason = '未提供 -SeekExe 或 --stats 执行失败'
+        } else {
+            $value = Get-Prop -Obj $script:Stats -Path $def.path
+            if ($null -eq $value) { $skipReason = "字段缺失：$($def.path)" }
+        }
     } else {
-        $value = Get-Prop -Obj $file.obj -Path $def.path
-        if ($null -eq $value) {
-            $skipReason = "字段缺失：$($def.path)"
+        $file = if ($def.source -eq 'mcp') { $mcpFile } else { $cliFile }
+        if (-not $file.ok) {
+            $skipReason = $file.reason
+        } else {
+            $value = Get-Prop -Obj $file.obj -Path $def.path
+            if ($null -eq $value) {
+                $skipReason = "字段缺失：$($def.path)"
+            }
         }
     }
 
