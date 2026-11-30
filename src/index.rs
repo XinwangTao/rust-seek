@@ -6954,7 +6954,17 @@ pub fn delta_fresh(max_age_secs: u64) -> bool {
             _ => return false,
         }
     };
-    delta_mtime_within(now_unix_nanos(), mtime, max_age_secs)
+    let now = now_unix_nanos();
+    if delta_mtime_within(now, mtime, max_age_secs) {
+        return true;
+    }
+    // 关键补充（部署实测）：delta 只在**有变更时**才追加。机器安静时 delta 的 mtime
+    // 会一直停在最后一次变更上——此时「delta 很旧 ≠ 索引过期」，因为它之后根本
+    // 没有发生变更。这条误判会让零命中退回整盘遍历（实测 6.4 s / 扫描 79 万条）。
+    //
+    // 判据：写者（GUI）心跳还活着 ⇒ 它一直在监听；没有追加 delta 只能说明没有变更。
+    // 再用一个更长的绝对上限兜底，避免写者卡死（心跳停了）时把旧索引当新鲜。
+    crate::integration::gui_alive() && delta_mtime_within(now, mtime, 15 * 60)
 }
 
 /// 纯函数：delta mtime 距 `now` 是否在阈值内（单测用）。
