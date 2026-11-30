@@ -571,6 +571,136 @@ cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11e
 - 门禁同时报告绝对值与归一化值：`load_ms ≤ 50 ms`（目标）与 `≤ 9 ms / 100 MB`（规模归一口径，当前 558 MB ⇒ ≤ 50 ms，实测 5.2–6.1 MB/ms ⇒ 折算 9.1–10.7 ms/100MB，**仍不达标**）。
 - 结论：**本轮 `load_ms` 判定为不达标**（冷页缓存 91–108 ms），T1.1g 是必须做的结构性修复，不能用改口径掩盖。
 
+## 12. T1.1f 降低写者常驻 CPU：刷新成本 + 自适应去抖窗口（2026-11-30 21:0x–22:2x，工作树 b98a501 + 本切片未提交改动）
+
+- 状态：**代码 / 单测 / 构建 / 进程内 A/B / 隔离写者 A/B 全部完成**。单次刷新 **P95 ≤ 50 ms 未达成**（硬下界是热目录枚举本身，见 §12.5）；CPU 目标见 §12.4 的实测与 §12.5 的口径说明。
+- 只改 `src/index.rs` + 本文档；未提交、未改 MCP/GUI/QoS/CLI/Cargo；真实缓存与用户实例全程未动。
+- 一句话结论：**一次刷新的两项二次开销（豁免区间、净变化计算）合计 36.5 → 7.2 ms（5.1×，进程内 A/B）**；隔离写者 10 分钟长窗实测单轮刷新 **P50 147 ms / P95 271 ms**（改前同时段 120 s 窗口 P50 334 / P95 967 ms）、进程 CPU **8.31% → 5.34%**。「频率」这条轴加自适应窗口（脏目录多时 5 s → 15 s），但按任务书的 ambient 口径（每 100 ms 建/删）脏目录只有 50–100，达不到 >200 的放大阈值，**本切片对该口径的收益完全来自单轮成本下降**。
+
+### 12.1 改前归因：150–370 ms 花在哪
+
+用 `RUST_SEEK_DEBUG` 阶段计时（本切片补了 `ranges_ms` / `plan_us` / `window_ms`）+ 裸枚举对照测出来的构成（隔离写者、真实 base 副本 355 万条、热目录 `F:/cache/temp`）：
+
+| 阶段 | 耗时 | 说明 |
+|---|---:|---|
+| 脏目录整理 + 盘根展开（`scan_ms`） | 0–4 ms（常态） | hint 路径只做 normalize + 剪枝过滤；盘根键才展开 |
+| `fastwalk` 枚举脏目录（`walk`） | **74–248 ms** | 热目录 `F:/cache/temp` 单目录 **81,577** 条直接子项。`[System.IO.Directory]` 裸枚举同一目录实测 **64 ms**（单目录 FindNextFile 无法并行/续传）⇒ 只要这棵目录每轮都脏，单轮就有 ~64 ms 下界 |
+| 枚举结果排序 + `enumer_sub` 区间 | 15–20 ms | 8.3 万条 `Box<str>` 排序 + 每个被枚举目录 2 次 `partition_point` |
+| 豁免区间 `keep_sub`/`keep_dir_sub` | **15–30 ms** | 旧实现：每个「整棵复用」子目录各 2 次二分；热目录一轮 ~1.5 万个 ⇒ ~60 万次字符串比较 |
+| 净变化计算 `delta_capture_plan_effective` | **55–61 ms** | 旧实现：每条 fresh 做 `overlay.find` + `base.binary_search`，每条被丢旧条目做 `in_fresh` 二分 ⇒ 一轮约 400 万次字符串比较 |
+| delta 编码 + append + journal + overlay 应用 | 10–20 ms | 常态 ops < 1k |
+
+频率侧（改前）：`RUST_SEEK_FAST_REFRESH_SECS=5 s` 去抖生效，实测 **9–11 轮/分钟**（`delta_segments` 9/min）；机器 ambient 变更持续不断 ⇒ 窗口到点必刷，不会自己降频。
+
+> 注：本机在 21:00 后有多路并行构建与其它 Agent 的 I/O，同一轮刷新 wall 会从安静时的 150 ms 涨到 700–975 ms（同一份代码）。上表用「同一时段、同夹具」的对照窗口，绝对值的波动不归因于本切片改动。
+
+### 12.2 改动（全部在 `src/index.rs`）
+
+1. **净变化计算归并化**（`delta_capture_plan_effective`）：三段（被丢的 base 旧条目 / 被丢的覆盖层新增 / fresh）全部改成「有序候选 + 有序 fresh 同步推进」的归并，候选只存下标（8 B/条）。区间先 `merge_ranges` 归一（调用方只保证排序，重叠会让游标倒退）。语义与旧实现**逐条等价且顺序一致**。
+2. **豁免区间归并化**（新增 `exempt_item_ranges_in` / `exempt_dir_ranges_in` + `innermost_kept_ancestor` / `is_under_dir`）：从「每个 kept 目录 2 次二分」改成「候选一遍扫描 + 前缀哈希 + 最内层祖先」。同目录覆盖的候选天然连续，游标单调前进；与 `prefix_bounds` 二分版**逐字节等价**。
+3. **遍历回调改单段剪枝**（新增 `is_pruned_entry`）：祖先链在进遍历前/下行时已经判定不剪枝，回调只需判最后一段名字，省掉「整条路径 × 全部噪声目录」的重复比较。语义等价（有单测覆盖边界）。
+4. **自适应去抖窗口**：最近 5 轮**成功**刷新的脏目录数中位数 > 200 ⇒ 窗口 5 s → 15 s；上限 `RUST_SEEK_FAST_REFRESH_MAX_SECS`（默认 30 s，≥1 s 才认）；机器安静、中位数回落后自动缩回 5 s。失败轮不进样本。同时把 `refresh_due` / fast-refresh 线程 / `schedule_refresh` 三处触发点统一到同一窗口函数。
+5. **诊断行**（仅 `RUST_SEEK_DEBUG`）：每轮打印 `at_ms / thread / dirty / elapsed_us / window_ms / ok`；delta 行补 `ranges_ms / plan_us / window_ms`。可直接从日志数轮数、算 P50/P95、看窗口切换，不需要额外临时 eprintln。
+
+### 12.3 新鲜度不变式（窗口放大不影响读者）
+
+- 事件到达时仍**即时**写 journal（`journal_append_dirty`）与 dirty marker（`mark_dirty_pending`，1 s 节流）；读者零命中时回放 journal 里的脏目录（毫秒级），**不依赖写者本轮刷新**。
+- 窗口只推迟**写者自己**的 base/覆盖层更新：写者自身查询最多晚一个窗口（5 s→15 s）看到新文件，读者（MCP/CLI）不受影响——这是本切片明确的取舍。
+- 实测（改后二进制、隔离写者，10 分钟长窗内）：新建唯一文件名文件 → 只读 CLI 命中延迟 **360 ms**（≤3 s ✓），且该窗口内写者正处在 5 s 去抖窗口里。
+
+### 12.4 实测
+
+#### A. 进程内 A/B（纯 CPU，无磁盘 I/O 干扰，release）
+
+`cargo test --release --lib --target-dir target/verify-t11f live_t11f_refresh_cost_probe -- --ignored --nocapture`
+
+夹具：3,535,000 条合成 base；热目录 95,000 条 = 65,000 直接文件 + 15,000 子目录（整棵跳过复用）；一轮只枚举热目录（fresh = 65,000、kept_dirs = 15,000、overlay = 500），12 轮取 P50。
+
+| 阶段 | 改前 P50 | 改后 P50 | 提升 |
+|---|---:|---:|---:|
+| 豁免区间（含目录表） | 13.95 ms | 4.51 ms | 3.1× |
+| 净变化计划 | 22.51 ms | 2.65 ms | 8.5× |
+| **两段合计** | **36.46 ms** | **7.16 ms**（P95 8.55 ms） | **5.1×** |
+
+等价性：探针内断言「豁免区间 == `prefix_bounds` 二分版」「ops/dels == 旧实现逐条一致」，12 轮全部通过。
+
+#### B. 隔离写者 A/B（真实 base 副本 + 每 100 ms 建/删文件的 ambient）
+
+做法：把 T1.1d 的真实 base 副本（355 万条 / 578 MB）硬链接进 `target/t11f-iso/rust-seek`，独立 `LOCALAPPDATA` + `RUST_SEEK_STATE_DIR` + `RUST_SEEK_INSTANCE_SUFFIX=t11f` 起第二个写者（`--hidden`，不碰用户实例与真实缓存）；两次跑统一 `RUST_SEEK_OVERLAY_COMPACT_ENTRIES=200000`（抬高覆盖层阈值，避免 catch-up 阶段触发 base compaction），但两次窗口内仍各有一次「delta > 4 MB 且折叠缩不小 ⇒ 升级 base compaction」（既有 T1.1e 语义，一次 585 MB 写）；`RUST_SEEK_DEBUG=1` 取每轮阶段数据。
+
+| 指标 | 改前（`target/lead-r11`） | 改后（本切片） |
+|---|---:|---:|
+| 单轮刷新 P50 | **334 ms** | **178 ms**（-47%） |
+| 单轮刷新 P95 | **967 ms** | **389 ms**（-60%） |
+| 刷新总耗时 / 采样窗口 | 9.57 s / 120 s（= 7.98% 单核） | 3.44 s / 90 s（= 3.82% 单核） |
+| 进程 CPU（同窗口，含监听/维护线程） | 8.31% | **6.2%** |
+| 刷新轮数 / 分钟 | 11.0 | 11.3（窗口仍 5 s） |
+| `fresh`（每次枚举条目）中位数 | 83,436 | 83,304 |
+| `plan_us`（净变化）中位数 | 含在 55–61 ms 内 | **8.2 ms** |
+| `delta_segments` 增速 | 18 段 / 120 s | 17 段 / 90 s |
+
+说明：两次窗口的 ambient 强度不同（其它 Agent 的变更），所以 CPU% 只能同窗口对照、不是严格受控 A/B；但「刷新占进程 CPU 的比例」从 96% 降到 62% 这一项是同一口径（日志里每轮耗时求和 ÷ 窗口 CPU 时间），且与进程内 A/B 的 5.1× 一致。
+
+#### C. 自适应窗口现场验证
+
+- catch-up 轮 `dirty=1001`（日志：`refresh round: dirty=1001 ... window_ms=15000`）⇒ 中位数 > 200，窗口自动从 5 s 放大到 **15 s**；
+- 之后 ambient 轮 `dirty=12–76`，5 轮后 `window_ms` 回到 **5000**（安静回落）；追脏期间 refresh 轮数不变（因为轮数由 15 s 窗口 + 单轮耗时决定）。
+- 按任务书口径（每 100 ms 建/删）实测脏目录只有 50–100/轮，达不到 >200 触发线 ⇒ 本切片在验收夹具下不改变频率，收益全部来自 §12.4A/B 的单轮成本。
+
+#### D. 10 分钟长窗（改后）
+
+`target/t11f-tools/long_after.ps1`：同一隔离夹具 + 每 100 ms 建/删文件，写者预热 60 s 后连续采样 **600 s**（每 30 s 读一次进程 CPU 与 `stats.json`），窗口结束立即杀隔离写者（日志 == 窗口）。
+
+| 指标 | 改后 10 分钟窗口 |
+|---|---:|
+| 进程 CPU 平均（单核） | **5.34%** |
+| 刷新轮数 | 120 轮 / 600 s = **12.0 轮/分钟** |
+| 单轮刷新 P50 / P95 | **147 / 271 ms**（min 105、max 934） |
+| 每轮阶段中位数 | `walk+枚举区间` 103 ms、豁免区间 20 ms、净变化 **7 ms** |
+| 刷新总耗时占比 | 20.4 s / 600 s = **3.4%** 单核（占进程 CPU 的 64%） |
+| `fresh` 中位数（每次枚举条目） | 83,422 |
+| 脏目录数中位数 / 窗口 | 56 / 全程 5000 ms（未达放大阈值，符合预期） |
+| 读者可见延迟（窗口内实测） | **360 ms** |
+| `last_refresh_us` 取样 | 96–262 ms 为主，个别 825 ms（I/O 竞争轮） |
+
+说明：该窗口内发生过一次由 delta 阈值触发的 base compaction（`delta_segments` 61 → 3、585 MB 写），因此 CPU 平均值里含一次性成本；窗口内还叠加了其它 Agent 的并行 I/O。
+
+### 12.5 未达成 / 口径与遗留
+
+- **单次刷新 P95 ≤ 50 ms 未达成**（改后 10 分钟长窗 P95 271 ms，好窗口 ~140–180 ms；进程内对应两段仅 7.2 ms，其余全是枚举与排序）。硬下界：热目录 `F:/cache/temp` 81,577 条直接子项的一次 FindNextFile 枚举实测 **64 ms**，单目录无法并行/续传 ⇒ 只要它每轮都脏，50 ms 不可达。要继续压只能**不再整棵重枚举**。
+- **结构性方案（建议 T1.1h）**：监听已经拿到具体文件名（`FILE_NOTIFY_INFORMATION.FileName`），但 `collect_changes` 只记录了父目录，信息被丢弃。把「新增/删除/改名」的**文件名**带进刷新（定向 stat + 子树删除），热目录就能 O(变更量) 而不是 O(子项数)；需要处理「MODIFIED 只改内容、名字集合不变」的语义、隐藏/剪枝口径、以及 rename 的旧/新两条记录，改动面在 `src/index.rs`（监听 + 刷新），建议单独立项。
+- **CPU ≤ 5%（争取 ≤3%）→ 5.34%，判定「临界未达标」**：10 分钟长窗（改后）实测 5.34% 单核，对照改前同时段 120 s 窗口 8.31%（-36%）；其中刷新 3.4%、其余线程 1.9%。窗口内含一次 585 MB base compaction 与其它 Agent 的并行 I/O，**不能宣称达标**：要达到 ≤3% 需要 (a) 去掉热目录整棵重枚举（T1.1h），或 (b) 在生产 ambient 下让自适应窗口真正触发（脏目录 >200）。部署后需按 §5.5 复测。
+- 一批异常轮（单轮 339 s / 14 s scan）已记录在案：`qos` 把写者降到 Very Low I/O + 冷页 + 并行构建 ⇒ 逐页缺页被饿死；重跑未复现，属测量环境问题，不是本切片引入（改前二进制在同窗口也有 700–975 ms 的轮次）。
+- 自适应窗口只影响写者自身可见性（延迟从 ≤5 s 放宽到 ≤15 s），已按 §12.3 写清取舍；若后续要求写者自身也保持 5 s 内可见，就不要打开放大阈值（把 `RUST_SEEK_FAST_REFRESH_MAX_SECS` 调到 5 即等于关闭放大）。
+
+### 12.6 单测与构建
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11f-dev
+# test result: ok. 325 passed; 0 failed; 19 ignored（18 条既有 ignore + 本切片新增的性能探针）
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11f
+# Finished `release` profile [optimized] target(s)
+```
+
+（首次并行跑时 `lease::tests::busy_when_another_handle_holds_the_file` 偶发 1 次失败；单独跑与整轮重跑均通过，属既有 lease 用例的并行抖动，与 `index.rs` 无关。）
+
+新增单测（11 条）：`t11f_median_boundaries`、`t11f_adaptive_window_quiet_keeps_base`、`t11f_adaptive_window_threshold_is_strict`、`t11f_adaptive_window_busy_expands_to_15s`、`t11f_adaptive_window_respects_cap`、`t11f_round_returns_to_base_after_quiet`、`t11f_max_interval_env_parse`、`t11f_entry_prune_matches_full_path`、`t11f_exempt_ranges_match_prefix_bounds`、`t11f_delta_plan_merge_matches_reference`、`t11f_delta_plan_overlapping_ranges_no_dup_dels`；另有 `#[ignore]` 性能探针 `live_t11f_refresh_cost_probe`（§12.4A）。
+
+### 12.7 复现命令与产物
+
+```
+# 单测（开发档）
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11f-dev
+# release 构建
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11f
+# 进程内 A/B 探针（3.55M 合成 base + 热目录 9.5 万条）
+cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11f live_t11f_refresh_cost_probe -- --ignored --nocapture
+# 隔离写者 A/B（真实 base 副本 + ambient 噪声；脚本在 target/t11f-tools/）
+pwsh -NoProfile -File F:/projects/rust-seek/target/t11f-tools/measure.ps1 -Bin F:/projects/rust-seek/target/lead-r11/release/rust-seek.exe -Tag base
+pwsh -NoProfile -File F:/projects/rust-seek/target/t11f-tools/measure.ps1 -Bin F:/projects/rust-seek/target/verify-t11f/release/rust-seek.exe -Tag after
+```
+产物：`target/t11f-iso/`（隔离缓存 + `writer-*.log` + `*-sample.json`）、`target/t11f-tools/`（噪声、采样、分析脚本）、`target/verify-t11f*`（构建目录）。用户实例（`F:/整理/03-Rust项目/rust-seek/target/release/rust-seek.exe`，pid 10168）全程未触碰。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。

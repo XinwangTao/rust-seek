@@ -18,7 +18,7 @@ use crate::fastwalk::{self, Step};
 use crate::integration;
 use crate::searcher::{path_in_noise_dir, path_is_system_root};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -466,6 +466,89 @@ fn fast_refresh_min_interval_ms() -> u64 {
         * 1000
 }
 
+// ---------- T1.1f：自适应去抖窗口 + 刷新诊断 ----------
+//
+// 背景（Lead 生产实测）：稳态 CPU 5.6–16% 单核，last_refresh_us 150–370 ms/次，
+// 约每 5 s 一次刷新 —— CPU ≈ 刷新频率 × 单次刷新成本。单次成本里最大的一块是
+// **枚举热目录的整棵直接子项**（本机 F:/cache/temp 有 8 万条，单次 FindNextFile
+// 枚举实测 64 ms，单目录无法并行），这一块压不下去；于是把「频率」这条轴做成自适应：
+// 环境变更越猛（脏目录越多）窗口越大，机器安静后自动回落，读者可见性不受影响
+// （journal 与 dirty marker 仍是事件到达即落盘，见 note_dirty）。
+
+/// 自适应放大窗口的触发阈值：最近若干轮「脏目录数」**中位数**超过它就放大窗口。
+/// 200 的来源：安静时脏目录通常个位数，ambient 变更时几十到几百；>200 才值得放大。
+const ADAPTIVE_DIRTY_MEDIAN_TRIGGER: usize = 200;
+/// 脏目录多时的放大窗口（15 s）：5 s → 15 s 即把刷新 CPU 占比压到 1/3。
+const ADAPTIVE_REFRESH_INTERVAL_MS: u64 = 15_000;
+/// 参与中位数计算的最近刷新轮数。
+const REFRESH_DIRTY_HISTORY_LEN: usize = 5;
+
+/// 去抖窗口的硬上限（环境变量 RUST_SEEK_FAST_REFRESH_MAX_SECS，默认 30 s，≥1 s 才认）。
+fn fast_refresh_max_interval_ms() -> u64 {
+    std::env::var("RUST_SEEK_FAST_REFRESH_MAX_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(30)
+        * 1000
+}
+
+/// 最近若干轮成功刷新的脏目录数（失败轮不计入：异常轮不代表稳态负载）。
+static REFRESH_DIRTY_HISTORY: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+
+/// 最近一次刷新看到的脏目录数（调试诊断与自适应样本共用）。
+static LAST_REFRESH_DIRTY: AtomicUsize = AtomicUsize::new(0);
+
+/// 中位数（空样本返回 0；偶数个取偏大的那个）。纯函数，边界可单测。
+fn median_usize(samples: &[usize]) -> usize {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut v = samples.to_vec();
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// 自适应去抖窗口（毫秒，纯函数）：
+/// - 最近样本的脏目录数中位数 ≤ 200 ⇒ 用基线窗口（默认 5 s）；
+/// - > 200 ⇒ 放大到 15 s，但不超过 max_ms（RUST_SEEK_FAST_REFRESH_MAX_SECS，默认 30 s）；
+/// - 样本清空 / 回落到 ≤200（机器变安静）⇒ 自动缩回基线窗口。
+fn adaptive_refresh_interval_ms(recent: &[usize], base_ms: u64, max_ms: u64) -> u64 {
+    let base = base_ms.max(1);
+    let cap = max_ms.max(base);
+    if recent.is_empty() || median_usize(recent) <= ADAPTIVE_DIRTY_MEDIAN_TRIGGER {
+        return base;
+    }
+    ADAPTIVE_REFRESH_INTERVAL_MS.clamp(base, cap)
+}
+
+/// 当前生效的去抖窗口：基线（RUST_SEEK_FAST_REFRESH_SECS，默认 5 s）经自适应放大。
+fn current_refresh_interval_ms() -> u64 {
+    let recent: Vec<usize> = {
+        let h = REFRESH_DIRTY_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        h.iter().copied().collect()
+    };
+    adaptive_refresh_interval_ms(&recent, fast_refresh_min_interval_ms(), fast_refresh_max_interval_ms())
+}
+
+/// 记录一轮刷新的脏目录数（ok=false 的失败轮不进入中位数样本）。
+fn record_refresh_dirty(dirty: usize, ok: bool) {
+    LAST_REFRESH_DIRTY.store(dirty, Ordering::Relaxed);
+    let mut h = REFRESH_DIRTY_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    push_dirty_sample(&mut h, dirty, ok);
+}
+
+/// 把一轮脏目录数压进滚动样本（失败轮不记；只留最近 REFRESH_DIRTY_HISTORY_LEN 轮）。
+fn push_dirty_sample(hist: &mut VecDeque<usize>, dirty: usize, ok: bool) {
+    if !ok {
+        return;
+    }
+    if hist.len() >= REFRESH_DIRTY_HISTORY_LEN {
+        hist.pop_front();
+    }
+    hist.push_back(dirty);
+}
+
 /// 进程启动以来的毫秒数（单调时钟，用于去抖；不读墙上时间，避免时钟回拨）。
 fn proc_ms() -> u64 {
     static PROC_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -484,7 +567,7 @@ fn auto_refresh_due() -> bool {
     refresh_due(
         proc_ms(),
         LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed),
-        fast_refresh_min_interval_ms(),
+        current_refresh_interval_ms(),
     )
 }
 
@@ -3089,12 +3172,13 @@ fn ensure_fast_refresh_thread() {
                 // 这段时间里事件继续进 DIRTY_DIRS（不丢），journal 已由监听线程即时
                 // 落盘，读者可见性不受影响；醒来后一次把攒下的全部脏目录刷掉。
                 // 分段等待：期间前台刷新/维护刷新可能已经推进 LAST_AUTO_REFRESH_MS。
-                let mut wait = fast_refresh_min_interval_ms().saturating_sub(
+                // T1.1f：窗口自适应（脏目录多 ⇒ 放大到 15 s，安静后回落 5 s）。
+                let mut wait = current_refresh_interval_ms().saturating_sub(
                     proc_ms().saturating_sub(LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed)),
                 );
                 while wait > 0 {
                     std::thread::sleep(Duration::from_millis(wait.min(1000)));
-                    wait = fast_refresh_min_interval_ms().saturating_sub(
+                    wait = current_refresh_interval_ms().saturating_sub(
                         proc_ms().saturating_sub(LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed)),
                     );
                 }
@@ -4302,10 +4386,27 @@ fn apply_drive_root_diff_impl(
 /// T1.1a：包一层增量段捕获的「回滚点」——刷新失败时把这轮已经记下的
 /// SET/DEL 全部丢弃（绝不能把没应用成功的变更写给读者）。
 fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bool) -> bool {
+    let t_start = Instant::now();
     let mark = delta_mark();
     let ok = refresh_in_place_impl(index, hint, background);
     if !ok {
         delta_rollback(mark);
+    }
+    // T1.1f：自适应窗口的中位数样本 + 每轮诊断（仅 RUST_SEEK_DEBUG）。
+    // 诊断口径固定为「脏目录数 + 本轮耗时 + 当前生效窗口」三项：只报耗时会看不出
+    // 「窗口变大、单轮变贵」这种组合（频率×成本才是 CPU）。
+    let dirty = LAST_REFRESH_DIRTY.load(Ordering::Relaxed);
+    record_refresh_dirty(dirty, ok);
+    if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+        eprintln!(
+            "[debug] refresh round: at_ms={} thread={:?} dirty={} elapsed_us={} window_ms={} ok={}",
+            proc_ms(),
+            std::thread::current().name().unwrap_or("?"),
+            dirty,
+            t_start.elapsed().as_micros(),
+            current_refresh_interval_ms(),
+            ok
+        );
     }
     ok
 }
@@ -4415,6 +4516,8 @@ fn refresh_in_place_impl(
         eprintln!("[debug] refresh_in_place dirty={} scan_ms={}", dirty.len(), scan_ms);
     }
     dirty.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    // T1.1f：本轮脏目录数（wrapper 统一记录样本 / 打诊断）
+    LAST_REFRESH_DIRTY.store(dirty.len(), Ordering::Relaxed);
 
     // 把「这些目录变过」记进变更日志：下一个进程载入同一份缓存时直接回放，
     // 就不用再花 10-15s 做全量 stat 巡。监听路径也会写，重复无妨（回放时会去重）。
@@ -4512,7 +4615,9 @@ fn refresh_in_place_impl(
             },
             &cancel,
             |path, info| {
-                if is_pruned(path) {
+                // T1.1f：只看最后一段（祖先链在进遍历前/下行时已判定不剪枝），
+                // 语义与 is_pruned 等价但省掉「整条路径 × 全部噪声目录」的重复比较。
+                if is_pruned_entry(path) {
                     return if info.is_dir { Step::Skip } else { Step::Continue };
                 }
                 if info.is_dir {
@@ -4625,22 +4730,29 @@ fn refresh_in_place_impl(
         eprintln!("[debug] ranges {:?}ms fresh={} enumer={}", t_start.elapsed().as_millis(), fresh.len(), enumer.len());
     }
     let enumer_set: HashSet<&str> = enumer.iter().map(|k| k.as_ref()).collect();
-    let mut keep_sub: Vec<(usize, usize)> = Vec::new();
-    let mut keep_dir_sub: Vec<(usize, usize)> = Vec::new();
-    for (key, _) in &fresh_d {
-        if enumer_set.contains(key.as_ref()) {
-            continue; // 被枚举的目录不算「没变」，不豁免
-        }
-        let prefix = subtree_prefix(key);
-        let (lo, hi) = prefix_bounds_raw(&index.blob(), &old_items, &prefix);
-        if hi > lo {
-            keep_sub.push((lo, hi));
-        }
-        let (dlo, dhi) = dir_prefix_bounds_raw(&index.dir_blob(), &old_dirs, &prefix);
-        if dhi > dlo {
-            keep_dir_sub.push((dlo, dhi));
-        }
-    }
+    // T1.1f：不脏（整棵复用）的子目录 —— 它们子树里的旧条目/旧目录记录要豁免。
+    // 旧实现对每个这样的目录各做两次二分查找；热目录一轮有 ~1.5 万个这种子目录，
+    // 即 ~60 万次字符串比较（实测占单轮刷新 15–30 ms）。这里改成一遍归并：
+    // 候选是 enumer 子树区间里的旧记录（路径升序），kept 目录也是升序，
+    // 逐个候选判「所属豁免目录」= 前缀比较 + 哈希查找，产出等价区间。
+    let kept_dirs: Vec<&str> = fresh_d
+        .iter()
+        .map(|(k, _)| k.as_ref())
+        .filter(|k| !enumer_set.contains(k))
+        .collect();
+    let kept_set: HashSet<&str> = kept_dirs.iter().copied().collect();
+    let keep_sub = exempt_item_ranges_in(
+        &index.blob(),
+        &old_items,
+        &merge_ranges(enumer_sub.clone()),
+        &kept_set,
+    );
+    let keep_dir_sub = exempt_dir_ranges_in(
+        &index.dir_blob(),
+        &old_dirs,
+        &merge_ranges(enumer_dir_sub.clone()),
+        &kept_set,
+    );
 
     let t_ranges = t_start.elapsed().as_millis();
     let mut item_drop = subtract(&merge_ranges(enumer_sub), &merge_ranges(keep_sub));
@@ -4676,7 +4788,16 @@ fn refresh_in_place_impl(
     // 所以「索引结果 == 真实遍历」的不变量不变；base 只在下一次 compaction 时整体重建。
     if delta_mode {
         // 覆盖层里落在「被枚举子树 - 跳过子树」的条目：本轮枚举没再出现就是删了
-        let overlay_drop = overlay_drop_ranges(&index.overlay, &enumer, &enumer_set, &fresh_d);
+        let mut overlay_drop = overlay_drop_ranges(&index.overlay, &enumer, &enumer_set, &fresh_d);
+        // T1.1f：工作根目录**自身**的覆盖层记录不在任何「子树前缀」区间里（前缀带尾 /，
+        // 不含目录本身），但 fresh 会带它的自身条目。显式并入候选，否则归并版会把
+        // 「上一轮新增的目录」当 base 不存在 → 每轮重复发 SET。
+        for key in &worklist {
+            if let Ok(i) = index.overlay.added.binary_search_by(|e| e.0.as_str().cmp(key)) {
+                overlay_drop.push((i, i + 1));
+            }
+        }
+        let t_plan = Instant::now();
         let (ops, dels) = delta_capture_plan_effective(
             &index.blob(),
             &old_items,
@@ -4721,7 +4842,7 @@ fn refresh_in_place_impl(
         index.incomplete_dirs = stat_failed;
         if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
             eprintln!(
-                "[debug] delta refresh: dirty={} worklist={} enumerated={} fresh={} ops={} dels={} overlay={} total={}µs",
+                "[debug] delta refresh: dirty={} worklist={} enumerated={} fresh={} ops={} dels={} overlay={} ranges_ms={} plan_us={} total={}µs window_ms={}",
                 dirty.len(),
                 worklist.len(),
                 enumer.len(),
@@ -4729,7 +4850,10 @@ fn refresh_in_place_impl(
                 ops.len(),
                 dels,
                 index.overlay.entries(),
-                t_start.elapsed().as_micros()
+                t_ranges,
+                t_plan.elapsed().as_micros(),
+                t_start.elapsed().as_micros(),
+                current_refresh_interval_ms()
             );
         }
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5410,6 +5534,19 @@ fn is_pruned(path: &Path) -> bool {
     // 与搜索遍历共用同一套口径（含 macOS ~/Library 抖动目录），
     // 否则索引与遍历结果集会出现差异。
     path_is_system_root(path) || path_in_noise_dir(path)
+}
+
+/// 遍历回调里对**单个子项**的剪枝判定：只看最后一段名字。
+///
+/// 与 is_pruned 在「祖先链已判定不剪枝」时完全等价：枚举根在进遍历前都过了
+/// is_pruned，fastwalk 又只会 descend 到未被剪枝的目录，所以祖先不可能命中
+/// 系统大头目录/噪声目录。逐条判整条路径要遍历每个组件、每段再比几十个噪声名
+/// （热目录 8 万条时纯属重复开销，T1.1f 实测占单轮刷新一截）。
+fn is_pruned_entry(path: &Path) -> bool {
+    match path.file_name() {
+        Some(name) => path_in_noise_dir(Path::new(name)),
+        None => is_pruned(path),
+    }
 }
 
 /// 索引建库时 `include_hidden=false`：隐藏项不进索引。
@@ -6387,6 +6524,118 @@ fn overlay_prefix_bounds(added: &[(String, u64, u64, bool)], prefix: &str) -> (u
 
 // ---- T1.1b compaction：base + 覆盖层 → 新 base ----
 
+/// 路径是否在目录 `dir` 的子树里（`dir` 不带尾 /；目录自身不算）。
+fn is_under_dir(path: &str, dir: &str) -> bool {
+    path.len() > dir.len()
+        && path.starts_with(dir)
+        && path.as_bytes().get(dir.len()) == Some(&b'/')
+}
+
+/// 最内层「整棵复用」的祖先目录。`kept` 里不会有嵌套目录：被跳过的目录不再往下走，
+/// 所以一条路径的祖先里最多命中一个。
+fn innermost_kept_ancestor<'a>(path: &str, kept: &HashSet<&'a str>) -> Option<&'a str> {
+    let mut probe = path;
+    while let Some(pos) = probe.rfind('/') {
+        probe = &probe[..pos];
+        if let Some(k) = kept.get(probe) {
+            return Some(*k);
+        }
+    }
+    None
+}
+
+/// enumer 子树旧条目区间里，「路径落在某个被跳过目录之下」的连续区间。
+///
+/// 与逐个跳过目录做 prefix_bounds_raw 二分查找**等价**（那些目录的子项全集就是
+/// 这里的候选），但只扫一遍：候选按路径升序、跳过目录之间不嵌套 ⇒ 同一目录覆盖的
+/// 候选是连续的一段，游标单调前进即可。
+fn exempt_item_ranges_in(
+    blob: &str,
+    items: &[Item],
+    candidate_ranges: &[(usize, usize)],
+    kept: &HashSet<&str>,
+) -> Vec<(usize, usize)> {
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Option<(&str, usize, usize)> = None; // (owner, start, end)
+    for &(lo, hi) in candidate_ranges {
+        let hi = hi.min(items.len());
+        let lo = lo.min(hi);
+        for i in lo..hi {
+            let path = path_of(blob, &items[i]);
+            let owner: Option<&str> = match cur {
+                Some((k, _, _)) if is_under_dir(path, k) => Some(k),
+                _ => innermost_kept_ancestor(path, kept),
+            };
+            match (owner, cur) {
+                (Some(k), Some((ck, s, _))) if k == ck => cur = Some((k, s, i + 1)),
+                (Some(k), _) => {
+                    if let Some((_, s, e)) = cur.take() {
+                        out.push((s, e));
+                    }
+                    cur = Some((k, i, i + 1));
+                }
+                (None, Some(_)) => {
+                    if let Some((_, s, e)) = cur.take() {
+                        out.push((s, e));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    if let Some((_, s, e)) = cur {
+        out.push((s, e));
+    }
+    out
+}
+
+/// 目录表版本：候选是 enumer 子树里的旧目录记录。
+fn exempt_dir_ranges_in(
+    dir_blob: &str,
+    dirs: &[DirRec],
+    candidate_ranges: &[(usize, usize)],
+    kept: &HashSet<&str>,
+) -> Vec<(usize, usize)> {
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Option<(&str, usize, usize)> = None;
+    for &(lo, hi) in candidate_ranges {
+        let hi = hi.min(dirs.len());
+        let lo = lo.min(hi);
+        for i in lo..hi {
+            let path = dir_path_of(dir_blob, &dirs[i]);
+            let owner: Option<&str> = match cur {
+                Some((k, _, _)) if is_under_dir(path, k) => Some(k),
+                _ => innermost_kept_ancestor(path, kept),
+            };
+            match (owner, cur) {
+                (Some(k), Some((ck, s, _))) if k == ck => cur = Some((k, s, i + 1)),
+                (Some(k), _) => {
+                    if let Some((_, s, e)) = cur.take() {
+                        out.push((s, e));
+                    }
+                    cur = Some((k, i, i + 1));
+                }
+                (None, Some(_)) => {
+                    if let Some((_, s, e)) = cur.take() {
+                        out.push((s, e));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    if let Some((_, s, e)) = cur {
+        out.push((s, e));
+    }
+    out
+}
+
 /// 覆盖层里「落在被枚举子树、且没被跳过的子目录豁免」的 added 区间。
 /// 这些路径如果本轮枚举没再出现，就是被删/改名了，必须发 DEL。
 fn overlay_drop_ranges(
@@ -6425,6 +6674,11 @@ fn overlay_drop_ranges(
 /// 与 T1.1a 的 `delta_capture_plan` 的区别：后者只对照 base。base 在 delta 模式下
 /// 是冻结的，同一路径可能「上一轮 SET 过、这一轮又变回 base 的样子」——只对照 base
 /// 会漏掉「被覆盖层改过」的差异（甚至会把 DEL 过的路径永久埋在墓碑里）。
+///
+/// T1.1f（成本）：旧实现三段都对 fresh / base / 覆盖层逐条二分查找——热目录一轮
+/// ~8 万条 fresh + ~8 万条被丢弃旧条目，合计约 400 万次字符串比较（实测占单轮刷新
+/// ~55 ms）。这里改成**归并**：三份输入（被丢弃的 base 旧条目、被丢弃的覆盖层新增、
+/// fresh）都按路径升序，同步推进游标即可，比较次数降到 O(条目数)。语义与旧实现逐条等价。
 fn delta_capture_plan_effective(
     blob: &str,
     old_items: &[Item],
@@ -6435,19 +6689,38 @@ fn delta_capture_plan_effective(
 ) -> (Vec<DeltaOp>, usize) {
     let mut ops: Vec<DeltaOp> = Vec::new();
     let mut dels = 0usize;
-    let in_fresh = |path: &str| fresh.binary_search_by(|f| f.0.as_ref().cmp(path)).is_ok();
-
-    // 1) base 里被丢弃的旧条目：本轮枚举没再出现 ⇒ DEL
-    for &(lo, hi) in item_drop {
+    // 区间先归一：item_drop 只保证排序、可能重叠（调用方会把 worklist 目录自身的
+    // 单条区间也塞进来）；不归一的候选下标不再单调，归并游标就会跳回前面。
+    let item_drop = merge_ranges(item_drop.to_vec());
+    let overlay_drop = merge_ranges(overlay_drop.to_vec());
+    // 候选集 = 被丢弃区间里的 base 旧条目下标 / 覆盖层新增下标（都按路径升序）。
+    // 只存下标不拷路径：热目录 8 万条时 8 字节/条，可忽略。
+    let mut base_cand: Vec<usize> = Vec::new();
+    for &(lo, hi) in &item_drop {
         let hi = hi.min(old_items.len());
         let lo = lo.min(hi);
-        for item in &old_items[lo..hi] {
-            let path = path_of(blob, item);
-            if in_fresh(path) || overlay.removed.contains(path) {
-                continue;
+        base_cand.extend(lo..hi);
+    }
+    let mut over_cand: Vec<usize> = Vec::new();
+    for &(lo, hi) in &overlay_drop {
+        let hi = hi.min(overlay.added.len());
+        let lo = lo.min(hi);
+        over_cand.extend(lo..hi);
+    }
+
+    // 1) base 里被丢弃的旧条目：本轮枚举没再出现 ⇒ DEL
+    {
+        let mut fi = 0usize;
+        for &i in &base_cand {
+            let path = path_of(blob, &old_items[i]);
+            while fi < fresh.len() && fresh[fi].0.as_ref() < path {
+                fi += 1;
             }
-            // 覆盖层里同路径有更新后的值：DEL 交给下面的覆盖层区间，避免重复
-            if overlay.find(path).is_some() {
+            if fi < fresh.len() && fresh[fi].0.as_ref() == path {
+                continue; // 枚举到了：交给 (3) 比元数据
+            }
+            // 覆盖层里同路径有更新后的值：DEL 交给 (2)/(3)，避免重复
+            if overlay.removed.contains(path) || overlay.find(path).is_some() {
                 continue;
             }
             ops.push(DeltaOp::del(path));
@@ -6455,37 +6728,52 @@ fn delta_capture_plan_effective(
         }
     }
     // 2) 覆盖层里的新增项落在被枚举子树里、本轮却没出现 ⇒ DEL
-    for &(lo, hi) in overlay_drop {
-        for e in &overlay.added[lo..hi] {
-            if in_fresh(&e.0) {
+    {
+        let mut fi = 0usize;
+        for &i in &over_cand {
+            let p = overlay.added[i].0.as_str();
+            while fi < fresh.len() && fresh[fi].0.as_ref() < p {
+                fi += 1;
+            }
+            if fi < fresh.len() && fresh[fi].0.as_ref() == p {
                 continue;
             }
-            ops.push(DeltaOp::del(&e.0));
+            ops.push(DeltaOp::del(p));
             dels += 1;
         }
     }
     // 3) 本轮枚举结果：与**有效旧状态**（覆盖层优先）比较，变了才 SET
-    for (path, size, mtime) in fresh {
-        let is_dir = *size == dir_item_size();
-        let effective: Option<(u64, u64, bool)> = if let Some(e) = overlay.find(path) {
-            Some((e.1, e.2, e.3))
-        } else if overlay.removed.contains(path.as_ref()) {
-            None
-        } else {
-            match old_items.binary_search_by(|it| path_of(blob, it).cmp(path.as_ref())) {
-                Ok(i) => {
-                    let it = &old_items[i];
-                    Some((it.size, it.mtime, item_is_dir(it)))
-                }
-                Err(_) => None,
+    {
+        let (mut bi, mut oi) = (0usize, 0usize);
+        for (path, size, mtime) in fresh {
+            let p = path.as_ref();
+            while bi < base_cand.len() && path_of(blob, &old_items[base_cand[bi]]) < p {
+                bi += 1;
             }
-        };
-        let changed = match effective {
-            Some((s, m, d)) => s != *size || m != *mtime || d != is_dir,
-            None => true,
-        };
-        if changed {
-            ops.push(DeltaOp::set(path, *size, *mtime, is_dir));
+            while oi < over_cand.len() && overlay.added[over_cand[oi]].0.as_str() < p {
+                oi += 1;
+            }
+            let hit_over = oi < over_cand.len() && overlay.added[over_cand[oi]].0.as_str() == p;
+            let hit_base = bi < base_cand.len() && path_of(blob, &old_items[base_cand[bi]]) == p;
+            let is_dir = *size == dir_item_size();
+            let effective: Option<(u64, u64, bool)> = if hit_over {
+                let e = &overlay.added[over_cand[oi]];
+                Some((e.1, e.2, e.3))
+            } else if overlay.removed.contains(p) {
+                None
+            } else if hit_base {
+                let it = &old_items[base_cand[bi]];
+                Some((it.size, it.mtime, item_is_dir(it)))
+            } else {
+                None
+            };
+            let changed = match effective {
+                Some((s, m, d)) => s != *size || m != *mtime || d != is_dir,
+                None => true,
+            };
+            if changed {
+                ops.push(DeltaOp::set(p, *size, *mtime, is_dir));
+            }
         }
     }
     (ops, dels)
@@ -11274,6 +11562,489 @@ mod tests {
         assert_eq!(reader.delta_applied_bytes, 0);
         assert!(!delta_loaded());
         t11c_cleanup(&dir);
+    }
+
+    // ---------- T1.1f：自适应去抖窗口（纯函数，CPU 侧） ----------
+
+    /// 纯函数边界：空样本 → 0；偶数个取偏大一侧；奇数个取正中。
+    #[test]
+    fn t11f_median_boundaries() {
+        assert_eq!(median_usize(&[]), 0);
+        assert_eq!(median_usize(&[7]), 7);
+        assert_eq!(median_usize(&[9, 1]), 9, "偶数个取下标 len/2（偏大）");
+        assert_eq!(median_usize(&[5, 1, 3, 2, 4]), 3);
+    }
+
+    /// 安静（脏目录少）⇒ 基线窗口（默认 5 s），且基线可被参数覆盖。
+    #[test]
+    fn t11f_adaptive_window_quiet_keeps_base() {
+        assert_eq!(adaptive_refresh_interval_ms(&[], 5_000, 30_000), 5_000);
+        assert_eq!(adaptive_refresh_interval_ms(&[3, 5, 8, 12, 20], 5_000, 30_000), 5_000);
+        assert_eq!(adaptive_refresh_interval_ms(&[0, 0, 0, 0, 0], 1_000, 30_000), 1_000);
+    }
+
+    /// 阈值边界：中位数恰好 200 不放大；>200（201）才放大到 15 s。
+    #[test]
+    fn t11f_adaptive_window_threshold_is_strict() {
+        assert_eq!(adaptive_refresh_interval_ms(&[200, 200, 200, 200, 200], 5_000, 30_000), 5_000);
+        assert_eq!(adaptive_refresh_interval_ms(&[201, 201, 201, 0, 0], 5_000, 30_000), 15_000);
+    }
+
+    /// 脏目录多 ⇒ 放大到 15 s（而不是任意大）。
+    #[test]
+    fn t11f_adaptive_window_busy_expands_to_15s() {
+        assert_eq!(adaptive_refresh_interval_ms(&[900, 900, 900], 5_000, 30_000), 15_000);
+        assert_eq!(adaptive_refresh_interval_ms(&[300, 400, 500, 600, 700], 5_000, 30_000), 15_000);
+    }
+
+    /// 上限：max_ms 调小必须生效；默认上限 30 s；放大值固定 15 s 不会无限涨。
+    #[test]
+    fn t11f_adaptive_window_respects_cap() {
+        assert_eq!(adaptive_refresh_interval_ms(&[900; 5], 5_000, 10_000), 10_000);
+        assert_eq!(adaptive_refresh_interval_ms(&[900; 5], 5_000, 30_000), 15_000);
+        assert_eq!(adaptive_refresh_interval_ms(&[900; 5], 5_000, 600_000), 15_000);
+        assert!(
+            fast_refresh_max_interval_ms() >= 15_000,
+            "默认上限必须 ≥ 放大窗口，否则自适应永远不生效"
+        );
+    }
+
+    /// 滚动样本：失败轮不入样本；连续安静后中位数回落 ⇒ 窗口自动缩回 5 s。
+    #[test]
+    fn t11f_round_returns_to_base_after_quiet() {
+        let mut h: VecDeque<usize> = VecDeque::new();
+        for _ in 0..5 {
+            push_dirty_sample(&mut h, 900, true);
+        }
+        let busy_samples: Vec<usize> = h.iter().copied().collect();
+        assert_eq!(adaptive_refresh_interval_ms(&busy_samples, 5_000, 30_000), 15_000);
+        push_dirty_sample(&mut h, 900, false);
+        assert_eq!(h.len(), 5, "失败轮不得进入样本");
+        for _ in 0..4 {
+            push_dirty_sample(&mut h, 2, true);
+        }
+        let quiet_samples: Vec<usize> = h.iter().copied().collect();
+        assert_eq!(
+            adaptive_refresh_interval_ms(&quiet_samples, 5_000, 30_000),
+            5_000,
+            "机器安静后必须回落到基线窗口"
+        );
+    }
+
+    /// 上限环境变量：合法值生效；0 / 非数字回落默认 30 s。
+    #[test]
+    fn t11f_max_interval_env_parse() {
+        {
+            let _g = EnvGuard::set("RUST_SEEK_FAST_REFRESH_MAX_SECS", "7");
+            assert_eq!(fast_refresh_max_interval_ms(), 7_000);
+        }
+        {
+            let _g = EnvGuard::set("RUST_SEEK_FAST_REFRESH_MAX_SECS", "0");
+            assert_eq!(fast_refresh_max_interval_ms(), 30_000, "0 非法，回落默认");
+        }
+        {
+            let _g = EnvGuard::set("RUST_SEEK_FAST_REFRESH_MAX_SECS", "abc");
+            assert_eq!(fast_refresh_max_interval_ms(), 30_000);
+        }
+    }
+
+    /// 单段剪枝判定与整路径判定：最后一段是噪声目录必须剪；普通名字不剪。
+    #[test]
+    fn t11f_entry_prune_matches_full_path() {
+        for path in ["D:/w/src/main.rs", "D:/w/src", "D:/w/cache/temp", "D:/w/.git"] {
+            let p = Path::new(path);
+            assert_eq!(
+                is_pruned_entry(p),
+                is_pruned(p),
+                "祖先未剪枝时单段判定必须与整路径判定一致: {path}"
+            );
+        }
+        assert!(is_pruned_entry(Path::new("D:/w/node_modules")), "最后一段是噪声目录");
+        assert!(is_pruned_entry(Path::new("D:/w/sub/target")), "最后一段是 target");
+        assert!(!is_pruned_entry(Path::new("D:/w/src")), "普通目录不剪");
+        // 祖先被剪枝的路径不会进遍历（根先过滤 + 只 descend 未剪枝目录），
+        // 所以这里只要求「最后一段不是噪声名就不剪」。
+        assert!(!is_pruned_entry(Path::new("D:/w/node_modules/pkg/a.js")));
+    }
+
+    /// 豁免区间：归并实现必须与「逐个目录 prefix_bounds 二分查找」逐字节一致。
+    #[test]
+    fn t11f_exempt_ranges_match_prefix_bounds() {
+        let idx = synth(&[
+            "D:/w/a.txt",
+            "D:/w/sub/b.txt",
+            "D:/w/sub/deep/c.txt",
+            "D:/w/keep1/d.txt",
+            "D:/w/keep1/n/e.txt",
+            "D:/w/keep2/f.txt",
+            "D:/w/z.txt",
+        ]);
+        let blob = idx.blob().to_string();
+        let items = idx.items().to_vec();
+        let kept: HashSet<&str> = ["D:/w/sub", "D:/w/keep1", "D:/w/keep2"].into_iter().collect();
+        let enumer = merge_ranges(vec![prefix_bounds_raw(&blob, &items, &subtree_prefix("D:/w"))]);
+        let got = exempt_item_ranges_in(&blob, &items, &enumer, &kept);
+        let mut want: Vec<(usize, usize)> = Vec::new();
+        for k in ["D:/w/keep1", "D:/w/keep2", "D:/w/sub"] {
+            let (lo, hi) = prefix_bounds_raw(&blob, &items, &subtree_prefix(k));
+            if hi > lo {
+                want.push((lo, hi));
+            }
+        }
+        want.sort_unstable();
+        assert_eq!(got, want, "条目豁免区间必须与二分查找一致");
+
+        let dblob = idx.dir_blob().to_string();
+        let dirs = idx.dirs().to_vec();
+        let denum = merge_ranges(vec![dir_prefix_bounds_raw(&dblob, &dirs, &subtree_prefix("D:/w"))]);
+        let dgot = exempt_dir_ranges_in(&dblob, &dirs, &denum, &kept);
+        let mut dwant: Vec<(usize, usize)> = Vec::new();
+        for k in ["D:/w/keep1", "D:/w/keep2", "D:/w/sub"] {
+            let (lo, hi) = dir_prefix_bounds_raw(&dblob, &dirs, &subtree_prefix(k));
+            if hi > lo {
+                dwant.push((lo, hi));
+            }
+        }
+        dwant.sort_unstable();
+        assert_eq!(dgot, dwant, "目录豁免区间必须与二分查找一致");
+    }
+
+    /// 归并版净变化计算 == 旧「逐条二分查找」实现：新增/删除/改元数据/覆盖层优先。
+    #[test]
+    fn t11f_delta_plan_merge_matches_reference() {
+        // 旧实现（逐条二分查找）就地复刻，只为对拍；生产不再走这条路径。
+        fn reference(
+            blob: &str,
+            old_items: &[Item],
+            item_drop: &[(usize, usize)],
+            overlay_drop: &[(usize, usize)],
+            fresh: &[(Box<str>, u64, u64)],
+            overlay: &DeltaOverlay,
+        ) -> (Vec<DeltaOp>, usize) {
+            let mut ops: Vec<DeltaOp> = Vec::new();
+            let mut dels = 0usize;
+            let in_fresh = |path: &str| fresh.binary_search_by(|f| f.0.as_ref().cmp(path)).is_ok();
+            for &(lo, hi) in item_drop {
+                let hi = hi.min(old_items.len());
+                let lo = lo.min(hi);
+                for item in &old_items[lo..hi] {
+                    let path = path_of(blob, item);
+                    if in_fresh(path) || overlay.removed.contains(path) {
+                        continue;
+                    }
+                    if overlay.find(path).is_some() {
+                        continue;
+                    }
+                    ops.push(DeltaOp::del(path));
+                    dels += 1;
+                }
+            }
+            for &(lo, hi) in overlay_drop {
+                for e in &overlay.added[lo..hi] {
+                    if in_fresh(&e.0) {
+                        continue;
+                    }
+                    ops.push(DeltaOp::del(&e.0));
+                    dels += 1;
+                }
+            }
+            for (path, size, mtime) in fresh {
+                let is_dir = *size == dir_item_size();
+                let effective: Option<(u64, u64, bool)> = if let Some(e) = overlay.find(path) {
+                    Some((e.1, e.2, e.3))
+                } else if overlay.removed.contains(path.as_ref()) {
+                    None
+                } else {
+                    match old_items.binary_search_by(|it| path_of(blob, it).cmp(path.as_ref())) {
+                        Ok(i) => {
+                            let it = &old_items[i];
+                            Some((it.size, it.mtime, item_is_dir(it)))
+                        }
+                        Err(_) => None,
+                    }
+                };
+                let changed = match effective {
+                    Some((s, m, d)) => s != *size || m != *mtime || d != is_dir,
+                    None => true,
+                };
+                if changed {
+                    ops.push(DeltaOp::set(path, *size, *mtime, is_dir));
+                }
+            }
+            (ops, dels)
+        }
+
+        let idx = synth(&[
+            "D:/w/a.txt",
+            "D:/w/b.txt",
+            "D:/w/c.txt",
+            "D:/w/sub/d.txt",
+        ]);
+        let blob = idx.blob().to_string();
+        let items = idx.items().to_vec();
+        let (lo, hi) = prefix_bounds_raw(&blob, &items, "D:/w/");
+        let (slo, _shi) = prefix_bounds_raw(&blob, &items, "D:/w/sub/");
+        let overlay = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/w/b.txt", 7, 9, false),
+            DeltaOp::del("D:/w/c.txt"),
+            DeltaOp::set("D:/w/ghost.txt", 1, 1, false),
+        ]);
+        let (glo, ghi) = overlay_prefix_bounds(&overlay.added, "D:/w/");
+        let overlay_drop: Vec<(usize, usize)> = if ghi > glo { vec![(glo, ghi)] } else { vec![] };
+        let fresh: Vec<(Box<str>, u64, u64)> = vec![
+            ("D:/w/a.txt".into(), 0, 0),
+            ("D:/w/b.txt".into(), 7, 9),
+            ("D:/w/c.txt".into(), 0, 0),
+            ("D:/w/e.txt".into(), 3, 4),
+            ("D:/w/sub/d.txt".into(), 0, 0),
+        ];
+        let item_drop = vec![(lo, hi)];
+        let got = delta_capture_plan_effective(&blob, &items, &item_drop, &overlay_drop, &fresh, &overlay);
+        let want = reference(&blob, &items, &item_drop, &overlay_drop, &fresh, &overlay);
+        assert_eq!(got, want, "归并版必须与二分查找版逐条一致（含顺序）");
+        assert!(got.0.iter().any(|o| !o.set && o.path == "D:/w/ghost.txt"));
+        assert!(got.0.iter().any(|o| o.set && o.path == "D:/w/c.txt"));
+        assert!(
+            !got.0.iter().any(|o| !o.set && o.path == "D:/w/sub/d.txt"),
+            "被跳过的子树不得产生 DEL"
+        );
+        // 同一批变更拆成两段不重叠区间：结果必须逐条一致（区间只是分块）
+        let split = vec![(lo, slo), (slo, hi)];
+        let got2 = delta_capture_plan_effective(&blob, &items, &split, &overlay_drop, &fresh, &overlay);
+        let want2 = reference(&blob, &items, &split, &overlay_drop, &fresh, &overlay);
+        assert_eq!(got2, want2);
+    }
+
+    /// 重叠的丢弃区间：归一后每条旧条目只能 DEL 一次（旧实现会重复发）。
+    #[test]
+    fn t11f_delta_plan_overlapping_ranges_no_dup_dels() {
+        let idx = synth(&["D:/w/a.txt", "D:/w/b.txt", "D:/w/c.txt"]);
+        let blob = idx.blob().to_string();
+        let items = idx.items().to_vec();
+        let (lo, hi) = prefix_bounds_raw(&blob, &items, "D:/w/");
+        let mid = lo + 1;
+        let fresh: Vec<(Box<str>, u64, u64)> = Vec::new();
+        let (ops, dels) = delta_capture_plan_effective(
+            &blob,
+            &items,
+            &[(mid, hi), (lo, hi)],
+            &[],
+            &fresh,
+            &DeltaOverlay::default(),
+        );
+        assert_eq!(dels, 3, "重叠区间只能各删一次: {ops:?}");
+        assert_eq!(ops.len(), 3, "不得重复发 DEL: {ops:?}");
+        assert!(ops.iter().all(|o| !o.set));
+    }
+
+    /// 生产旧实现的复刻（逐条二分查找），只用于 T1.1f 的 A/B 对拍与性能探针。
+    fn t11f_reference_plan(
+        blob: &str,
+        old_items: &[Item],
+        item_drop: &[(usize, usize)],
+        overlay_drop: &[(usize, usize)],
+        fresh: &[(Box<str>, u64, u64)],
+        overlay: &DeltaOverlay,
+    ) -> (Vec<DeltaOp>, usize) {
+        let mut ops: Vec<DeltaOp> = Vec::new();
+        let mut dels = 0usize;
+        let in_fresh = |path: &str| fresh.binary_search_by(|f| f.0.as_ref().cmp(path)).is_ok();
+        for &(lo, hi) in item_drop {
+            let hi = hi.min(old_items.len());
+            let lo = lo.min(hi);
+            for item in &old_items[lo..hi] {
+                let path = path_of(blob, item);
+                if in_fresh(path) || overlay.removed.contains(path) {
+                    continue;
+                }
+                if overlay.find(path).is_some() {
+                    continue;
+                }
+                ops.push(DeltaOp::del(path));
+                dels += 1;
+            }
+        }
+        for &(lo, hi) in overlay_drop {
+            for e in &overlay.added[lo..hi] {
+                if in_fresh(&e.0) {
+                    continue;
+                }
+                ops.push(DeltaOp::del(&e.0));
+                dels += 1;
+            }
+        }
+        for (path, size, mtime) in fresh {
+            let is_dir = *size == dir_item_size();
+            let effective: Option<(u64, u64, bool)> = if let Some(e) = overlay.find(path) {
+                Some((e.1, e.2, e.3))
+            } else if overlay.removed.contains(path.as_ref()) {
+                None
+            } else {
+                match old_items.binary_search_by(|it| path_of(blob, it).cmp(path.as_ref())) {
+                    Ok(i) => {
+                        let it = &old_items[i];
+                        Some((it.size, it.mtime, item_is_dir(it)))
+                    }
+                    Err(_) => None,
+                }
+            };
+            let changed = match effective {
+                Some((s, m, d)) => s != *size || m != *mtime || d != is_dir,
+                None => true,
+            };
+            if changed {
+                ops.push(DeltaOp::set(path, *size, *mtime, is_dir));
+            }
+        }
+        (ops, dels)
+    }
+
+    /// T1.1f 性能探针（默认 ignore；release 才有代表性）。
+    ///
+    /// 运行：cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11f live_t11f_refresh_cost_probe -- --ignored --nocapture
+    ///
+    /// 模型对齐生产热目录：3.55M 条 base，其中一个热目录 6.5 万直接文件 + 1.5 万子目录
+    /// （子目录整棵跳过复用）；一轮刷新只枚举这个热目录（fresh ≈ 8 万条）。
+    /// 对比「豁免区间 + 净变化计划」两段的新旧实现（纯内存、无磁盘 I/O 干扰）。
+    #[test]
+    #[ignore]
+    fn live_t11f_refresh_cost_probe() {
+        const HOT_FILES: usize = 65_000;
+        const HOT_DIRS: usize = 15_000;
+        const BULK: usize = 3_550_000 - HOT_FILES - HOT_DIRS * 3;
+        let t_build = Instant::now();
+        let mut v: Vec<String> = Vec::with_capacity(BULK + HOT_FILES + HOT_DIRS * 3);
+        for i in 0..HOT_FILES {
+            v.push(format!("D:/hot/f{i:06}.tmp"));
+        }
+        for d in 0..HOT_DIRS {
+            for k in 0..2 {
+                v.push(format!("D:/hot/s{d:05}/{k}.dat"));
+            }
+        }
+        for i in 0..BULK {
+            v.push(format!("D:/bulk/d{:04}/f{i:07}.dat", i % 4096));
+        }
+        v.sort_unstable();
+        v.dedup();
+        let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+        let idx = synth(&refs);
+        println!(
+            "[t11f-probe] base entries={} build={} ms",
+            idx.items().len(),
+            t_build.elapsed().as_millis()
+        );
+
+        let blob = idx.blob().to_string();
+        let items = idx.items().to_vec();
+        let dblob = idx.dir_blob().to_string();
+        let dirs = idx.dirs().to_vec();
+
+        let enumer_sub = vec![prefix_bounds_raw(&blob, &items, "D:/hot/")];
+        let enumer_dir_sub = vec![dir_prefix_bounds_raw(&dblob, &dirs, "D:/hot/")];
+        let kept_dirs: Vec<&str> = {
+            let (dlo, dhi) = enumer_dir_sub[0];
+            dirs[dlo..dhi]
+                .iter()
+                .map(|r| dir_path_of(&dblob, r))
+                .filter(|p| !p["D:/hot/".len()..].contains('/'))
+                .collect()
+        };
+        let kept_set: HashSet<&str> = kept_dirs.iter().copied().collect();
+
+        let (lo, hi) = enumer_sub[0];
+        let mut fresh: Vec<(Box<str>, u64, u64)> = Vec::with_capacity(hi - lo);
+        for i in lo..hi {
+            let p = path_of(&blob, &items[i]);
+            if !p["D:/hot/".len()..].contains('/') {
+                fresh.push((p.into(), items[i].size, items[i].mtime));
+            }
+        }
+        fresh.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let ov_ops: Vec<DeltaOp> = (0..500)
+            .map(|i| DeltaOp::set(&format!("D:/hot/ov{i:04}.tmp"), i as u64, i as u64, false))
+            .collect();
+        let overlay = DeltaOverlay::from_ops(&ov_ops);
+        let (glo, ghi) = overlay_prefix_bounds(&overlay.added, "D:/hot/");
+        let overlay_drop = if ghi > glo { vec![(glo, ghi)] } else { vec![] };
+        println!(
+            "[t11f-probe] hot items={} fresh={} kept_dirs={} overlay={}",
+            hi - lo,
+            fresh.len(),
+            kept_set.len(),
+            overlay.added.len()
+        );
+
+        const ROUNDS: usize = 12;
+        let mut old_exempt = Vec::new();
+        let mut new_exempt = Vec::new();
+        let mut old_plan = Vec::new();
+        let mut new_plan = Vec::new();
+        for r in 0..ROUNDS {
+            // 旧：每个 kept 目录各两次二分查找
+            let t = Instant::now();
+            let ref_keep: Vec<(usize, usize)> = kept_dirs
+                .iter()
+                .map(|k| prefix_bounds_raw(&blob, &items, &subtree_prefix(k)))
+                .filter(|(l, h)| h > l)
+                .collect();
+            let dir_keep: Vec<(usize, usize)> = kept_dirs
+                .iter()
+                .map(|k| dir_prefix_bounds_raw(&dblob, &dirs, &subtree_prefix(k)))
+                .filter(|(l, h)| h > l)
+                .collect();
+            old_exempt.push(t.elapsed().as_micros() as u64);
+            let old_drop = subtract(&enumer_sub, &merge_ranges(ref_keep));
+            let _ = subtract(&enumer_dir_sub, &merge_ranges(dir_keep));
+            let t = Instant::now();
+            let (ops_old, _dels_old) =
+                t11f_reference_plan(&blob, &items, &old_drop, &overlay_drop, &fresh, &overlay);
+            old_plan.push(t.elapsed().as_micros() as u64);
+
+            // 新：一遍归并
+            let t = Instant::now();
+            let keep_new = exempt_item_ranges_in(&blob, &items, &enumer_sub, &kept_set);
+            let _ = exempt_dir_ranges_in(&dblob, &dirs, &enumer_dir_sub, &kept_set);
+            new_exempt.push(t.elapsed().as_micros() as u64);
+            let new_drop = subtract(&enumer_sub, &merge_ranges(keep_new));
+            let t = Instant::now();
+            let (ops_new, _dels_new) =
+                delta_capture_plan_effective(&blob, &items, &new_drop, &overlay_drop, &fresh, &overlay);
+            new_plan.push(t.elapsed().as_micros() as u64);
+
+            if r == 0 {
+                assert_eq!(old_drop, new_drop, "豁免区间必须与二分查找一致");
+                assert_eq!(ops_old, ops_new, "净变化计划必须与旧实现逐条一致");
+            }
+        }
+        fn med(mut v: Vec<u64>) -> u64 {
+            v.sort_unstable();
+            v[v.len() / 2]
+        }
+        fn p95(mut v: Vec<u64>) -> u64 {
+            v.sort_unstable();
+            v[(v.len() * 95).div_ceil(100) - 1]
+        }
+        let (oe, ne) = (med(old_exempt.clone()), med(new_exempt.clone()));
+        let (op, np) = (med(old_plan.clone()), med(new_plan.clone()));
+        println!(
+            "[t11f-probe] 豁免区间: old P50={} us  new P50={} us  (kept_dirs={})",
+            oe,
+            ne,
+            kept_dirs.len()
+        );
+        println!("[t11f-probe] 净变化计划: old P50={} us  new P50={} us", op, np);
+        println!(
+            "[t11f-probe] 两段合计: old P50={} us  new P50={} us  new P95={} us",
+            oe + op,
+            ne + np,
+            p95(new_exempt) + p95(new_plan)
+        );
+        println!(
+            "[t11f-probe] fresh={} items={} 等价性=通过",
+            fresh.len(),
+            items.len()
+        );
     }
 }
 
