@@ -74,7 +74,17 @@
 - 两处 `NEED_FULL_SCAN`（`refresh_with_mode` 与 `refresh_in_place` 的 hint 路径）都已改走展开逻辑。
 - 6 条单测覆盖：新增文件 / 删除文件 / 新增目录 / 删除目录 / 目录 mtime 变 / 剪枝目录跳过，全部通过；另有批量文件预算用例。
 
-### 5.2 端到端探针未能验证（如实记录，不是缺陷）
+### 5.2 端到端探针：**已通过**（部署新写者后复测，2026-11-30 14:1x）
+
+- 前置：新构建已部署到安装位（详见 [M4-progress.md](./M4-progress.md) §3.5），它成为唯一写者。
+- 探针：在 `F:\` 根创建 `_t13d_<rand>.txt`，用 `seek.exe --search <name> --roots F:/` 每 100 ms 轮询。
+- 结果：**create→hit = 729 ms**（目标 ≤ 2 s）；删除后 **183 ms** 消失；探针文件已清理。
+- 佐证：变更日志里出现 `F:/` 这一条（`contains_F_root: True`），说明写者走的是「盘根对账 + journal 追加」而不是置 `NEED_FULL_SCAN`。
+- 复跑脚本：`target/acceptance/probe-t13.ps1`。
+
+### 5.2b 早前一次「未命中」的原因（记录以免误判为缺陷）
+
+早前我用 `--plain` 参数轮询，而 `seek.exe` 没有该参数（解析失败 → 只打印用法），所以看起来「搜不到」；改用正确参数后 729 ms 命中。**不是 T1.3 的缺陷**。
 - 探针：在 `F:\` 根创建 `_t13_probe_<rand>.txt`，用新构建的 `seek.exe --search <name> --roots F:/` 轮询 2 s。
 - 结果：**未命中**（`create->hit=False`）；删除后 302 ms 内消失（`delete->gone=True`）。
 - 原因（已核实）：`seek.exe` 是**只读读者**（`RUST_SEEK_READONLY=1`），它看到的是**写者（已部署旧 GUI）发布的快照 + 写者 journal 回放**。旧写者仍按旧逻辑把盘根变更判成 `NEED_FULL_SCAN`、发布周期约 2 分钟，所以读者 2 s 内看不到新文件；删除能立刻看到是因为 journal 回放里没有该路径。
