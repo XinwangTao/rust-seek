@@ -1,4 +1,5 @@
-//! 命令行搜索入口（`--search` / `--grep` / `--drives`），ES.exe 风格。
+//! 命令行搜索入口（`--search` / `--grep` / `--drives` / `--stats` / `--telemetry`），
+//! ES.exe 风格。
 //!
 //! 与 GUI/MCP 共用同一套索引与搜索实现（[`crate::mcp::run_search_files`] /
 //! [`crate::mcp::run_search_text`]），所以**结果口径完全一致**：语法、exts、
@@ -21,6 +22,7 @@ pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP �
   seek --grep   <pattern> [选项]     按文件内容搜索（正则）
   seek --drives                      列出本地磁盘
   seek --stats [--json]              输出索引指标（只读快照；--json 单行 JSON）
+  seek --telemetry [--json]           采样整机状态（CPU/内存/电源/空闲/全屏；只读）
   seek --version | --help
 
 注意：默认按「正则」解释 pattern。`*.mp4` 这类通配符要加 --syntax（Everything 语法）
@@ -58,6 +60,7 @@ enum Mode {
     Grep,
     Drives,
     Stats,
+    Telemetry,
     Help,
     Version,
 }
@@ -97,6 +100,7 @@ pub fn run_if_requested() -> Option<i32> {
                 | "--grep"
                 | "--drives"
                 | "--stats"
+                | "--telemetry"
                 | "--help"
                 | "-h"
                 | "--version"
@@ -145,6 +149,17 @@ fn run(args: &[String]) -> i32 {
             match cli.format {
                 Format::Json => println!("{}", st.to_json()),
                 _ => println!("{}", st.to_lines()),
+            }
+            0
+        }
+        Mode::Telemetry => {
+            // 短命只读进程：不 try_load、不 ensure_ready，完全不碰索引。
+            // 用阻塞版采样（约 250 ms）才有真实 CPU 利用率：单次 sample() 没有上一次
+            // 基准，cpu_pct 必然为 0，输出就没法做机测对照。
+            let s = crate::telemetry::sample_over(250);
+            match cli.format {
+                Format::Json => println!("{}", s.to_json()),
+                _ => println!("{}", s.to_lines()),
             }
             0
         }
@@ -277,6 +292,7 @@ fn parse_args(args: &[String]) -> Option<Cli> {
             }
             "--drives" => cli.mode = Mode::Drives,
             "--stats" => cli.mode = Mode::Stats,
+            "--telemetry" => cli.mode = Mode::Telemetry,
             "--help" | "-h" => cli.mode = Mode::Help,
             "--version" | "-V" => cli.mode = Mode::Version,
             "--syntax" => cli.syntax = true,

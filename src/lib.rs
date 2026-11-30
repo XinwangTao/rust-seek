@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod ql;
 pub mod qos;
 pub mod searcher;
+pub mod telemetry;
 pub mod updater;
 #[allow(dead_code)]
 mod usn;
