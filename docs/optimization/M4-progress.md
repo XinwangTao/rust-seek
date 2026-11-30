@@ -151,9 +151,80 @@ decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 
 - 不记录「在文件夹中显示」（设计稿有，任务卡只要求打开动作，避免污染常用度）。
 - 「可见态带结果」P95 已测（见 §6.4，654 µs）；预览**带内容**的 P95 未测（原因见 §6.4）。
 
-## 8. 决策、边界与复现
+## 8. T4.4 拼音首字母 / 全拼 / 路径段缩写容错
 
-### 8.1 与设计稿数值的差异（按任务卡实现）
+### 8.1 交付
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 拼音表 | `src/fuzzy.rs`（新，内嵌） | GB2312 全部 **6763** 个汉字，按「音节 → 汉字」分组存成 `&'static str`（400 个音节，约 22 KB），`OnceLock<HashMap<char,&str>>` 首次使用时建表；**零第三方依赖**（不引 pypinyin，表由 pypinyin 0.55 离线生成，MIT） |
+| 首字母 | `fuzzy::pinyin_initials` | CJK 取首字母、ASCII/数字小写原样、其它字符原样；`项目文档.docx` → `xmwd.docx` |
+| 全拼 | `fuzzy::pinyin_full` | CJK 转无声明全拼（ü→v），表外汉字回退原字符；`项目文档.docx` → `xiangmuwendang.docx` |
+| 路径缩写 | `fuzzy::path_segment_abbrev_match` | 模式按 `/`（或 `\`）分段，每段必须是路径中某一段的**子序列**且保持先后；最后一段同时按去扩展名的文件名比对；`pj/rs` → `projects/rust-seek` |
+| 打分 | `fuzzy::fuzzy_score` | 首个命中的档位即分数（见 8.2），大小写不敏感，空模式/不命中返回 `None` |
+| 挂载 | `src/app.rs` | `#[path = "fuzzy.rs"] pub mod fuzzy;` —— 与 perf/preview/frecency 相同做法，**不改 lib.rs** |
+| 匹配计划 | `src/app.rs` | 新增 `FilePlan::Fuzzy { re, match_path, pattern }`：`FilePlanMatcher` 判定 = 字面量正则 **OR** `fuzzy_score`；`hit_to_result` 先走字面量（带命中区间/行内高亮），未命中再走 `search_filename_with`（ranges 留空） |
+| 启用条件 | `src/app.rs`（`fuzzy_active`） | `开关开启 && 文件名模式 && 纯文本（F 勾选） && !🔤 语法模式`；文本内容模式、正则模式、语法模式一律不启用 |
+| 排序 | `src/app.rs`（`sort_results`） | 容错查询时：**字面量命中（ranges 非空）> 容错分数（1000/800/600/500/400/200）> 用户排序键 > 路径**；非容错查询 `fuzzy_pattern = None`，排序与旧版一致（tie-break 为空操作） |
+| 开关 | `src/app.rs` | `Prefs.fuzzy_enabled`（`serde(default = "default_true")`，默认开），设置窗口「文件名容错」勾选项 + 状态提示 |
+
+### 8.2 分数档位（严格递减，单测锁定）
+
+| 分数 | 规则 | 例子（输入 → 目标） |
+|---|---|---|
+| 1000 | 字面量：输入就是完整文件名（含/不含扩展名） | `Cargo` → `Cargo.toml` |
+| 800 | 前缀：文件名（去扩展名）以输入开头 | `car` → `Cargo.toml` |
+| 600 | 拼音首字母包含 | `xmwd` → `项目文档.docx` |
+| 500 | 全拼包含 | `xiangmu` → `项目文档.docx` |
+| 400 | 路径段缩写（输入含 `/` 或 `\`） | `pj/rs` → `projects/rust-seek` |
+| 200 | 子序列（字符按顺序出现） | `src` → `source.rs` |
+| — | 不命中 | `qqqq` → `项目文档.docx` = `None` |
+
+说明：字面量子串（如 `文档` → `项目文档.docx`）由「字面量正则」直接判中并按 1000 参与排序；`fuzzy_score` 自己只在正则未命中时兜底，所以 1000 档留给「输入即文件名」这种最高置信情形。
+
+### 8.3 单测（24 条，`cargo test --lib fuzzy` 全绿）
+
+`fuzzy.rs` 19 条：首字母（项目文档→xmwd、中英混合、纯 ASCII 小写、标点/数字透传）、全拼（项目文档→xiangmuwendang、音节中段 hong⊂zhong、表外字符回退）、路径缩写（正例/多段/反例乱序/反例无此段/空模式/大小写与反斜杠）、`fuzzy_score` 六档优先级 + 档位严格递减 + 13 组用例表 + 大小写 + 空白 + 无扩展名目录 + 首字符预筛；`app.rs` 5 条（`fuzzy_gate_tests`）：启用条件互斥、拼音首字母/全拼命中、路径缩写正反例、**正则模式不启用**、**字面量带区间 / 拼音命中 ranges 为空**（排序分层依据）。
+
+### 8.4 命中用例表（单元级，`acceptance_table` 逐条断言）
+
+| # | 输入 | 目标文件名 / 路径 | 命中 | 分数 |
+|---|---|---|---|---|
+| 1 | `xmwd` | `项目文档.docx` | ✅ | 600 |
+| 2 | `zs` | `中搜助手.exe` | ✅ | 600 |
+| 3 | `gz` | `工作规则.md` | ✅ | 600 |
+| 4 | `xiangmu` | `项目文档.docx` | ✅ | 500 |
+| 5 | `gongzuo` | `工作规则.md` | ✅ | 500 |
+| 6 | `pj/rs` | `F:/projects/rust-seek` | ✅ | 400 |
+| 7 | `rs/src/app` | `F:/projects/rust-seek/src/app.rs` | ✅ | 400 |
+| 8 | `Cargo` | `Cargo.toml` | ✅ | 1000 |
+| 9 | `car` | `Cargo.toml` | ✅ | 800 |
+| 10 | `src` | `source.rs` | ✅ | 200 |
+| 11 | `qqqq` | `项目文档.docx` | ❌ | — |
+| 12 | `zz/qq` | `F:/projects/rust-seek` | ❌ | — |
+
+### 8.5 未做 / 限制
+
+- 拼音表内嵌在 `fuzzy.rs`（未单独建 `src/pinyin_table.rs`）：本切片可写范围只有 `src/fuzzy.rs` / `src/app.rs` / 本文件，故表与逻辑同文件；GB2312 全集（6763 字）已覆盖，GBK 扩展区（约 2 万字）未收录，表外汉字回退原字符。
+- 设计稿 M4-ux.md §2.3 写「明确不做全拼」，任务卡明确要求全拼（500 档），本切片**按任务卡**实现全拼。
+- 默认开启：文件名 + 纯文本模式下默认结果集会新增「拼音/缩写/子序列」兜底命中；它们按 8.2 的分数排在字面量命中之后（MAX_RESULTS 2000 截断不影响字面量优先）。关闭设置开关即回 v5.14 行为（`FilePlan::Regex` 分支不变）。
+- 未做「命中高亮范围与拼音一致」：拼音命中无连续区间，`ranges` 留空（结果行不着色），与语法查询现状一致。
+- 未做 GUI 手测（本切片只做单元级证据）；release 构建通过。
+- 性能：容错计划让索引查询放弃「字面量连续扫描」快路径（返回的命中集合必须含拼音项，不能只信字面量），改为逐条 `matches`；为此 `fuzzy_score` 加了「首字符必要预筛」+ `Cow` 归一化（已是小写/无反斜杠时零分配），非命中条目通常几十 ns 内返回。未在 250 万条目上做独立压测（会写真实缓存目录，任务卡禁止），如实标注。
+- 不 commit（按任务卡）。
+
+### 8.6 验证命令与结果
+
+    cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t44-dev
+    # test result: ok. 263 passed; 0 failed; 16 ignored（含并行切片的用例）
+    cargo test --lib fuzzy --target-dir F:/projects/rust-seek/target/verify-t44-dev
+    # test result: ok. 24 passed; 0 failed
+    cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t44
+    # Finished `release` profile
+
+## 9. 决策、边界与复现
+
+### 9.1 与设计稿数值的差异（按任务卡实现）
 
 | 项 | M4-ux.md 设计稿 | 本切片（任务卡） |
 |---|---|---|
@@ -166,7 +237,7 @@ decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 
 | 默认排序 | 新增 Relevance 为默认 | **默认不变**，Frecency 为可选「常用」 |
 | 计分 | 每次打开累加分、clamp 10000 | **opens 计数式**：2.0*min(opens,20)+1.0*decay（任务卡公式） |
 
-### 8.2 隔离验收环境（复现）
+### 9.2 隔离验收环境（复现）
 
 隔离实例（绝不碰用户实例 / 真实缓存）：
 
@@ -180,7 +251,7 @@ decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 
 
 脚本放在仓库外 `F:/cache/temp/run-t42-acceptance.ps1`（避免越过本切片写范围）：ShowWindow+SetForegroundWindow → WM_MOUSEMOVE 驱动帧 → 读 frames-t42.json 的 p50/p95 → `Stop-Process -Id <自建 PID>`。截图：`target/acceptance/t42-*.png`。
 
-### 8.3 命令
+### 9.3 命令
 
     cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t42-dev
     cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t42

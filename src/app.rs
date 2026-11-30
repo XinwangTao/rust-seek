@@ -27,6 +27,10 @@ pub mod perf;
 pub mod preview;
 #[path = "frecency.rs"]
 pub mod frecency;
+// T4.4 新增模块：中文拼音首字母 / 全拼 / 路径段缩写容错。同样用 #[path] 挂到 app 下，
+// 避免改 lib.rs；只在「文件名 + 纯文本（F 勾选）+ 开关开启」时参与匹配。
+#[path = "fuzzy.rs"]
+pub mod fuzzy;
 
 enum SearchMsg {
     Result(SearchResult),
@@ -124,6 +128,14 @@ enum SortKey {
 enum FilePlan {
     Regex { re: Regex, match_path: bool },
     Syntax(crate::ql::Query),
+    /// 文件名模式 + 纯文本（F 勾选）+ 容错开关开启（T4.4）：
+    /// 先按字面量正则判定（保持既有快路径与命中高亮），未命中再按
+    /// 拼音首字母 / 全拼 / 路径段缩写 / 子序列兜底。
+    Fuzzy {
+        re: Regex,
+        match_path: bool,
+        pattern: String,
+    },
 }
 
 /// 把匹配计划包装成 `index::ItemMatcher`：索引扫描与日志回放共用同一份判定。
@@ -136,6 +148,10 @@ impl crate::index::ItemMatcher for FilePlanMatcher<'_> {
                 re.is_match(if *match_path { path } else { name })
             }
             FilePlan::Syntax(q) => q.matches(name, path),
+            FilePlan::Fuzzy { re, match_path, pattern } => {
+                let target = if *match_path { path } else { name };
+                re.is_match(target) || fuzzy::fuzzy_score(pattern, name, path).is_some()
+            }
         }
     }
     fn fast_literal(&self) -> Option<&Regex> {
@@ -164,6 +180,21 @@ fn hit_to_result(
                 Some((size, modified))
             })
         }
+        // 字面量正则优先：命中时保留命中区间（行内高亮）；没命中才用容错分数兜底，
+        // 此时 ranges 为空 —— 排序阶段据此区分「字面量命中」与「拼音/缩写命中」。
+        FilePlan::Fuzzy { re, match_path, pattern } => search_filename_meta_path(
+            path,
+            re,
+            *match_path,
+            || Some((size, modified)),
+        )
+        .or_else(|| {
+            search_filename_with(
+                path,
+                |name, full| fuzzy::fuzzy_score(pattern, name, full).is_some(),
+                || Some((size, modified)),
+            )
+        }),
     }
 }
 
@@ -178,6 +209,19 @@ impl SortKey {
         }
     }
     const ALL: [SortKey; 4] = [SortKey::Path, SortKey::Modified, SortKey::Size, SortKey::Frecency];
+}
+
+/// 容错（拼音/路径缩写）是否对本次查询生效（T4.4）。
+///
+/// 判定表（自上而下，互斥）：Everything 语法模式 / 正则模式 / 文本内容模式 一律不启用；
+/// 只有「文件名模式 + 纯文本（F 勾选）+ 设置开关开启」三者同时成立才启用。
+fn fuzzy_active(
+    mode: SearchMode,
+    fixed_string: bool,
+    syntax_enabled: bool,
+    fuzzy_enabled: bool,
+) -> bool {
+    fuzzy_enabled && matches!(mode, SearchMode::Filename) && fixed_string && !syntax_enabled
 }
 
 /// 搜索范围
@@ -305,6 +349,9 @@ struct Prefs {
     /// 记录打开过的文件（Frecency「常用」排序的数据来源）；默认开、可一键关闭/清空
     #[serde(default = "default_true")]
     frecency_enabled: bool,
+    /// 拼音首字母 / 全拼 / 路径段缩写容错（仅文件名模式 + 纯文本 F 勾选时生效）
+    #[serde(default = "default_true")]
+    fuzzy_enabled: bool,
 }
 
 impl Prefs {
@@ -479,6 +526,11 @@ pub struct App {
     frecency_path: Option<std::path::PathBuf>,
     frecency_dirty: bool,
     frecency_save_at: Option<Instant>,
+    // —— T4.4 拼音/路径缩写容错 ——
+    /// 容错开关（设置面板；默认开、可关闭，关闭后与 v5.14 行为一致）
+    fuzzy_enabled: bool,
+    /// 当前查询的容错模式（None = 本轮不启用；Some(pattern) = 按它算容错分数参与排序）
+    fuzzy_pattern: Option<String>,
 }
 
 impl App {
@@ -487,6 +539,7 @@ impl App {
         let prefs_sort_key = prefs.sort_key;
         let prefs_sort_asc = prefs.sort_asc;
         let frecency_enabled = prefs.frecency_enabled;
+        let fuzzy_enabled = prefs.fuzzy_enabled;
         let prefs_syntax = prefs.syntax;
         let prefs_ext = prefs.ext_filter.clone();
         let cwd = if prefs.last_path.is_empty() {
@@ -646,6 +699,8 @@ impl App {
             frecency_path,
             frecency_dirty: false,
             frecency_save_at: None,
+            fuzzy_enabled,
+            fuzzy_pattern: None,
         }
         .with_active_preset()
     }
@@ -678,9 +733,35 @@ impl App {
     /// `sort_asc` 变成 Option<bool> 的显式方向。
     fn sort_results(&mut self) {
         let asc = self.sort_asc.unwrap_or(self.sort == SortKey::Path);
+        // T4.4：容错搜索（拼音首字母 / 全拼 / 路径缩写）时，按「字面量命中 > 容错分数」
+        // 排前面。分数表只算一次，比较器里 O(1) 查；非容错搜索时 ranks 为 None，
+        // 排序行为与旧版逐字节一致。
+        let ranks: Option<std::collections::HashMap<String, i32>> =
+            self.fuzzy_pattern.as_ref().map(|pat| {
+                self.results
+                    .iter()
+                    .map(|r| {
+                        // 字面量正则命中带命中区间；拼音/缩写兜底命中的 ranges 为空，
+                        // 二者在排序里必须严格分层（字面量永远优先）。
+                        let literal = r.matches.iter().any(|m| !m.ranges.is_empty());
+                        let name = r.matches.first().map(|m| m.line.as_str()).unwrap_or("");
+                        let score = if literal {
+                            fuzzy::SCORE_LITERAL
+                        } else {
+                            fuzzy::fuzzy_score(pat, name, &r.path).unwrap_or(0)
+                        };
+                        (r.path.clone(), score)
+                    })
+                    .collect()
+            });
+        let rank = |p: &str| -> i32 {
+            ranks.as_ref().and_then(|m| m.get(p).copied()).unwrap_or(0)
+        };
         match self.sort {
             SortKey::Path => self.results.sort_unstable_by(|a, b| {
-                if asc { a.path.cmp(&b.path) } else { b.path.cmp(&a.path) }
+                rank(&b.path)
+                    .cmp(&rank(&a.path))
+                    .then_with(|| if asc { a.path.cmp(&b.path) } else { b.path.cmp(&a.path) })
             }),
             SortKey::Modified => self.results.sort_unstable_by(|a, b| {
                 let primary = if asc {
@@ -688,7 +769,9 @@ impl App {
                 } else {
                     b.modified.cmp(&a.modified)
                 };
-                primary.then_with(|| a.path.cmp(&b.path))
+                primary
+                    .then_with(|| rank(&b.path).cmp(&rank(&a.path)))
+                    .then_with(|| a.path.cmp(&b.path))
             }),
             SortKey::Size => self.results.sort_unstable_by(|a, b| {
                 let primary = if asc {
@@ -696,20 +779,23 @@ impl App {
                 } else {
                     b.file_size.cmp(&a.file_size)
                 };
-                primary.then_with(|| a.path.cmp(&b.path))
+                primary
+                    .then_with(|| rank(&b.path).cmp(&rank(&a.path)))
+                    .then_with(|| a.path.cmp(&b.path))
             }),
             SortKey::Frecency => {
                 // 先算一次分数表（避免比较器里反复查表 O(n log n) 次查找）。
-                // pinned 永远排最前；同组内按分数（默认降序，点箭头变升序）；最后路径兜底。
+                // pinned 永远排最前；同组内按分数（默认降序，点箭头变升序）；
+                // 再按 T4.4 容错分数；最后路径兜底。
                 let now = frecency::now_unix();
-                let ranks: std::collections::HashMap<String, (bool, f64)> = self
+                let fre_ranks: std::collections::HashMap<String, (bool, f64)> = self
                     .results
                     .iter()
                     .map(|r| (r.path.clone(), self.frecency.rank_key(&r.path, now)))
                     .collect();
                 self.results.sort_unstable_by(|a, b| {
-                    let (pa, sa) = ranks.get(&a.path).copied().unwrap_or((false, 0.0));
-                    let (pb, sb) = ranks.get(&b.path).copied().unwrap_or((false, 0.0));
+                    let (pa, sa) = fre_ranks.get(&a.path).copied().unwrap_or((false, 0.0));
+                    let (pb, sb) = fre_ranks.get(&b.path).copied().unwrap_or((false, 0.0));
                     pb.cmp(&pa)
                         .then_with(|| {
                             if asc {
@@ -718,6 +804,7 @@ impl App {
                                 sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
                             }
                         })
+                        .then_with(|| rank(&b.path).cmp(&rank(&a.path)))
                         .then_with(|| a.path.cmp(&b.path))
                 });
             }
@@ -1322,6 +1409,15 @@ impl App {
 
         // —— 匹配计划：正则（老路径）或 Everything 风格语法查询 ——
         let syntax_on = self.syntax_enabled && self.mode == SearchMode::Filename;
+        // T4.4：容错只在「文件名 + 纯文本（F 勾选）」下启用；语法模式/正则模式/文本模式
+        // 一律不走，保证既有语义与命中集合不变。fuzzy_pattern 供排序阶段算容错分数。
+        let fuzzy_on = fuzzy_active(
+            self.mode,
+            self.fixed_string,
+            self.syntax_enabled,
+            self.fuzzy_enabled,
+        );
+        self.fuzzy_pattern = fuzzy_on.then(|| self.pattern.clone());
         let plan = if syntax_on {
             // Everything 语法：空格=AND、| =OR、! 前缀=NOT、引号短语、* ? 通配符
             let q = match crate::ql::Query::parse(&self.pattern, !self.ignore_case) {
@@ -1369,9 +1465,16 @@ impl App {
             };
             // 粘的是路径片段（含 / 或 \）时按完整路径匹配，否则只看文件名。
             // 正则模式下反斜杠是转义符，不能当路径分隔符（见 searcher::looks_like_path）。
-            FilePlan::Regex {
-                re,
-                match_path: looks_like_path(&self.pattern, !self.fixed_string),
+            let match_path = looks_like_path(&self.pattern, !self.fixed_string);
+            if fuzzy_on {
+                // 字面量正则仍然先跑（索引快路径 + 行内高亮），没命中才用容错兜底
+                FilePlan::Fuzzy {
+                    re,
+                    match_path,
+                    pattern: self.pattern.clone(),
+                }
+            } else {
+                FilePlan::Regex { re, match_path }
             }
         };
 
@@ -1566,7 +1669,8 @@ impl App {
             // 文本内容搜索走正则（语法模式只作用于文件名）
             let text_re: Option<&Regex> = match &plan {
                 FilePlan::Regex { re, .. } => Some(re),
-                FilePlan::Syntax(_) => None,
+                // 语法 / 容错计划只作用于文件名，文本内容模式不会走到这两支
+                FilePlan::Syntax(_) | FilePlan::Fuzzy { .. } => None,
             };
             let seen_walk = seen.clone();
             let visited = fastwalk::walk(&walk_roots, &opts, &cancelled, |path, info| {
@@ -3136,6 +3240,32 @@ impl App {
                         .small(),
                 );
 
+                ui.separator();
+                // T4.4：拼音首字母 / 全拼 / 路径段缩写容错（仅文件名 + 纯文本生效）
+                ui.label(RichText::new("文件名容错").strong().small());
+                let mut fuzzy_on = self.fuzzy_enabled;
+                if ui
+                    .checkbox(&mut fuzzy_on, "拼音/缩写容错（xmwd → 项目文档、xiangmu、proj/rs）")
+                    .on_hover_text(
+                        "仅「文件名」+「F 纯文本」模式生效；正则与查询语法（🔤）模式不受影响",
+                    )
+                    .changed()
+                {
+                    self.fuzzy_enabled = fuzzy_on;
+                    self.prefs.fuzzy_enabled = fuzzy_on;
+                    self.save_prefs();
+                    self.status = if fuzzy_on {
+                        "已开启拼音/缩写容错".to_string()
+                    } else {
+                        "已关闭拼音/缩写容错（回到字面量匹配）".to_string()
+                    };
+                }
+                ui.label(
+                    RichText::new("拼音首字母、全拼、路径段缩写、子序列；关闭后与旧版匹配一致。")
+                        .weak()
+                        .small(),
+                );
+
                 ui.add_space(4.0);
                 ui.label(RichText::new(
                     "关闭窗口 = 隐藏到托盘；完全退出请用托盘图标右键 → 退出。")
@@ -3496,6 +3626,86 @@ mod explorer_reveal_tests {
         let s = super::json_string("中文 \"x\" \\ y");
         let back: String = serde_json::from_str(&s).expect("合法 JSON");
         assert_eq!(back, "中文 \"x\" \\ y");
+    }
+}
+
+/// T4.4 容错（拼音/路径缩写）的启用条件与组合 matcher 单测。
+///
+/// 这些用例直接跑 `FilePlanMatcher` / `hit_to_result`（GUI 搜索线程与索引扫描共用
+/// 同一份判定），不需要驱动窗口，覆盖 brief 要求的「关闭开关不生效」「正则模式不启用」。
+#[cfg(test)]
+mod fuzzy_gate_tests {
+    use super::*;
+    use crate::index::ItemMatcher;
+
+    fn fuzzy_plan(pattern: &str, match_path: bool) -> super::FilePlan {
+        super::FilePlan::Fuzzy {
+            re: RegexBuilder::new(&regex::escape(pattern))
+                .case_insensitive(true)
+                .build()
+                .expect("escaped literal regex"),
+            match_path,
+            pattern: pattern.to_string(),
+        }
+    }
+
+    #[test]
+    fn gate_requires_filename_pure_text_and_switch() {
+        assert!(super::fuzzy_active(SearchMode::Filename, true, false, true));
+        // 关闭开关：回到字面量匹配
+        assert!(!super::fuzzy_active(SearchMode::Filename, true, false, false));
+        // 正则模式（F 未勾）：不启用
+        assert!(!super::fuzzy_active(SearchMode::Filename, false, false, true));
+        // 文本内容模式：不启用
+        assert!(!super::fuzzy_active(SearchMode::Text, true, false, true));
+        // Everything 语法模式（🔤）：不启用
+        assert!(!super::fuzzy_active(SearchMode::Filename, true, true, true));
+    }
+
+    #[test]
+    fn fuzzy_plan_matches_pinyin_initials_and_full_pinyin() {
+        let p = fuzzy_plan("xmwd", false);
+        assert!(FilePlanMatcher(&p).matches("项目文档.docx", "F:/a/项目文档.docx"));
+        let p = fuzzy_plan("xiangmu", false);
+        assert!(FilePlanMatcher(&p).matches("项目文档.docx", "F:/a/项目文档.docx"));
+        let p = fuzzy_plan("qqqq", false);
+        assert!(!FilePlanMatcher(&p).matches("项目文档.docx", "F:/a/项目文档.docx"));
+    }
+
+    #[test]
+    fn fuzzy_plan_matches_path_abbrev() {
+        let p = fuzzy_plan("proj/rs", true);
+        assert!(FilePlanMatcher(&p).matches("rust-seek", "F:/projects/rust-seek"));
+        let p = fuzzy_plan("zz/qq", true);
+        assert!(!FilePlanMatcher(&p).matches("rust-seek", "F:/projects/rust-seek"));
+    }
+
+    #[test]
+    fn regex_plan_does_not_enable_fuzzy() {
+        // F 未勾（正则模式）时同一个关键词不得命中拼音兜底
+        let re = RegexBuilder::new(&regex::escape("xmwd"))
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let p = super::FilePlan::Regex {
+            re,
+            match_path: false,
+        };
+        assert!(!FilePlanMatcher(&p).matches("项目文档.docx", "F:/a/项目文档.docx"));
+    }
+
+    #[test]
+    fn fuzzy_hit_ranges_empty_but_literal_hit_has_ranges() {
+        // 排序阶段靠 ranges 是否为空区分「字面量命中」与「拼音兜底命中」：
+        // 字面量必须带区间（行内高亮 + 最高优先级），拼音命中留空。
+        let p = fuzzy_plan("xmwd", false);
+        let r = super::hit_to_result(&p, std::path::Path::new("F:/a/项目文档.docx"), 0, None)
+            .expect("拼音首字母应命中");
+        assert!(r.matches[0].ranges.is_empty());
+        let p = fuzzy_plan("项目", false);
+        let r = super::hit_to_result(&p, std::path::Path::new("F:/a/项目文档.docx"), 0, None)
+            .expect("字面量应命中");
+        assert!(!r.matches[0].ranges.is_empty());
     }
 }
 
