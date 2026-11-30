@@ -98,26 +98,50 @@ fn clear_dirty_pending() {
     }
 }
 
-/// `marker` 时间戳是否晚于快照建立时刻（纯函数，便于单测）。
-/// 标记内容允许是 `<unix>` 或 `<unix> <pid>`（后者便于排障）。
-fn dirty_marker_newer_than(marker_text: &str, built_unix: u64) -> bool {
-    let marker = marker_text
+/// 标记内容里的 unix 秒（允许 `<unix>` 或 `<unix> <pid>`，后者便于排障）。
+fn marker_unix(marker_text: &str) -> u64 {
+    marker_text
         .split_whitespace()
         .next()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// `marker` 时间戳是否晚于快照建立时刻（纯函数，便于单测）。
+fn dirty_marker_newer_than(marker_text: &str, built_unix: u64) -> bool {
+    let marker = marker_unix(marker_text);
     marker > 0 && marker > built_unix
 }
 
-/// 当前缓存快照之后是否还有写者已应用、但还没发布出去的变更。
+/// delta 是否已经收进「marker 时刻及其后」的变更（纯函数，便于单测）。
+///
+/// delta 的 mtime 落在 marker 同一秒或更晚 ⇒ 写者在标记之后至少成功追加过一段，
+/// 这批「未发布变更」已经由 delta 权威记录，读者通过覆盖层就能看到，
+/// 不该再据此回放 journal 或退回整盘遍历（T1.1c 的零命中劣化根因之一）。
+fn delta_covers_marker(delta_mtime_nanos: u64, marker_unix: u64) -> bool {
+    delta_mtime_nanos > 0 && delta_mtime_nanos / 1_000_000_000 >= marker_unix
+}
+
+/// 纯判定：标记描述的「未发布变更」是否真的还没被 delta 收进去（单测用）。
+fn dirty_marker_needs_replay(marker_text: &str, built_unix: u64, delta_mtime_nanos: u64) -> bool {
+    if !dirty_marker_newer_than(marker_text, built_unix) {
+        return false;
+    }
+    // T1.1c：标记之后的变更已进 delta ⇒ 不再是「未发布」，别驱动零命中回放/整盘遍历。
+    !delta_covers_marker(delta_mtime_nanos, marker_unix(marker_text))
+}
+
+/// 当前缓存快照之后是否还有写者已应用、但**既没进 delta 也没发布**的变更。
 fn dirty_after_snapshot() -> bool {
     let Some(path) = dirty_marker_path() else { return false };
     let Ok(text) = std::fs::read_to_string(&path) else { return false };
-    let built = {
+    let (built, delta_mtime) = {
         let guard = lock();
-        guard.as_ref().map_or(0, |ix| ix.built_unix)
+        guard
+            .as_ref()
+            .map_or((0, 0), |ix| (ix.built_unix, ix.delta_mtime_nanos))
     };
-    dirty_marker_newer_than(&text, built)
+    dirty_marker_needs_replay(&text, built, delta_mtime)
 }
 
 /// 把偏移补到 8 字节对齐：条目/目录块要能直接当 `&[Item]` 用，起点必须对齐。
@@ -246,6 +270,21 @@ struct Index {
     /// T1.1a：发布增量段（`index-v1.delta`）在 base 快照之上的覆盖层。
     /// 空 ⇒ 没有可用 delta，查询完全按 base 作答（与引入 delta 前行为一致）。
     overlay: DeltaOverlay,
+    /// T1.1c：覆盖层已应用到的 delta 文件字节数（永远停在段边界）。0 = 未应用。
+    ///
+    /// 读者进程每次 delta 追加后只需读 `[delta_applied_bytes..len]` 的新增段，
+    /// 不必把整个历史 delta（实测涨到 9 MB / 552 段）重放一遍。
+    delta_applied_bytes: u64,
+    /// T1.1c：已应用的 delta 段数（增量 attach 累加；全量重载/compaction 归零）。
+    delta_segments: usize,
+    /// T1.1c：delta 相对当前 base 的状态（Absent/Loaded/Stale/Degraded）。
+    delta_state: DeltaState,
+    /// T1.1c：delta 文件 mtime（unix 纳秒，0 = 无）。`delta_fresh` 与
+    /// 「未发布变更是否已被 delta 收进去」的判定都用它。
+    delta_mtime_nanos: u64,
+    /// T1.1c：最后一个已应用段的 seq。增量接管前校验「新段 seq == 上次 + 1」，
+    /// 否则说明 delta 文件被删后重建过，前缀不可信，必须退回全量解析。
+    delta_last_seq: u64,
     /// 查询用的新鲜度戳：有 delta 时取 delta 文件 mtime，否则 = `built_unix`。
     /// `built_unix` 仍是 base 快照时间（写者刷新会推进它，delta 不会），
     /// 直接拿它算年龄会让「base + 新鲜 delta」被误判成陈旧快照。
@@ -1135,6 +1174,16 @@ pub fn suspicious_miss(hits: usize, age_ms: u128, complete: bool) -> bool {
     // 它已经把该发布的都发布了；写者一停，reader_mode() 立刻变 false，
     // 本进程会转成写者自己刷，不再走这里。
     if reader_mode() {
+        // T1.1c：写者还在维护 + delta 可用 + 没有「还没进 delta」的未发布变更
+        // ⇒ 快照 + 覆盖层就是当前视图。delta 模式下 base 是冻结的，age 可以很大
+        //（>3 分钟也正常），不能用 age 判陈旧 —— 否则空闲时每次零命中都会退回整盘遍历。
+        //
+        // 必须同时要求写者心跳新鲜：RUST_SEEK_READONLY 的读者在 GUI 退出后仍然
+        // 自认 reader_mode（短命 CLI 不允许接管写者），此时旧 delta 绝不能被当成
+        // 「当前视图」——写者死后新建的文件会变成静默假阴性。
+        if integration::gui_alive() && delta_loaded() && !dirty_after_snapshot() {
+            return false;
+        }
         // 写者活着 ≠ 缓存是新的：写者定时发布有 120s 下限，缓存年龄天然可以到 2 分钟。
         // 所以用「远超正常发布周期」的阈值（3 分钟）来判断「写者名存实亡」：
         // 维护线程卡死 / 落盘一直失败 / 写者刚从读者接管。此时零命中不能再当真。
@@ -1432,8 +1481,12 @@ fn delta_stamp() -> (u64, u64) {
     }
 }
 
-/// 把 base 同目录的 delta 覆盖层挂到刚载入的索引上（只读读者用）。
-/// base 换代 / delta 缺失 / 损坏都安全地退化成「按 base 作答」。
+/// 把 base 同目录的 delta 覆盖层挂到索引上（只读读者用）。
+///
+/// T1.1c：同一进程内 delta 追加后**只读新增字节**、逐段叠加到现有覆盖层，
+/// 不再每次把全部历史段重放一遍（实测 delta 涨到 9 MB / 552 段时这是首查主要成本）。
+/// 只有「首次挂载 / base 换代 / 文件变短或重写 / 结构损坏 / 段 seq 不连续」才走全量解析；
+/// 全量解析失败（损坏/换代）安全退化成「按 base 作答」，绝不 panic、绝不丢 base 结果。
 fn attach_delta_overlay(ix: &mut Index, base_path: &Path) {
     let base_tag = std::fs::metadata(base_path).ok().map_or(0, |md| {
         let mtime = md
@@ -1445,12 +1498,75 @@ fn attach_delta_overlay(ix: &mut Index, base_path: &Path) {
         base_tag_of(md.len(), mtime)
     });
     let dpath = delta_path_for(base_path);
-    let load = load_delta_overlay(&dpath, ix.built_unix, base_tag);
+    let base_unix = ix.built_unix;
+
+    let Ok(md) = std::fs::metadata(&dpath) else {
+        clear_delta_attachment(ix);
+        return;
+    };
+    let file_len = md.len();
+    let mtime_nanos = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    if !md.is_file() || file_len == 0 {
+        clear_delta_attachment(ix);
+        return;
+    }
+    // 写者刚建文件 / 首段头只写了一半：按「还没有 delta」处理，别误报 Degraded。
+    if file_len < DELTA_HDR as u64 && ix.delta_applied_bytes == 0 {
+        if ix.delta_state != DeltaState::Absent {
+            clear_delta_attachment(ix);
+        }
+        return;
+    }
+
+    // A. 增量：同一份 delta 文件在继续追加 ⇒ 只读 [applied..len] 这段。
+    if ix.delta_state == DeltaState::Loaded
+        && ix.delta_applied_bytes > 0
+        && ix.delta_applied_bytes <= file_len
+        && mtime_nanos >= ix.delta_mtime_nanos
+    {
+        if file_len == ix.delta_applied_bytes && mtime_nanos == ix.delta_mtime_nanos {
+            return; // 完全没变
+        }
+        if file_len > ix.delta_applied_bytes
+            && attach_delta_incremental(ix, &dpath, file_len, mtime_nanos, base_unix, base_tag)
+        {
+            return;
+        }
+    }
+
+    // B. 全量：首次挂载 / base 换代 / 文件变短或重写 / 增量不可信。
+    let load = load_delta_overlay(&dpath, base_unix, base_tag);
+    let loaded = load.state == DeltaState::Loaded;
+    ix.overlay = load.overlay;
+    ix.delta_applied_bytes = if loaded { load.bytes } else { 0 };
+    ix.delta_segments = load.segments;
+    ix.delta_last_seq = load.last_seq;
+    ix.delta_state = load.state;
+    // 不可用时保留 0：delta_fresh 只认 Loaded，避免把坏文件当新鲜来源。
+    ix.delta_mtime_nanos = if loaded { mtime_nanos } else { 0 };
+    ix.fresh_unix = ix.built_unix.max(load.fresh_unix);
     STATS_DELTA_SEGMENTS.store(load.segments as u64, Ordering::Relaxed);
     STATS_DELTA_BYTES.store(load.bytes, Ordering::Relaxed);
     DELTA_DEGRADED.store(load.state == DeltaState::Degraded, Ordering::Relaxed);
-    ix.fresh_unix = ix.built_unix.max(load.fresh_unix);
-    ix.overlay = load.overlay;
+}
+
+/// delta 不可用（缺失/空/换代/损坏）：覆盖层清空、状态归零，查询完全按 base 作答。
+fn clear_delta_attachment(ix: &mut Index) {
+    ix.overlay = DeltaOverlay::default();
+    ix.delta_applied_bytes = 0;
+    ix.delta_segments = 0;
+    ix.delta_last_seq = 0;
+    ix.delta_state = DeltaState::Absent;
+    ix.delta_mtime_nanos = 0;
+    ix.fresh_unix = ix.built_unix;
+    STATS_DELTA_SEGMENTS.store(0, Ordering::Relaxed);
+    STATS_DELTA_BYTES.store(0, Ordering::Relaxed);
+    DELTA_DEGRADED.store(false, Ordering::Relaxed);
 }
 
 /// 读读者视角：base（mmap）+ 同目录 delta 覆盖层。
@@ -1652,6 +1768,8 @@ pub fn persist_if_dirty() {
                     clear_dirty_pending();
                 }
                 DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+                // T1.1c：这批变更已由 delta 权威记录 ⇒ journal 收敛（只留未进 delta 的 pending）。
+                reset_journal_after_delta();
                 return;
             }
             DeltaAppend::NeedCompaction => {
@@ -2558,6 +2676,66 @@ fn journal_append_dirty(dirs: &[String]) {
     journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), dirs);
 }
 
+/// base 换代 / delta 追加成功后：把日志重写成「头部 + 尚未进 delta 的脏目录」。
+///
+/// T1.1c：journal 的语义是「base 之后、还没被权威记录的变化」。delta 模式下 base
+/// 永不重写，旧代码里 publish_to 的「删日志 + 复位」就永远不触发，journal 只增不减
+/// （实测 0.5–1 MB）→ 读者回放脏目录超过 OVERLAY_MAX_DIRS 后退回整盘遍历（7.7 s）。
+///
+/// 不能简单删文件：delta 追加与本次重置之间新到的事件只记在 DIRTY_DIRS 内存里，
+/// 删掉文件会让读者 `journal_replay` 拿到 None 而退回整盘遍历。所以保留头部，
+/// 并把「尚未进 delta 的 pending 脏目录」一并写回（去重排序，体积与变更量成正比）。
+fn reset_journal_for(base_unix: u64) {
+    if base_unix == 0 {
+        return;
+    }
+    let pending: Vec<String> = {
+        let g = DIRTY_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    };
+    let Some(path) = journal_path() else { return };
+    let _jg = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !reset_journal_at(&path, base_unix, &pending) {
+        return;
+    }
+    // 日志头必须等于新 base 的 built_unix，下一个进程才能回放。
+    JOURNAL_CACHE_UNIX.store(base_unix, Ordering::Relaxed);
+    JOURNAL_READY.store(false, Ordering::Relaxed);
+}
+
+/// delta 追加成功之后调用：这批变化已由 delta 权威记录，journal 只需留下
+/// 还没进 delta 的 pending 目录（通常为空 ⇒ 文件只剩头部）。
+fn reset_journal_after_delta() {
+    reset_journal_for(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed));
+}
+
+/// [`reset_journal_for`] 的可测试本体：原子写「头部 + pending 去重目录」。
+/// 返回 false = 写盘失败（调用方保持原状态，下一条 append 会自行校正头部）。
+fn reset_journal_at(path: &Path, base_unix: u64, pending: &[String]) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut dirs: Vec<&String> = pending.iter().filter(|d| !d.is_empty()).collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    let mut body = format!("{JOURNAL_HEADER} {base_unix}\n");
+    for d in dirs {
+        body.push_str(d);
+        body.push('\n');
+    }
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.tmp{}.{}", std::process::id(), seq, base_unix));
+    if std::fs::write(&tmp, &body).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 
 fn journal_replay(cache_unix: u64) -> Option<Vec<String>> {
     // 与 append/发布重置串行：否则可能读到「正在被删/正在换头」的半截日志。
@@ -2635,7 +2813,32 @@ pub fn journal_overlay(
     )
 }
 
+/// journal 回放结果（T1.1c）。
+///
+/// `replayed=false` 表示「脏目录太多，本次没有回放」——这不是「没有变化」。
+/// 调用方必须按「结果可能不全」处理；绝不能把它当零命中的权威结论，
+/// 但也不该因此退回整盘遍历（那正是 T1.1a 部署后零命中 7.7 s 的来源）。
+pub struct JournalOverlay {
+    pub hits: Vec<Hit>,
+    pub complete: bool,
+    pub dirty_dirs: Vec<String>,
+    pub replayed: bool,
+}
+
+impl JournalOverlay {
+    fn skipped() -> Self {
+        JournalOverlay { hits: Vec::new(), complete: false, dirty_dirs: Vec::new(), replayed: false }
+    }
+
+    fn empty_complete() -> Self {
+        JournalOverlay { hits: Vec::new(), complete: true, dirty_dirs: Vec::new(), replayed: true }
+    }
+}
+
 /// [`journal_overlay`] 的通用版：接受任意 [`ItemMatcher`]（语法查询用）。
+///
+/// 兼容包装（app.rs 的实时输入路径）：脏目录超限返回 None，保持旧信号语义；
+/// 零命中兜底（mcp.rs）改用 [`journal_overlay_bounded`] 区分「无变化」与「未回放」。
 pub fn journal_overlay_with<M: ItemMatcher + ?Sized>(
     matcher: &M,
     roots: &[String],
@@ -2643,16 +2846,48 @@ pub fn journal_overlay_with<M: ItemMatcher + ?Sized>(
     max: usize,
     budget: Option<Duration>,
 ) -> Option<(Vec<Hit>, bool, Vec<String>)> {
+    let r = journal_overlay_bounded(matcher, roots, exts, max, budget)?;
+    if !r.replayed {
+        return None;
+    }
+    Some((r.hits, r.complete, r.dirty_dirs))
+}
+
+/// [`journal_overlay_with`] 的 T1.1c 版本：返回「回放/未回放」状态。
+///
+/// 返回 None：日志不可用（无索引 / 日志缺失 / 头部不匹配 / 盘符根行）——
+/// 此时索引结果不可信，调用方按索引完整度决定是否兜底遍历。
+/// 返 Some(replayed=false)：日志可信但脏目录超过硬上限，本次**没回放**；
+/// 调用方要么采信索引（索引完整且 delta 新鲜），要么如实标注「可能不全」。
+pub fn journal_overlay_bounded<M: ItemMatcher + ?Sized>(
+    matcher: &M,
+    roots: &[String],
+    exts: &HashSet<String>,
+    max: usize,
+    budget: Option<Duration>,
+) -> Option<JournalOverlay> {
     let built = {
         let guard = lock();
         guard.as_ref().map(|ix| ix.built_unix)?
     };
     let dirs = journal_replay(built)?;
+    Some(journal_overlay_from_dirs(&dirs, matcher, roots, exts, max, budget))
+}
+
+/// [`journal_overlay_bounded`] 的本体（可单测）：从已回放的脏目录列表出发。
+fn journal_overlay_from_dirs<M: ItemMatcher + ?Sized>(
+    dirs: &[String],
+    matcher: &M,
+    roots: &[String],
+    exts: &HashSet<String>,
+    max: usize,
+    budget: Option<Duration>,
+) -> JournalOverlay {
     if dirs.is_empty() {
-        return Some((Vec::new(), true, Vec::new()));
+        return JournalOverlay::empty_complete();
     }
     if dirs.len() > OVERLAY_MAX_DIRS {
-        return None;
+        return JournalOverlay::skipped();
     }
     let prefixes: Vec<String> = roots.iter().map(|r| norm_prefix(r)).collect();
     let in_roots = |dir: &str| -> bool {
@@ -2686,10 +2921,10 @@ pub fn journal_overlay_with<M: ItemMatcher + ?Sized>(
         .map(PathBuf::from)
         .collect();
     if todo.is_empty() {
-        return Some((Vec::new(), true, dirty_dirs));
+        return JournalOverlay { hits: Vec::new(), complete: true, dirty_dirs, replayed: true };
     }
     let (hits, complete) = overlay_scan(&todo, matcher, exts, max, budget);
-    Some((hits, complete, dirty_dirs))
+    JournalOverlay { hits, complete, dirty_dirs, replayed: true }
 }
 
 /// [`journal_overlay`] 的扫描本体（可单测）：只枚举每个目录的**直接子项**。
@@ -5129,6 +5364,11 @@ fn build_with_match(
         complete,
         incomplete_dirs: false,
         overlay: DeltaOverlay::default(),
+        delta_applied_bytes: 0,
+        delta_segments: 0,
+        delta_state: DeltaState::Absent,
+        delta_mtime_nanos: 0,
+        delta_last_seq: 0,
         fresh_unix: build_started,
     };
     if complete {
@@ -5470,6 +5710,11 @@ fn load_cache_from(path: &Path) -> Option<Index> {
         incomplete_dirs: flags & FLAG_INCOMPLETE_DIRS != 0,
         // 基座载入一律先按 base 作答；读者由 `attach_delta_overlay` 再叠增量段。
         overlay: DeltaOverlay::default(),
+        delta_applied_bytes: 0,
+        delta_segments: 0,
+        delta_state: DeltaState::Absent,
+        delta_mtime_nanos: 0,
+        delta_last_seq: 0,
         fresh_unix: built_unix,
     };
     STATS_LOAD_US.store(t_enter.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5800,20 +6045,9 @@ fn publish_to(path: &Path) -> bool {
     STATS_DELTA_BYTES.store(0, Ordering::Relaxed);
     DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
     // 新缓存代表「此刻的文件系统」，之前那份日志描述的空窗已经归零。
-    // 只对正式缓存生效：测试写到临时目录时不能删生产日志。
+    // 只对正式缓存生效：测试写到临时目录时不能动生产日志。
     if cache_path().as_deref() == Some(path) {
-        // 与 journal_append_dirty 串行：否则并发 append 可能带着旧的
-        // JOURNAL_CACHE_UNIX 写出「头部比缓存旧」的日志，读侧回放全废。
-        let _jg = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(j) = journal_path() {
-            let _ = std::fs::remove_file(j);
-        }
-        // 关键：日志头必须等于这份缓存的 built_unix，下一个进程才能回放。
-        // 以前这里只删日志、没复位标记：同一进程后续 append 会写出没有头部的
-        // 半截日志（JOURNAL_READY 还是 true），读侧 `journal_replay` 永远头部对不上
-        // → 每个新进程都退回全盘 stat 巡。
-        JOURNAL_CACHE_UNIX.store(published_built, Ordering::Relaxed);
-        JOURNAL_READY.store(false, Ordering::Relaxed);
+        reset_journal_for(published_built);
     }
     true
 }
@@ -5877,6 +6111,9 @@ const DELTA_OP_HDR: usize = 22;
 /// 段数只约束解析开销）。可用 `RUST_SEEK_DELTA_SEGMENTS` 覆盖回 64 做对照。
 const DELTA_MAX_SEGMENTS_DEFAULT: u32 = 8192;
 const DELTA_MAX_BYTES_DEFAULT: u64 = 32 * 1024 * 1024;
+/// T1.1c：delta「新鲜」上限。写者事件驱动刷新约 1–5 s 追加一段，120 s 内有过追加
+/// 就足以说明「base 之后的变更已被 delta 权威记录」；超过则保守回到 journal/遍历判定。
+pub const DELTA_FRESH_MAX_AGE_SECS: u64 = 120;
 
 fn delta_max_segments() -> u32 {
     std::env::var("RUST_SEEK_DELTA_SEGMENTS")
@@ -6495,6 +6732,8 @@ struct DeltaLoad {
     segments: usize,
     bytes: u64,
     fresh_unix: u64,
+    /// 最后一个段的 seq（增量接管的连续性校验用；Absent/Stale/Degraded 为 0）。
+    last_seq: u64,
 }
 
 impl Default for DeltaLoad {
@@ -6505,6 +6744,7 @@ impl Default for DeltaLoad {
             segments: 0,
             bytes: 0,
             fresh_unix: 0,
+            last_seq: 0,
         }
     }
 }
@@ -6552,9 +6792,185 @@ fn load_delta_overlay(path: &Path, base_unix: u64, base_tag: u32) -> DeltaLoad {
     out.overlay = DeltaOverlay::from_ops(&ops);
     out.segments = segments.len();
     out.bytes = raw.len() as u64;
+    out.last_seq = segments.last().map_or(0, |s| s.seq);
     out.state = DeltaState::Loaded;
     out
 }
+/// 读 delta 文件头（第一段 32 B）里的 base 身份；不足一段 / 魔数错返回 None。
+fn delta_head_identity(path: &Path) -> Option<(u64, u32)> {
+    use std::io::Read;
+    let mut head = [0u8; DELTA_HDR];
+    let mut f = std::fs::File::open(path).ok()?;
+    f.read_exact(&mut head).ok()?;
+    if &head[..8] != DELTA_MAGIC {
+        return None;
+    }
+    let base_unix = u64::from_le_bytes(head[16..24].try_into().ok()?);
+    let tag = u32::from_le_bytes(head[28..32].try_into().ok()?);
+    Some((base_unix, tag))
+}
+
+/// 增量解析 delta 尾段的结果：完整段（seq + 操作）与已消费字节数。
+struct DeltaTail {
+    segments: Vec<(u64, Vec<DeltaOp>)>,
+    consumed: usize,
+}
+
+/// 从 `tail` 解析**完整段**（T1.1c）。
+///
+/// 末尾不完整的段视为「写者正在追加」：不计入 `consumed`、不应用，下次再读；
+/// 魔数 / 操作码 / 路径 UTF-8 非法视为结构损坏返回 None（调用方退回全量解析，
+/// 由 [`load_delta_overlay`] 置 Degraded 并按 base 作答）。
+fn parse_delta_tail(tail: &[u8], base_unix: u64, base_tag: u32) -> Option<DeltaTail> {
+    let mut out = DeltaTail { segments: Vec::new(), consumed: 0 };
+    let mut pos = 0usize;
+    while pos < tail.len() {
+        if tail.len() - pos < DELTA_HDR {
+            break; // 半截段头：等下一次追加
+        }
+        if &tail[pos..pos + 8] != DELTA_MAGIC {
+            return None;
+        }
+        let seq = u64::from_le_bytes(tail[pos + 8..pos + 16].try_into().ok()?);
+        let seg_base = u64::from_le_bytes(tail[pos + 16..pos + 24].try_into().ok()?);
+        let ops_count = u32::from_le_bytes(tail[pos + 24..pos + 28].try_into().ok()?);
+        let seg_tag = u32::from_le_bytes(tail[pos + 28..pos + 32].try_into().ok()?);
+        if seg_base != base_unix || seg_tag != base_tag {
+            return None; // 混入别的 base 代：整份作废
+        }
+        let mut p = pos + DELTA_HDR;
+        // 容量按实际可达段长封顶：损坏文件里的 ops_count 可能是个天文数字。
+        let mut ops: Vec<DeltaOp> =
+            Vec::with_capacity((ops_count as usize).min(tail.len() / DELTA_OP_HDR));
+        let mut partial = false;
+        for _ in 0..ops_count {
+            if p + DELTA_OP_HDR > tail.len() {
+                partial = true;
+                break;
+            }
+            let op = tail[p];
+            let path_len = u16::from_le_bytes(tail[p + 2..p + 4].try_into().ok()?) as usize;
+            if (op != 1 && op != 2) || path_len == 0 {
+                return None;
+            }
+            let end = p + DELTA_OP_HDR + path_len;
+            if end > tail.len() {
+                partial = true;
+                break;
+            }
+            let size = u64::from_le_bytes(tail[p + 4..p + 12].try_into().ok()?);
+            let mtime = u64::from_le_bytes(tail[p + 12..p + 20].try_into().ok()?);
+            let kind = tail[p + 20];
+            let path = std::str::from_utf8(&tail[p + DELTA_OP_HDR..end]).ok()?;
+            ops.push(DeltaOp {
+                set: op == 1,
+                path: path.to_string(),
+                size,
+                mtime,
+                is_dir: kind == 1,
+            });
+            p = end;
+        }
+        if partial {
+            break; // 末尾半截：不应用、不推进
+        }
+        out.segments.push((seq, ops));
+        out.consumed = p;
+        pos = p;
+    }
+    Some(out)
+}
+
+/// 只把 delta 新增的完整段叠加到现有覆盖层（T1.1c）。
+///
+/// 返回 true = 已增量应用（或只有半截段、等下一轮）；false = 需要退回全量解析
+/// （头部不是同一代 base / seq 不连续 / 结构损坏）。任何 false 都只会更保守，
+/// 全量路径要么得到正确覆盖层，要么明确退化到 base。
+fn attach_delta_incremental(
+    ix: &mut Index,
+    dpath: &Path,
+    file_len: u64,
+    mtime_nanos: u64,
+    base_unix: u64,
+    base_tag: u32,
+) -> bool {
+    // 1) 头部必须是同一代 base（防止「同长度重写的另一个 delta 文件」被当追加）。
+    match delta_head_identity(dpath) {
+        Some((b, t)) if b == base_unix && t == base_tag => {}
+        _ => return false,
+    }
+    // 2) 只读新增区间，绝不重读整个历史文件。
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(dpath) else { return false };
+    if f.seek(SeekFrom::Start(ix.delta_applied_bytes)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::with_capacity((file_len - ix.delta_applied_bytes) as usize);
+    if f.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    let Some(parsed) = parse_delta_tail(&tail, base_unix, base_tag) else {
+        return false;
+    };
+    if parsed.segments.is_empty() {
+        return true; // 只有半截段（写者正在追加）：等下一轮
+    }
+    // 3) seq 必须从上次 +1 连续递增：delta 被删后重建会从 1 重来，前缀不可信。
+    let mut expect = ix.delta_last_seq.wrapping_add(1);
+    for (seq, ops) in &parsed.segments {
+        if *seq != expect {
+            return false;
+        }
+        ix.overlay.apply_ops(ops);
+        expect = seq.wrapping_add(1);
+    }
+    ix.delta_applied_bytes += parsed.consumed as u64;
+    ix.delta_segments += parsed.segments.len();
+    ix.delta_last_seq = parsed.segments.last().map_or(ix.delta_last_seq, |(s, _)| *s);
+    ix.delta_state = DeltaState::Loaded;
+    ix.delta_mtime_nanos = mtime_nanos;
+    ix.fresh_unix = ix.built_unix.max(mtime_nanos / 1_000_000_000);
+    STATS_DELTA_SEGMENTS.store(ix.delta_segments as u64, Ordering::Relaxed);
+    STATS_DELTA_BYTES.store(file_len, Ordering::Relaxed);
+    DELTA_DEGRADED.store(false, Ordering::Relaxed);
+    true
+}
+
+/// 当前进程挂载的 delta 是否可用（覆盖层处于 Loaded）。
+pub fn delta_loaded() -> bool {
+    let guard = lock();
+    guard.as_ref().map_or(false, |ix| ix.delta_state == DeltaState::Loaded)
+}
+
+/// delta 是否「新鲜且可用」（T1.1c）：状态 Loaded 且文件 mtime 在 `max_age_secs` 内。
+///
+/// 零命中兜底用：delta 新鲜 ⇒ base 之后的变更已由覆盖层权威记录，零命中可以直接
+/// 采信索引结果，不再退回整盘遍历（部署回归里 7.7 s 的来源）。
+pub fn delta_fresh(max_age_secs: u64) -> bool {
+    let mtime = {
+        let guard = lock();
+        match guard.as_ref() {
+            Some(ix) if ix.delta_state == DeltaState::Loaded => ix.delta_mtime_nanos,
+            _ => return false,
+        }
+    };
+    delta_mtime_within(now_unix_nanos(), mtime, max_age_secs)
+}
+
+/// 纯函数：delta mtime 距 `now` 是否在阈值内（单测用）。
+fn delta_mtime_within(now_nanos: u64, delta_mtime_nanos: u64, max_age_secs: u64) -> bool {
+    delta_mtime_nanos > 0
+        && now_nanos.saturating_sub(delta_mtime_nanos)
+            <= max_age_secs.saturating_mul(1_000_000_000)
+}
+
+fn now_unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 /// 路径的最后一段（与 base 条目的 name 同口径）。
 fn delta_name_of(path: &str) -> &str {
     path.rfind('/').map_or(path, |i| &path[i + 1..])
@@ -6933,6 +7349,8 @@ fn flush_after_refresh(gen: u64) -> bool {
                 clear_dirty_pending();
             }
             DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+            // T1.1c：delta 追加成功后 journal 收敛，绝不让它只增不减。
+            reset_journal_after_delta();
             true
         }
         DeltaAppend::NeedCompaction => {
@@ -7152,6 +7570,11 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
             overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
             fresh_unix: 0,
         }
     }
@@ -7517,6 +7940,11 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
             overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
             fresh_unix: 0,
         }
     }
@@ -7560,6 +7988,11 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
             overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
             fresh_unix: 0,
         }
     }
@@ -8226,6 +8659,11 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
             overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
             fresh_unix: 0,
         }
     }
@@ -8511,6 +8949,11 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
             overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
             fresh_unix: 0,
         };
         eprintln!("F:/ 直接子项 {} 个", disk.len());
@@ -8862,6 +9305,11 @@ mod tests {
             complete: true,
             incomplete_dirs: false,
             overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
             fresh_unix: now_unix(),
         }
     }
@@ -9315,6 +9763,312 @@ mod tests {
             assert!(prod95 <= 15_000, "2.9M 规模 1 个脏目录 P95 {prod95}us 超过 15 ms 验收线");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // =====================================================================
+    // T1.1c：delta 增量维护 / journal 随 delta 收敛 / 零命中硬时限
+    // =====================================================================
+
+    fn t11c_ops(round: usize) -> Vec<DeltaOp> {
+        vec![
+            DeltaOp::set(&format!("D:/t11c/a{round}.txt"), round as u64 + 1, round as u64 + 10, false),
+            DeltaOp::del(&format!("D:/t11c/gone{round}.txt")),
+            DeltaOp::set(&format!("D:/t11c/d{round}"), dir_item_size(), round as u64, true),
+        ]
+    }
+
+    fn t11c_publish_base(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let (dir, path) = test_cache_path(tag);
+        CONTENT_GEN.store(1, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index()));
+        assert!(publish_to(&path), "发布 T1.1c 测试 base 失败");
+        *lock() = None;
+        (dir, path)
+    }
+
+    fn t11c_cleanup(dir: &std::path::Path) {
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A：同一进程内连续 N 次 delta 追加、每次只增量 attach，覆盖层必须与
+    /// 「一次全量解析」完全等价（added/removed 集合一致、应用的字节数=文件长度）。
+    #[test]
+    fn delta_incremental_attach_equals_full_replay() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("t11c-incr");
+        let dpath = delta_path_for(&path);
+        let mut reader = load_cache_from(&path).expect("载入 base 失败");
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_applied_bytes, 0, "首次挂载时 delta 还不存在");
+
+        for round in 0..6 {
+            assert_eq!(
+                append_delta_to(&path, &t11c_ops(round)),
+                DeltaAppend::Ok,
+                "第 {round} 轮 append 失败"
+            );
+            let len = std::fs::metadata(&dpath).unwrap().len();
+            attach_delta_overlay(&mut reader, &path);
+            assert_eq!(
+                reader.delta_applied_bytes, len,
+                "第 {round} 轮增量必须应用到段边界（len={len}）"
+            );
+            assert_eq!(reader.delta_state, DeltaState::Loaded);
+            assert_eq!(reader.delta_segments, round + 1, "段数必须逐轮累加");
+        }
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let full = load_delta_overlay(&dpath, built, tag);
+        assert_eq!(full.state, DeltaState::Loaded);
+        assert_eq!(
+            reader.overlay.added, full.overlay.added,
+            "增量叠加的 added 必须与一次全量解析完全一致"
+        );
+        assert_eq!(
+            reader.overlay.removed, full.overlay.removed,
+            "增量叠加的 removed 必须与一次全量解析完全一致"
+        );
+        assert_eq!(reader.delta_segments, full.segments);
+        assert_eq!(reader.delta_last_seq, full.last_seq);
+        t11c_cleanup(&dir);
+    }
+
+    /// A：delta 被删后从 seq=1 重建（或文件变短）⇒ 增量必须拒绝并退回全量，
+    /// 覆盖层里绝不能残留旧文件的历史（否则旧路径会永久可见）。
+    #[test]
+    fn delta_incremental_falls_back_on_rewrite_and_truncation() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("t11c-rewrite");
+        let dpath = delta_path_for(&path);
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let mut reader = load_cache_from(&path).expect("载入 base 失败");
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(
+            append_delta_to(&path, &[DeltaOp::set("D:/t11c/old.txt", 1, 1, false)]),
+            DeltaAppend::Ok
+        );
+        attach_delta_overlay(&mut reader, &path);
+        assert!(reader.overlay.find("D:/t11c/old.txt").is_some());
+
+        // 同 base 下把 delta 换成「seq 从 1 重来」的另一份文件：增量必须识别出来。
+        let other = encode_delta_segment(
+            1,
+            built,
+            tag,
+            &[DeltaOp::set("D:/t11c/new.txt", 2, 2, false)],
+        );
+        std::fs::write(&dpath, &other).unwrap();
+        attach_delta_overlay(&mut reader, &path);
+        assert!(
+            reader.overlay.find("D:/t11c/old.txt").is_none(),
+            "delta 重建后旧覆盖层必须清掉（不能把两份文件拼起来）"
+        );
+        assert!(reader.overlay.find("D:/t11c/new.txt").is_some());
+        assert_eq!(reader.delta_applied_bytes, other.len() as u64);
+
+        // 文件变短（< 已应用字节）也必须退回全量。
+        let short = other[..other.len() - 3].to_vec();
+        std::fs::write(&dpath, &short).unwrap();
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_state, DeltaState::Degraded, "截断的文件必须标退化");
+        assert!(reader.overlay.is_empty(), "退化后严格按 base 作答");
+        assert_eq!(reader.delta_applied_bytes, 0);
+        t11c_cleanup(&dir);
+    }
+
+    /// A：末尾半截段（写者正在追加）不能被应用，也不能等待成阻塞；
+    /// 补齐后下一次 attach 必须把所有完整段追上。
+    #[test]
+    fn delta_incremental_waits_for_partial_tail() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("t11c-partial");
+        let dpath = delta_path_for(&path);
+        let (built, tag) = read_base_identity(&path).expect("base 头可读");
+        let mut reader = load_cache_from(&path).expect("载入 base 失败");
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(
+            append_delta_to(&path, &[DeltaOp::set("D:/t11c/one.txt", 1, 1, false)]),
+            DeltaAppend::Ok
+        );
+        attach_delta_overlay(&mut reader, &path);
+        let first_len = reader.delta_applied_bytes;
+
+        let second = encode_delta_segment(
+            2,
+            built,
+            tag,
+            &[DeltaOp::set("D:/t11c/two.txt", 2, 2, false)],
+        );
+        // 只写半截段头：模拟写者 write_all 尚未完成。
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&dpath).unwrap();
+            f.write_all(&second[..DELTA_HDR / 2]).unwrap();
+        }
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(
+            reader.delta_applied_bytes, first_len,
+            "半截段不能被应用，也不能推进 applied_bytes"
+        );
+        assert!(reader.overlay.find("D:/t11c/two.txt").is_none());
+
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&dpath).unwrap();
+            f.write_all(&second[DELTA_HDR / 2..]).unwrap();
+        }
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_applied_bytes, first_len + second.len() as u64);
+        assert!(reader.overlay.find("D:/t11c/two.txt").is_some());
+        t11c_cleanup(&dir);
+    }
+
+    /// C：脏目录超过硬上限时，journal 回放必须返回「未回放」标记而不是 None；
+    /// 并且判定本身是 O(1)（绝不枚举 20 万目录），这就是零命中的硬时限兜底。
+    #[test]
+    fn journal_overlay_over_cap_reports_not_replayed_fast() {
+        let dirs: Vec<String> =
+            (0..OVERLAY_MAX_DIRS + 1).map(|i| format!("Z:/t11c-ghost/{i}")).collect();
+        let re = Regex::new("never-match").unwrap();
+        let m = RegexMatcher { re: &re, match_path: false };
+        let t = Instant::now();
+        let r = journal_overlay_from_dirs(&dirs, &m, &[], &HashSet::new(), 10, None);
+        let elapsed = t.elapsed();
+        assert!(!r.replayed, "超过 OVERLAY_MAX_DIRS 必须标「本次未回放」");
+        assert!(!r.complete);
+        assert!(r.hits.is_empty());
+        assert!(r.dirty_dirs.is_empty(), "未回放时不该假装有脏目录可剔除");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "超限判定必须是 O(1)，实际 {elapsed:?}"
+        );
+    }
+
+    /// C：没有脏目录 ⇒ 回放成功且完整（零命中可信，不需要整盘遍历）。
+    #[test]
+    fn journal_overlay_no_dirty_dirs_is_complete() {
+        let re = Regex::new("never-match").unwrap();
+        let m = RegexMatcher { re: &re, match_path: false };
+        let r = journal_overlay_from_dirs(&[], &m, &[], &HashSet::new(), 10, None);
+        assert!(r.replayed);
+        assert!(r.complete);
+        assert!(r.hits.is_empty());
+    }
+
+    /// B：delta 已覆盖的旧目录必须从 journal 消失（只留头部），且可以立即回放为空。
+    #[test]
+    fn reset_journal_after_delta_keeps_only_header() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-t11c-jreset-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 42\nF:/old1\nF:/old2\n")).unwrap();
+        assert!(reset_journal_at(&path, 42, &[]), "重置写入失败");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!("{JOURNAL_HEADER} 42\n"),
+            "delta 已权威记录旧目录，journal 必须只剩头部"
+        );
+        assert_eq!(journal_replay_at(&path, 42), Some(Vec::new()));
+        assert_eq!(journal_replay_at(&path, 43), None, "换代后头部必须对不上");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B：reset 时还没进 delta 的 pending 脏目录必须保留（否则读者会漏掉这段空窗）。
+    #[test]
+    fn reset_journal_keeps_pending_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-t11c-jpend-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 7\nF:/stale\n")).unwrap();
+        let pending = vec!["F:/b".to_string(), "F:/a".to_string(), "F:/a".to_string()];
+        assert!(reset_journal_at(&path, 7, &pending));
+        let dirs = journal_replay_at(&path, 7).expect("reset 后日志必须可回放");
+        assert_eq!(dirs, vec!["F:/a".to_string(), "F:/b".to_string()], "pending 去重排序保留");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B：连续 N 次「delta 追加 → journal reset」后日志体积恒定（不随时间/段数累积）。
+    #[test]
+    fn journal_size_stays_bounded_across_delta_rounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-t11c-jbound-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal-v1.txt");
+        let header_len = format!("{JOURNAL_HEADER} 42\n").len() as u64;
+        for round in 0..50 {
+            // 模拟监听线程：每轮先追加一批脏目录（旧实现里这些行永远留着）。
+            std::fs::write(&path, format!("{JOURNAL_HEADER} 42\nF:/dirty{round}\n")).unwrap();
+            assert!(reset_journal_at(&path, 42, &[]));
+            let len = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(len, header_len, "第 {round} 轮 reset 后 journal 必须只剩头部，实际 {len}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B：标记之后的变更已进 delta ⇒ dirty_after_snapshot 必须返回 false（不再驱动回放）。
+    #[test]
+    fn dirty_marker_suppressed_when_delta_covers_it() {
+        assert!(dirty_marker_needs_replay("1700000100", 1_700_000_000, 0), "没 delta 时必须回放");
+        assert!(
+            !dirty_marker_needs_replay("1700000100", 1_700_000_000, 1_700_000_100_500_000_000),
+            "delta mtime 已在标记之后 ⇒ 变更进 delta，不再回放"
+        );
+        assert!(
+            dirty_marker_needs_replay("1700000100", 1_700_000_000, 1_700_000_099_900_000_000),
+            "delta 比标记旧 ⇒ 仍有未发布变更"
+        );
+        assert!(!dirty_marker_needs_replay("1700000000", 1_700_000_000, 0), "标记不晚于快照不算");
+        assert!(!dirty_marker_needs_replay("garbage", 1_700_000_000, 0));
+    }
+
+    /// C：delta_fresh 必须是「Loaded + mtime 在阈值内」；无 delta / 过期都返回 false。
+    #[test]
+    fn delta_fresh_requires_loaded_and_recent() {
+        let now = 1_700_000_120_000_000_000u64;
+        assert!(delta_mtime_within(now, 1_700_000_000_000_000_000, 120));
+        assert!(delta_mtime_within(now, 1_700_000_000_999_999_999, 120));
+        assert!(!delta_mtime_within(now + 1, 1_700_000_000_000_000_000, 120));
+        assert!(!delta_mtime_within(now, 0, 120), "没有 delta 不算新鲜");
+        assert!(!delta_mtime_within(now, 1_700_000_000_000_000_000, 0), "阈值 0 不算新鲜");
+    }
+
+    /// C：delta 损坏时状态为 Degraded、覆盖层清空（严格按 base 作答，禁止半截覆盖）。
+    #[test]
+    fn corrupt_delta_clears_overlay_and_marks_degraded() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("t11c-degraded");
+        let dpath = delta_path_for(&path);
+        let mut reader = load_cache_from(&path).expect("载入 base 失败");
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(
+            append_delta_to(&path, &[DeltaOp::set("D:/t11c/x.txt", 1, 1, false)]),
+            DeltaAppend::Ok
+        );
+        attach_delta_overlay(&mut reader, &path);
+        assert!(reader.overlay.find("D:/t11c/x.txt").is_some());
+        std::fs::write(&dpath, b"THIS-IS-NOT-A-DELTA-FILE").unwrap();
+        attach_delta_overlay(&mut reader, &path);
+        assert_eq!(reader.delta_state, DeltaState::Degraded);
+        assert!(reader.overlay.is_empty(), "损坏时覆盖层必须清空");
+        assert_eq!(reader.delta_applied_bytes, 0);
+        assert!(!delta_loaded());
+        t11c_cleanup(&dir);
     }
 }
 

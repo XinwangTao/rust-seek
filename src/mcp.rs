@@ -479,6 +479,12 @@ fn list_drives() -> String {
     .to_string()
 }
 
+/// T1.1c 零命中信任判定：索引完整且（结果不可疑 或 delta 新鲜）⇒ 采信索引结果、
+/// 不再整盘遍历。delta 新鲜意味着 base 之后的变更已被覆盖层权威记录。
+fn trust_index_result(complete: bool, stale: bool, delta_fresh: bool) -> bool {
+    complete && (!stale || delta_fresh)
+}
+
 /// 索引元数据的统一口径（search_files 的所有索引来源共用同一组字段）。
 fn index_extras(entries: u64, age_ms: u128, complete: bool, stale: bool, source: &str) -> Value {
     json!({
@@ -877,7 +883,14 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                 {
                     // 索引完整但零命中：缓存可能比新文件旧，继续遍历兜底
                     let stale = index::suspicious_miss(hits.len(), age, complete);
-                    if (complete && !stale) || hits.len() >= max_results {
+                    // T1.1c：索引完整 + delta 新鲜 ⇒ base 之后的变更已由覆盖层权威记录，
+                    // 零命中直接采信索引（index_stale:false），**绝不整盘遍历**
+                    //（T1.1a/B 部署后这里曾退化成零命中 P95 7.7 s）。
+                    let delta_fresh =
+                        complete && index::delta_fresh(index::DELTA_FRESH_MAX_AGE_SECS);
+                    if trust_index_result(complete, stale, delta_fresh)
+                        || hits.len() >= max_results
+                    {
                         let truncated = full;
                         let extras = index_extras(entries, age, complete, false, "index");
                         let files: Vec<FileEntry> = hits.iter().map(file_entry).collect();
@@ -901,58 +914,94 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                     // 可能过期 / 不完整：先试**只回放写者日志里的脏目录**。
                     // 新建文件通常就落在这几十个目录里，几十毫秒即可，不用整盘遍历。
                     if stale {
-                        if let Some((extra, overlay_complete, dirty_dirs)) =
-                            index::journal_overlay_with(
-                                &matcher, &roots, &exts, max_results, budget,
-                            )
-                        {
-                            let mut merged = hits;
-                            // 剔除幽灵命中：索引快照里还在、磁盘上已删的条目。
-                            // 只对「日志里变过的目录」里的命中做一次存在性检查（通常 0~几个）。
-                            if !dirty_dirs.is_empty() {
-                                merged.retain(|h| {
-                                    let parent =
-                                        h.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                                    let in_dirty =
-                                        dirty_dirs.iter().any(|d| parent.eq_ignore_ascii_case(d));
-                                    !in_dirty || std::path::Path::new(&h.path).exists()
-                                });
-                            }
-                            let mut seen: std::collections::HashSet<String> =
-                                merged.iter().map(|h| h.path.clone()).collect();
-                            for h in extra {
-                                if seen.insert(h.path.clone()) {
-                                    merged.push(h);
+                        if let Some(overlay) = index::journal_overlay_bounded(
+                            &matcher, &roots, &exts, max_results, budget,
+                        ) {
+                            if !overlay.replayed {
+                                // 日志可信但脏目录超过硬上限：本次**没有回放**。
+                                // 索引完整时不再整盘遍历（零命中硬时限），但结果可能不全，
+                                // 必须如实标 index_stale/index_maybe_stale；
+                                // 索引本身不完整才退回下面的遍历补齐（正确性优先）。
+                                if complete {
+                                    let extras = index_extras(entries, age, true, true, "index");
+                                    let files: Vec<FileEntry> =
+                                        hits.iter().map(file_entry).collect();
+                                    let snap = snapshot_changed(cursor.as_ref(), files.len());
+                                    return finish_files(
+                                        &ctx,
+                                        start,
+                                        &pattern,
+                                        &roots,
+                                        extras,
+                                        files,
+                                        false,
+                                        false,
+                                        None,
+                                        snap,
+                                        rank_mode,
+                                        "global",
+                                        &literals,
+                                    );
                                 }
-                            }
-                            let truncated = !overlay_complete || merged.len() >= max_results;
-                            if merged.len() > max_results {
-                                merged.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                                merged.truncate(max_results);
-                            }
-                            let extras = index_extras(entries, age, true, true, "index+journal");
-                            let files: Vec<FileEntry> = merged.iter().map(file_entry).collect();
-                            let snap = snapshot_changed(cursor.as_ref(), files.len());
-                            let reason = if truncated {
-                                Some(if !overlay_complete { "timed_out" } else { "max_results" })
                             } else {
-                                None
-                            };
-                            return finish_files(
-                                &ctx,
-                                start,
-                                &pattern,
-                                &roots,
-                                extras,
-                                files,
-                                !overlay_complete,
-                                truncated,
-                                reason,
-                                snap,
-                                rank_mode,
-                                if truncated { "page" } else { "global" },
-                                &literals,
-                            );
+                                let extra = overlay.hits;
+                                let overlay_complete = overlay.complete;
+                                let dirty_dirs = overlay.dirty_dirs;
+                                let mut merged = hits;
+                                // 剔除幽灵命中：索引快照里还在、磁盘上已删的条目。
+                                // 只对「日志里变过的目录」里的命中做一次存在性检查（通常 0~几个）。
+                                if !dirty_dirs.is_empty() {
+                                    merged.retain(|h| {
+                                        let parent =
+                                            h.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                                        let in_dirty = dirty_dirs
+                                            .iter()
+                                            .any(|d| parent.eq_ignore_ascii_case(d));
+                                        !in_dirty || std::path::Path::new(&h.path).exists()
+                                    });
+                                }
+                                let mut seen: std::collections::HashSet<String> =
+                                    merged.iter().map(|h| h.path.clone()).collect();
+                                for h in extra {
+                                    if seen.insert(h.path.clone()) {
+                                        merged.push(h);
+                                    }
+                                }
+                                let truncated = !overlay_complete || merged.len() >= max_results;
+                                if merged.len() > max_results {
+                                    merged.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                                    merged.truncate(max_results);
+                                }
+                                let extras =
+                                    index_extras(entries, age, true, true, "index+journal");
+                                let files: Vec<FileEntry> =
+                                    merged.iter().map(file_entry).collect();
+                                let snap = snapshot_changed(cursor.as_ref(), files.len());
+                                let reason = if truncated {
+                                    Some(if !overlay_complete {
+                                        "timed_out"
+                                    } else {
+                                        "max_results"
+                                    })
+                                } else {
+                                    None
+                                };
+                                return finish_files(
+                                    &ctx,
+                                    start,
+                                    &pattern,
+                                    &roots,
+                                    extras,
+                                    files,
+                                    !overlay_complete,
+                                    truncated,
+                                    reason,
+                                    snap,
+                                    rank_mode,
+                                    if truncated { "page" } else { "global" },
+                                    &literals,
+                                );
+                            }
                         }
                     }
                     // 日志不可用/太脏：留着当种子，下面遍历补齐后再合并
@@ -2519,6 +2568,18 @@ mod tests {
         assert_eq!(doc["truncated"], json!(true));
         assert_eq!(doc["truncate_reason"], json!("max_results"));
         assert_eq!(doc["matched_total"], json!(5));
+    }
+
+    /// T1.1c：零命中信任判定 —— 只有「索引完整」且（不可疑 或 delta 新鲜）才采信索引，
+    /// 其余情况必须留给兜底路径；这是「索引不完整/不可信才走遍历」的可判定表达。
+    #[test]
+    fn trust_zero_hit_requires_complete_and_fresh_delta() {
+        assert!(trust_index_result(true, false, false), "完整且不可疑 ⇒ 采信");
+        assert!(trust_index_result(true, false, true), "完整 + delta 新鲜 ⇒ 采信");
+        assert!(trust_index_result(true, true, true), "完整 + delta 新鲜 ⇒ 零命中可直接采信");
+        assert!(!trust_index_result(true, true, false), "可疑且 delta 不新鲜 ⇒ 不可采信");
+        assert!(!trust_index_result(false, false, true), "索引不完整 ⇒ 必须兜底遍历");
+        assert!(!trust_index_result(false, true, true), "索引不完整 ⇒ 必须兜底遍历");
     }
 }
 
