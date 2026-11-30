@@ -31,6 +31,8 @@
 - [ ] 1000 次变更写盘 ≤ 20 MB；reader 1 s 内可见新文件
 - [ ] 5000 文件合成树：索引结果 == 遍历结果（0 差异）
 - [ ] 峰值 RSS 增量 ≤ 80 MB
+- [ ] **写者常驻开销**：无新增文件时 CPU ≤ 2%；活跃使用时 publish_bytes 增量 ≤ 5 MB/min（当前实测 460 MB/2 min，见 baseline.md §11）
+- [ ] stats 能区分「刷新 / 发布 / 全盘巡」三类开销（last_refresh_us、publish_bytes、full_scans）
 
 ### M2
 - [ ] 状态机单测全绿；`QOS_FORCE` 回退可用

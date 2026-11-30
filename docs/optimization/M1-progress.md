@@ -23,11 +23,18 @@
 
 ## T1.4 指标端点（index::stats）
 
-- 状态：⏳ 待实施
-- 目标：`entries/dirs/cache_bytes/built_unix/mode/delta_len/tombstone_len/last_refresh_us/last_query_us/full_scans/publish_count/publish_bytes/load_ms/qos_level`
-- 暴露：`seek --stats --json`、MCP `index_stats`、GUI 状态胶囊
-- 验收：字段齐全；writer/reader 两种 mode 单测；只读进程 `publish_count` 恒 0
-- 实测：⬜
+- 状态：✅ 已完成（2026-11-30 实测，工作树 v5.14.0）
+- 字段：`entries/dirs/cache_bytes/built_unix/mode/delta_len/tombstone_len/last_refresh_us/last_query_us/last_scanned/full_scans/publish_count/publish_bytes/load_ms`
+- 暴露：`seek --stats [--json]`（JSON 单行、字段名与结构体同名；不带 `--json` 为 `key: value` 逐行）、MCP `index_stats`（空 `inputSchema`，`arguments:{}` 即可）。GUI 状态胶囊仍待接（本切片未做）。
+- 实现要点：`stats()` 持索引锁只取字段、立即释放，`cache_bytes`/`reader_mode()` 的 IO 全在锁外；`query_with` 的扫描条目数用 **worker 局部 `usize` 累加、结束时 `fetch_add` 一次**（热路径无逐条目原子操作）；`refresh_in_place` 的 4 条返回路径都写 `last_refresh_us`。
+- 口径说明：计数器是「本进程最近一次 / 累计」——只读进程 `publish_count/publish_bytes/last_refresh_us/full_scans` 恒 0，`last_query_us/last_scanned` 只有真的执行过 `query_with` 才非 0；`delta_len/tombstone_len` 等 T1.1 落地后才有值。`qos_level` **未纳入**：`qos` 只有 setter（`set_background`/`set_polite`/`apply`）没有可读当前档位，等有读取需求再加。
+- 验收：字段齐全；writer/reader 两种 mode 单测（`stats_fields_after_build`、`query_updates_query_counters`、`publish_updates_publish_counters`）；`cargo test --lib` **79 passed / 0 failed / 14 ignored**（`--target-dir target\verify-stats-dev`）。
+- 实测（`target\verify-stats\release\seek.exe --stats --json`，只读模式，读的是 GUI 15936 维护的生产缓存）：
+  - `entries=2,898,769`、`dirs=467,100`、`cache_bytes=471,712,384`（450 MB）、`built_unix=1,796,006,501`、`mode=reader`
+  - **`load_ms=30–31`**（官方口径 = mmap + 两段 UTF-8 校验 + 解析）→ 对 ≤ 50 ms 门槛 **PASS（余量 1.6×）**；基线里 95–104 ms 的「首次 search」代理口径就此作废，不得再当 `load_ms` 用
+  - `last_query_us=0`、`last_scanned=0`、`last_refresh_us=0`、`full_scans=0`、`publish_count=0`、`publish_bytes=0`：只读 CLI 进程不查询/不刷新/不发布 → n/a（reader），符合预期
+  - MCP：`tools/list` 含 `index_stats`（`inputSchema={"type":"object","properties":{}}`），`tools/call` 返回同一份 JSON 文本，进程退出码 0
+- 遗留：GUI 状态胶囊未接；`qos_level` 待 `qos` 提供只读口径；「下一步」列表里 T1.4 一行可勾掉。
 
 ## T1.3 盘根非递归对账
 
@@ -69,6 +76,13 @@
 - 设计：扩展名倒排（u32 posting，4 B/条，≤30 MB；超限降级 Top 200 扩展名）+ 对 `exts` 非空查询先求并集区间；字面量快路径扩展为「子串定位 → 二分取条目」时再评估是否值得（当前 chunk 拼接已足够）。
 - 验收：`exts` 查询扫描条目数下降 ≥ 80%（`stats.last_scanned` 对照）；结果与遍历一致；内存增量 ≤ 30 MB。
 - 实测：⬜
+
+## 写者常驻开销（Lead 实测，2026-11-30 10:34）
+
+- 已部署 v5.13.0 GUI：30 s 内 37.55 s CPU = **125% 单核**，WS 575–624 MB；缓存每 ~2 min 整份重写 460 MB（3.8 MB/s）；journal 2 min 涨到 666 KB；refresh-stamp 未动（非全盘巡）。
+- 归因（待 M1.4 stats 证实）：高频增量刷新（每 30 s 一轮，脏目录多时重枚举子树 + O(N) 重建 items）+ 每 120 s 整份缓存发布。
+- 因此 M1 的实际对手不止「刷新延迟」，还有「常驻 CPU 与写盘」。T1.1a（发布增量段）从 P1 升为 P0；T1.4 的 stats 必须能分别量化刷新/发布/巡盘三类开销。
+- 新验收（写入 acceptance.md）：无新增文件时写者 CPU ≤ 2%；活跃使用时 publish_bytes ≤ 5 MB/min。
 
 ## 下一步（按风险从低到高）
 

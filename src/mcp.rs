@@ -186,6 +186,11 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
             "name": "list_drives",
             "description": "List local drives available for searching (letters and whether fixed or removable).",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "index_stats",
+            "description": "Index metrics snapshot (read-only, no side effects): entries / dirs / cache_bytes / built_unix / mode / delta_len / tombstone_len / last_refresh_us / last_query_us / last_scanned / full_scans / publish_count / publish_bytes / load_ms. Counters are per-process (\"most recent\" / \"since start\"), so a reader process reports publish_count=0 and last_refresh_us=0. Loads the cache snapshot first (a plain file read) so the numbers are not all zero.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -200,6 +205,12 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
         "search_files" => run_search_files(&args),
         "search_text" => run_search_text(&args),
         "list_drives" => Ok(list_drives()),
+        "index_stats" => {
+            // 指标是「本进程最近一次」口径：先只读载入快照（不建库、不落盘），
+            // 否则 entries / load_ms 恒为 0。
+            let _ = index::try_load();
+            Ok(index::stats().to_json())
+        }
         other => return Err((-32602, format!("unknown tool: {other}"))),
     };
 

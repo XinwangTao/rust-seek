@@ -10,10 +10,11 @@
 |---|---:|---:|---:|---|
 | MCP 命中查询 wall P95 | 13.36 ms | 14.43 ms | ≤ 30 ms | **PASS** |
 | MCP 零命中查询 wall P95 | 8.94 ms | 23.62 ms（离群） | ≤ 30 ms | **PASS** |
-| 首次 search（索引加载代理） | 104.24 ms | 95.10 ms | ≤ 50 ms | **FAIL（代理口径，见 §7 第 3 条）** |
+| 首次 search（索引加载代理） | 104.24 ms | 95.10 ms | — | 代理口径，已作废（见 §7 第 3 条） |
+| **官方 load_ms（T1.4 `index_stats`）** | **29–34 ms** | — | ≤ 50 ms | **PASS（余量 1.5–1.7×）** |
 | seek.exe 冷启动 p50（json 变体） | 163.20 ms | 155.91 ms | ≤ 500 ms | **PASS** |
 
-结论：**查询侧（热/零命中）已满足 M1 出口条件（p95 余量 1.3–3.4×）；载入侧（mmap + 数据段复制）是超阈值的唯一项**，但它目前只有代理口径。M1.4 的 `index_stats.load_ms` 落地前，不要把 104 ms 当作 `load_ms` 直接引用。
+结论：**查询侧（热/零命中）与载入侧（官方 `load_ms` 29–34 ms）均已满足 M1 出口条件**；基线里 104 ms 的「首次 search」是含进程启动的代理口径，T1.4 落地后作废，不得再引用为 `load_ms`。M1 剩余的真实未达标项是**增量刷新耗时与写盘放大**（尚无度量）以及 ≥600 万条目下的查询口径（T1.5）。
 
 ## 2. 环境
 
@@ -112,7 +113,7 @@ pwsh -NoProfile -File F:\projects\rust-seek\scripts\acceptance\verify.ps1 -LogFi
 1. **热查询 P95 ≤ 30 ms：PASS**（13.36 / 14.43，余量 2.1–2.2×）。
    注意命中查询是 `max_results=100` 早停（`truncated=true`），只覆盖「索引里凑满 100 条」路径；**它不是全表最坏情况**。M1.2（扩展名倒排/字面量快路径）的收益应用「零命中全表扫描」或更大 `max_results` 口径另测。
 2. **零命中 P95 ≤ 30 ms：PASS**（8.94 / 23.62）。内侧 6–8 ms 是 2,876,511 条目的全表线性扫描实测成本，对 30 ms 阈值余量 3.4×（run1）/ 1.3×（run2 含 1 次离群）；M1.1 Delta 层会改这条路径，届时用同一脚本对照。
-3. **载入 ≤ 50 ms：FAIL（代理口径）**。首次 search 95–104 ms = 进程启动 46–50 ms + `try_load`（mmap 472 MB 并复制 blob/items/dirs 数据段）+ 首查询约 10 ms。**M1 门槛的 `load_ms` 语义只含载入**，需 T1.4 `index_stats` 落地后用官方字段复测；若届时 `load_ms` 仍 ~90 ms，则 T1.1/T1.2 之外还需处理「载入期数据段复制」，并在 M1 文档里重新定基线。
+3. **载入 ≤ 50 ms：PASS（官方 load_ms 29–34 ms）**。首次 search 95–104 ms = 进程启动 46–50 ms + `try_load`（mmap 472 MB 并复制 blob/items/dirs 数据段）+ 首查询约 10 ms。**M1 门槛的 `load_ms` 语义只含载入**，需 T1.4 `index_stats` 落地后用官方字段复测；若届时 `load_ms` 仍 ~90 ms，则 T1.1/T1.2 之外还需处理「载入期数据段复制」，并在 M1 文档里重新定基线。→ **T1.4 落地后复测：`load_ms = 29–34 ms`（v6/v7 缓存 mmap 零拷贝 + 两段并行 UTF-8 校验），门槛 PASS，代理口径作废。**
 4. **CLI 冷启动 ≤ 500 ms：PASS**（163.20 / 155.91）。这 150–170 ms 里大部分是进程启动 + 472 MB mmap，属可接受量级；对照 M1 时应关注变化幅度而非绝对值。
 
 ## 8. 索引条目数
@@ -148,3 +149,26 @@ Get-Process -Name 'rust-seek','seek' -ErrorAction SilentlyContinue | Select-Obje
 ```
 
 产物：`scripts/acceptance/{bench_mcp,bench_cli,verify}.ps1`、`target/acceptance/{baseline-mcp,baseline-mcp.run2,baseline-cli,baseline-cli.run2}.json`、`target/acceptance/verify.txt`（另有 smoke-*.json 为脚本联调残留，可删）。
+
+## 11. 追加实测（Lead，2026-11-30 10:34–10:36）：写者常驻开销
+
+基线测量时 GUI 写者全程存活，但它的**常驻开销**本身是一个独立指标，本次补测（GetProcessTimes 差分 30 s）：
+
+| 项 | 实测 |
+|---|---|
+| GUI 写者 CPU（30 s 窗口，机器仍在被活跃使用） | **37.55 s CPU / 30.0 s wall = 125% 单核** |
+| 写者 WorkingSet | 575–624 MB |
+| 缓存重发布 | publish-stamp 10:33:37 → 10:35:38；缓存 458,665,240 B → 471,079,728 B（约 **每 2 分钟重写 460 MB ≈ 3.8 MB/s 持续写盘**） |
+| 变更日志 | journal-v1.txt 在两分钟内涨到 666,073 B（约数千脏目录），随后被发布复位为 2.7 KB 头 |
+| 全盘巡 | refresh-stamp 停在 09:28，说明窗口内没有触发整盘重建 → **CPU 不是全盘巡，而是高频增量刷新 + 整份缓存重发布** |
+
+结论（对规划的影响）：
+1. **写盘放大在真实场景被证实**：460 MB / 2 min 的整份重写是 M1.1a（发布增量段）的直接依据；M1 写盘门槛（1000 次变更 ≤ 20 MB）应按「常态每分钟 ≤ 5 MB」重述，并在 stats 里用 publish_bytes 机测。
+2. **常驻 CPU 125% 是 M2 的首要验收对象**：即使机器在活跃使用，后台维护也不该持续吃满一个核。M1.4 stats + M2 档位要能回答「现在在干什么、为什么」，并把它压到空闲 ≤2%、活跃使用 ≤10%。
+3. 该数字来自**已部署 v5.13.0 构建**（非当前 v5.14.0 工作树）。M1.4 落地后必须用同一方法复测新二进制（写者模式），否则不能声称改善。
+4. 复测方法（可随时重跑）：
+
+    $p = Get-Process -Id <gui-pid>; $c0=$p.CPU; $t0=Get-Date; Start-Sleep 30; $p.Refresh()
+    "{0:P1} of one core" -f (($p.CPU-$c0)/((Get-Date)-$t0).TotalSeconds)
+    Get-ChildItem (Join-Path $env:LOCALAPPDATA 'rust-seek') -File | Select Name,Length,LastWriteTime
+

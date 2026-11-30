@@ -21,7 +21,7 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -318,6 +318,26 @@ fn idle_release_secs() -> u64 {
         .unwrap_or(600)
 }
 
+// ---------- T1.4 指标计数器 ----------
+//
+// 全部是观测用的单调计数器，Relaxed 足够（不参与任何同步）。
+// 热路径上只用 worker 局部变量累加、结束时汇总一次，不逐条目做原子操作。
+
+/// `load_cache_from` 成功路径耗时（微秒：mmap + 两段 UTF-8 校验 + 解析）
+static STATS_LOAD_US: AtomicU64 = AtomicU64::new(0);
+/// 最近一次 `query_with` 的墙钟耗时（微秒）
+static STATS_QUERY_US: AtomicU64 = AtomicU64::new(0);
+/// 最近一次 `query_with` 实际扫过的条目数（各 worker chunk 长度之和）
+static STATS_SCANNED: AtomicU64 = AtomicU64::new(0);
+/// 最近一次 `refresh_in_place` 的耗时（微秒，所有返回路径都记）
+static STATS_REFRESH_US: AtomicU64 = AtomicU64::new(0);
+/// 进程内触发「全盘 stat 巡」的次数（`refresh_in_place` 的 `hint=None` 路径）
+static STATS_FULL_SCANS: AtomicU64 = AtomicU64::new(0);
+/// 成功发布缓存的次数
+static STATS_PUBLISH_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 成功发布缓存的累计字节
+static STATS_PUBLISH_BYTES: AtomicU64 = AtomicU64::new(0);
+
 pub struct Hit {
     pub path: String,
     pub size: u64,
@@ -565,6 +585,10 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
     // 纯字面量 + 名字匹配才走连续扫描；任意正则与路径查询一律保留逐条匹配
     let fast_literal = matcher.fast_literal();
 
+    // T1.4：本次查询实际扫过的条目数。worker 本地累加、结束时汇总一次，
+    // 热路径上不做逐条目原子操作。
+    let scanned = AtomicUsize::new(0);
+
     if !tasks.is_empty() {
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
@@ -577,8 +601,10 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
                 let stop = &stop;
                 let out = &out;
                 let tasks = &tasks;
+                let scanned = &scanned;
                 scope.spawn(move || {
                     let mut local: Vec<Hit> = Vec::new();
+                    let mut local_scanned = 0usize;
                     // 快路径缓冲按 worker 复用，跨任务只 clear 不重新分配
                     let mut name_buf = String::new();
                     let mut name_map: Vec<(usize, u32)> = Vec::new();
@@ -595,6 +621,7 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
                         let i = cursor.fetch_add(1, Ordering::Relaxed);
                         let Some((lo, hi)) = tasks.get(i).copied() else { break };
                         let chunk = &index.items()[lo..hi];
+                        local_scanned += chunk.len();
                         let limit_hit = if let Some(re) = fast_literal {
                             scan_literal_chunk(
                                 index,
@@ -621,6 +648,7 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
                             break;
                         }
                     }
+                    scanned.fetch_add(local_scanned, Ordering::Relaxed);
                     if !local.is_empty() {
                         out.lock().unwrap().extend(local);
                     }
@@ -664,6 +692,9 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
             }
         }
     }
+
+    STATS_QUERY_US.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    STATS_SCANNED.store(scanned.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
 
     let age_ms = now_unix().saturating_sub(index.built_unix) as u128 * 1000;
     Some((
@@ -1030,6 +1061,119 @@ pub fn status() -> &'static str {
 /// 索引已在内存里。
 pub fn is_ready() -> bool {
     lock().is_some()
+}
+
+/// 索引指标快照（T1.4）。纯度量，不改变任何查询/刷新行为。
+///
+/// 字段名与 `--stats --json` / MCP `index_stats` 的 JSON 完全相同（snake_case）。
+/// 计数器语义是「本进程最近一次 / 累计」，所以只读 CLI 进程读到 0 是正常的
+/// （它既不刷新也不发布）。
+#[derive(Clone, Copy, Debug)]
+pub struct IndexStats {
+    /// `items().len()`（v7 起目录也进条目表，所以含文件夹）
+    pub entries: usize,
+    /// `dirs().len()`（目录 mtime 表）
+    pub dirs: usize,
+    /// 缓存文件 `metadata.len()`，没有缓存为 0
+    pub cache_bytes: u64,
+    /// 这份索引的构建时间（unix 秒）
+    pub built_unix: u64,
+    /// `reader_mode()` 为真 ? `"reader"` : `"writer"`
+    pub mode: &'static str,
+    /// T1.1 未实现，恒 0
+    pub delta_len: usize,
+    /// 恒 0
+    pub tombstone_len: usize,
+    /// 最近一次增量刷新耗时（微秒）
+    pub last_refresh_us: u64,
+    /// 最近一次 `query_with` 耗时（微秒）
+    pub last_query_us: u64,
+    /// 最近一次 `query_with` 实际扫描条目数
+    pub last_scanned: u64,
+    /// 进程内触发全盘 stat 巡的次数
+    pub full_scans: u64,
+    /// 成功发布缓存的次数
+    pub publish_count: u64,
+    /// 成功发布缓存的累计字节
+    pub publish_bytes: u64,
+    /// 最近一次缓存载入耗时（毫秒，含 mmap + 两段 UTF-8 校验）
+    pub load_ms: u64,
+}
+
+impl IndexStats {
+    /// 单行 JSON（字段名与结构体同名）。全部是数字或固定短串，不需要转义。
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"entries\":{},\"dirs\":{},\"cache_bytes\":{},\"built_unix\":{},",
+                "\"mode\":\"{}\",\"delta_len\":{},\"tombstone_len\":{},",
+                "\"last_refresh_us\":{},\"last_query_us\":{},\"last_scanned\":{},",
+                "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{}}}"
+            ),
+            self.entries,
+            self.dirs,
+            self.cache_bytes,
+            self.built_unix,
+            self.mode,
+            self.delta_len,
+            self.tombstone_len,
+            self.last_refresh_us,
+            self.last_query_us,
+            self.last_scanned,
+            self.full_scans,
+            self.publish_count,
+            self.publish_bytes,
+            self.load_ms,
+        )
+    }
+
+    /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
+    pub fn to_lines(&self) -> String {
+        format!(
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}",
+            self.entries,
+            self.dirs,
+            self.cache_bytes,
+            self.built_unix,
+            self.mode,
+            self.delta_len,
+            self.tombstone_len,
+            self.last_refresh_us,
+            self.last_query_us,
+            self.last_scanned,
+            self.full_scans,
+            self.publish_count,
+            self.publish_bytes,
+            self.load_ms,
+        )
+    }
+}
+
+/// 索引指标快照。持索引锁只取字段、立即释放；`cache_bytes` / `reader_mode`
+/// 的 IO 都在锁外做（锁内不做任何 IO）。
+pub fn stats() -> IndexStats {
+    let (entries, dirs, built_unix) = match lock().as_ref() {
+        Some(ix) => (ix.items().len(), ix.dirs().len(), ix.built_unix),
+        None => (0, 0, 0),
+    };
+    IndexStats {
+        entries,
+        dirs,
+        cache_bytes: cache_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len()),
+        built_unix,
+        mode: if reader_mode() { "reader" } else { "writer" },
+        delta_len: 0,
+        tombstone_len: 0,
+        last_refresh_us: STATS_REFRESH_US.load(Ordering::Relaxed),
+        last_query_us: STATS_QUERY_US.load(Ordering::Relaxed),
+        last_scanned: STATS_SCANNED.load(Ordering::Relaxed),
+        full_scans: STATS_FULL_SCANS.load(Ordering::Relaxed),
+        publish_count: STATS_PUBLISH_COUNT.load(Ordering::Relaxed),
+        publish_bytes: STATS_PUBLISH_BYTES.load(Ordering::Relaxed),
+        load_ms: STATS_LOAD_US.load(Ordering::Relaxed) / 1000,
+    }
 }
 
 /// 后台是否正在建索引。构建超时（疑似卡死）时复位标志并返回 false，
@@ -2964,12 +3108,17 @@ mod mac_watch {
 /// 返回 false 表示这次刷新不可信（旧内容原样恢复，调用方继续用旧快照）。
 fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bool) -> bool {
     let t_start = Instant::now();
+    // T1.4：hint 为 None 就是一次全盘 stat 巡（最贵的路径），单独计数。
+    if hint.is_none() {
+        STATS_FULL_SCANS.fetch_add(1, Ordering::Relaxed);
+    }
     let started = now_unix();
     let roots: Vec<PathBuf> = integration::local_drives()
         .into_iter()
         .map(|d| PathBuf::from(format!("{d}/")))
         .collect();
     if roots.is_empty() {
+        STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         return false;
     }
 
@@ -3038,6 +3187,7 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
         *index.dirs_mut() = old_dirs;
         index.built_unix = started;
         index.incomplete_dirs = stat_failed;
+        STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         return true;
     }
 
@@ -3258,6 +3408,7 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
         );
         *index.items_mut() = old_items;
         *index.dirs_mut() = old_dirs;
+        STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         return false;
     }
 
@@ -3436,6 +3587,7 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
     index.incomplete_dirs = stat_failed;
     // 刷新只往 blob 尾部追加，被删掉的路径会留下空洞；累计浪费超过 25% 才整理一次
     repack(index);
+    STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
 }
 
@@ -4102,6 +4254,8 @@ fn load_cache() -> Option<Index> {
 }
 
 fn load_cache_from(path: &Path) -> Option<Index> {
+    // T1.4：官方 load_ms 口径 = mmap + 两段 UTF-8 校验 + 解析（只在成功路径写）。
+    let t_enter = Instant::now();
     let len = std::fs::metadata(path).ok()?.len();
     if len < HDR as u64 + MAGIC.len() as u64 || len > 4_000_000_000 {
         return None;
@@ -4208,13 +4362,15 @@ fn load_cache_from(path: &Path) -> Option<Index> {
         eprintln!("[debug] cache load v6={is_v6} in {:?}", t_load.elapsed());
     }
 
-    Some(Index {
+    let index = Index {
         payload,
         usn,
         built_unix,
         complete: flags & FLAG_COMPLETE != 0,
         incomplete_dirs: flags & FLAG_INCOMPLETE_DIRS != 0,
-    })
+    };
+    STATS_LOAD_US.store(t_enter.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(index)
 }
 
 /// 只做序列化，不碰磁盘。需要持有索引锁，但耗时只到内存拷贝（~300ms）。
@@ -4528,6 +4684,8 @@ fn publish_to(path: &Path) -> bool {
     }
     // 单调推进：即使有更旧的写迟到，也不能把「已保存代数」拉回去
     SAVED_GEN.fetch_max(snapshot_gen, Ordering::SeqCst);
+    STATS_PUBLISH_COUNT.fetch_add(1, Ordering::Relaxed);
+    STATS_PUBLISH_BYTES.fetch_add(written, Ordering::Relaxed);
     LAST_PUBLISH_UNIX.store(now_unix(), Ordering::Relaxed);
     // 新缓存代表「此刻的文件系统」，之前那份日志描述的空窗已经归零。
     // 只对正式缓存生效：测试写到临时目录时不能删生产日志。
@@ -5645,5 +5803,87 @@ mod tests {
         assert_eq!(subtree_prefix("/Users/a/b"), "/Users/a/b/");
         assert_eq!(subtree_prefix("/"), "/");
         assert_eq!(subtree_prefix("D:/"), "D:/");
+    }
+
+    // ---------- T1.4 指标端点（index::stats） ----------
+
+    /// 单测里把进程伪装成写者：`reader_mode()` 先看 `IS_GUI`，而本机 GUI 可能
+    /// 正在跑（`gui_alive()` 为真），不伪装的话 `mode == "writer"` 会随机器漂移。
+    /// 守卫 Drop 时恢复原值，不污染同进程的其它用例。
+    struct WriterMode(bool);
+
+    impl WriterMode {
+        fn enter() -> WriterMode {
+            WriterMode(IS_GUI.swap(true, Ordering::SeqCst))
+        }
+    }
+
+    impl Drop for WriterMode {
+        fn drop(&mut self) {
+            IS_GUI.store(self.0, Ordering::SeqCst);
+        }
+    }
+
+    /// 合成一份足够大的索引：`last_query_us` 是微秒口径，3 条的小索引会量出 0。
+    fn bench_index(n: usize) -> Index {
+        let paths: Vec<String> = (0..n).map(|i| format!("C:/bench/f{i:07}.dat")).collect();
+        let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
+        synth(&refs)
+    }
+
+    #[test]
+    fn stats_fields_after_build() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = WriterMode::enter();
+        *lock() = Some(Box::new(tiny_index()));
+
+        let st = stats();
+        assert!(st.entries > 0, "entries 必须是真实条目数");
+        assert!(st.dirs > 0, "dirs 必须是真实目录数");
+        assert_eq!(st.mode, "writer");
+        assert!(st.built_unix > 0, "built_unix 必须非 0");
+
+        *lock() = None;
+    }
+
+    #[test]
+    fn query_updates_query_counters() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *lock() = Some(Box::new(bench_index(200_000)));
+
+        let re = Regex::new("f0000123").unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let exts = HashSet::new();
+        let r = query_with(&matcher, &["C:/bench".to_string()], &exts, 10, None);
+        assert!(r.is_some(), "有索引时必须返回 Some");
+
+        let st = stats();
+        assert!(st.last_query_us > 0, "last_query_us 必须被写入");
+        assert!(st.last_scanned > 0, "last_scanned 必须统计到扫描条目");
+
+        *lock() = None;
+    }
+
+    #[test]
+    fn publish_updates_publish_counters() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = test_cache_path("stats");
+        *lock() = Some(Box::new(tiny_index()));
+
+        let before = stats();
+        assert!(publish_to(&path), "发布失败");
+        let after = stats();
+        assert_eq!(
+            after.publish_count,
+            before.publish_count + 1,
+            "publish_count 必须 +1"
+        );
+        assert!(
+            after.publish_bytes > before.publish_bytes,
+            "publish_bytes 必须增长"
+        );
+
+        *lock() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

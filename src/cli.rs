@@ -20,6 +20,7 @@ pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP �
   seek --search <pattern> [选项]     按文件名/路径搜索
   seek --grep   <pattern> [选项]     按文件内容搜索（正则）
   seek --drives                      列出本地磁盘
+  seek --stats [--json]              输出索引指标（只读快照；--json 单行 JSON）
   seek --version | --help
 
 注意：默认按「正则」解释 pattern。`*.mp4` 这类通配符要加 --syntax（Everything 语法）
@@ -56,6 +57,7 @@ enum Mode {
     Search,
     Grep,
     Drives,
+    Stats,
     Help,
     Version,
 }
@@ -94,6 +96,7 @@ pub fn run_if_requested() -> Option<i32> {
             "--search"
                 | "--grep"
                 | "--drives"
+                | "--stats"
                 | "--help"
                 | "-h"
                 | "--version"
@@ -134,6 +137,17 @@ fn run(args: &[String]) -> i32 {
                 2
             }
         },
+        Mode::Stats => {
+            // 只读载入磁盘缓存（不建库、不落盘）：计数器是「本进程最近一次」口径，
+            // 不先载入的话 entries / load_ms 全是 0，等于没有度量。
+            let _ = crate::index::try_load();
+            let st = crate::index::stats();
+            match cli.format {
+                Format::Json => println!("{}", st.to_json()),
+                _ => println!("{}", st.to_lines()),
+            }
+            0
+        }
         Mode::Search | Mode::Grep => {
             let roots = if cli.machine {
                 crate::integration::local_drives()
@@ -262,6 +276,7 @@ fn parse_args(args: &[String]) -> Option<Cli> {
                 cli.pattern = args.get(i)?.clone();
             }
             "--drives" => cli.mode = Mode::Drives,
+            "--stats" => cli.mode = Mode::Stats,
             "--help" | "-h" => cli.mode = Mode::Help,
             "--version" | "-V" => cli.mode = Mode::Version,
             "--syntax" => cli.syntax = true,
