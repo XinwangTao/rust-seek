@@ -1,9 +1,10 @@
-//! M3（T3.1 / T3.2）MCP 输出契约 v2 的渲染层。
+//! M3（T3.1 / T3.1b / T3.2）MCP 输出契约 v3 的渲染层。
 //!
 //! 这一层只做「结果集合 → 文本」的纯变换，不碰索引与文件系统，所以能单测：
 //!
-//! - **两种编码**：`compact`（按父目录分组，文件名用短元组）与 `full`（v5.14 结构，
-//!   逐字段兼容的逃生口）；顶层统一带 `schema_version: 2` 与 `mode`。
+//! - **两种编码**：`compact`（扁平目录前缀树：每个节点只存自己那一段名字 + 父下标，
+//!   共享目录前缀只出现一次；文件名用短元组）与 `full`（v5.14 结构，逐字段兼容的
+//!   逃生口）；顶层统一带 `schema_version: 3` 与 `mode`。
 //! - **字节预算**：`max_output_chars` 硬上限，按完整条目/完整目录分组裁切，绝不切断
 //!   UTF-8 字符或 JSON；被裁时带 `truncated: true`、`truncate_reason` 与 `next_cursor`。
 //! - **无状态游标**：`next_cursor` = base64url(JSON{v, tool, offset, n_total_hint,
@@ -13,10 +14,14 @@
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::time::{Duration, UNIX_EPOCH};
 
 /// 输出契约版本（顶层 `schema_version`）。
-pub const SCHEMA_VERSION: u64 = 2;
+///
+/// v3（T3.1b）：compact 的 `dirs` 由「平铺完整目录串 + files」改为「共享前缀的目录树」
+/// （每个节点只存自己那一段名字 + 父下标）；`output:"full"` 结构保持 v5.14/v2 不变。
+pub const SCHEMA_VERSION: u64 = 3;
 /// 游标有效期（秒）。超过即 `E_CURSOR_EXPIRED`。
 pub const CURSOR_TTL_SECS: u64 = 300;
 /// `max_output_chars` 的硬上限；`0` 表示不限（仅调试用）。
@@ -31,7 +36,7 @@ pub enum OutputMode {
 }
 
 impl OutputMode {
-    /// 缺省 / 未知值都按 `compact`（schema_version 2 的默认形态）。
+    /// 缺省 / 未知值都按 `compact`（schema_version 3 的默认形态）。
     pub fn parse(v: Option<&Value>) -> OutputMode {
         match v.and_then(Value::as_str) {
             Some(s) if s.eq_ignore_ascii_case("full") => OutputMode::Full,
@@ -151,7 +156,7 @@ pub fn render_files(
         OutputMode::Full => ("files", Value::Array(items[s..e].iter().map(full_file_value).collect())),
         OutputMode::Compact => (
             "dirs",
-            group_compact(&items[s..e], |f| f.path.as_str(), compact_file_tuple),
+            prefix_group_compact(&items[s..e], |f| f.path.as_str(), compact_file_tuple),
         ),
     })
 }
@@ -170,7 +175,7 @@ pub fn render_text(
         OutputMode::Full => ("files", Value::Array(items[s..e].iter().map(full_text_value).collect())),
         OutputMode::Compact => (
             "dirs",
-            group_compact(&items[s..e], |t| t.path.as_str(), compact_text_tuple),
+            prefix_group_compact(&items[s..e], |t| t.path.as_str(), compact_text_tuple),
         ),
     })
 }
@@ -341,25 +346,71 @@ fn compact_text_tuple(t: &TextEntry) -> Value {
     json!([name, t.size, t.mtime_unix, t.match_count, matches])
 }
 
-/// 按父目录分组（输入必须已按 path 升序）：目录前缀只出现一次。
-fn group_compact<T, P, V>(items: &[T], path: P, mk: V) -> Value
+/// compact 目录树节点（只在编码阶段存在）。
+///
+/// - `name` 只存自己这一段名字，完整目录由祖先拼接（`/` 连接，与 full 的 path 口径一致）；
+/// - `parent` 是父节点下标（根为 -1）；构造顺序保证 `parent < 自身下标`，可顺序展开；
+/// - `files` 是本目录下的命中元组，`[]` 表示只是共享前缀的中间节点。
+struct DirNode {
+    name: String,
+    parent: i64,
+    files: Vec<Value>,
+}
+
+/// 把完整目录 `dir` 的整条祖先链加入节点表，返回该目录（叶子）的下标。
+///
+/// 去重键是「从根到当前段的完整目录串」：排序后的 path 相邻，重复前缀
+/// （如 `C:/Qualcomm/AIStack/QAIRT`）只建一次节点，后面的目录只补自己独有的段。
+fn ensure_dir_node(nodes: &mut Vec<DirNode>, index: &mut HashMap<String, usize>, dir: &str) -> usize {
+    let mut parent: i64 = -1;
+    let mut key = String::new();
+    for seg in dir.split('/') {
+        if parent < 0 {
+            key.push_str(seg);
+        } else {
+            key.push('/');
+            key.push_str(seg);
+        }
+        parent = match index.get(key.as_str()) {
+            Some(&i) => i as i64,
+            None => {
+                nodes.push(DirNode {
+                    name: seg.to_string(),
+                    parent,
+                    files: Vec::new(),
+                });
+                let i = nodes.len() - 1;
+                index.insert(key.clone(), i);
+                i as i64
+            }
+        };
+    }
+    parent as usize
+}
+
+/// compact（v3）：把命中编码成「只存本段名字」的目录前缀树（扁平的父下标数组）。
+///
+/// 每个节点是 `[段名, 父下标, files]`，根节点父下标为 -1；完整目录 = 从根把段名用 `/`
+/// 拼接。同一目录即使命中在输入里不相邻也只建一个节点（files 合并），所以展开后与 full
+/// 的 `(path,size,is_dir,mtime)` 多重集相等。
+fn prefix_group_compact<T, P, V>(items: &[T], path: P, mk: V) -> Value
 where
     P: Fn(&T) -> &str,
     V: Fn(&T) -> Value,
 {
-    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut nodes: Vec<DirNode> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     for it in items {
         let (dir, _) = split_parent(path(it));
-        match groups.last_mut() {
-            Some((d, files)) if d.as_str() == dir => files.push(mk(it)),
-            _ => groups.push((dir.to_string(), vec![mk(it)])),
-        }
+        let leaf = ensure_dir_node(&mut nodes, &mut index, dir);
+        nodes[leaf].files.push(mk(it));
     }
-    let dirs: Vec<Value> = groups
-        .into_iter()
-        .map(|(p, files)| json!({ "path": p, "files": files }))
-        .collect();
-    Value::Array(dirs)
+    Value::Array(
+        nodes
+            .into_iter()
+            .map(|n| json!([n.name, n.parent, n.files]))
+            .collect(),
+    )
 }
 
 /// mtime（unix 秒，0=未知）→ v5.14 full 里的本地时间字符串。
@@ -570,15 +621,44 @@ mod tests {
         )
     }
 
-    /// 把 compact 的 dirs 展开回 (path,size,is_dir,mtime)。
+    /// 沿父下标还原一个目录节点的完整目录串（根节点的父下标为 -1）。
+    fn expand_dir(dirs: &[Value], idx: usize) -> String {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut cur = Some(idx);
+        while let Some(i) = cur {
+            let node = dirs.get(i).expect("父下标必须指向已存在的节点");
+            segs.push(node[0].as_str().unwrap());
+            let parent = node[1].as_i64().unwrap();
+            cur = if parent < 0 { None } else { Some(parent as usize) };
+        }
+        segs.reverse();
+        segs.join("/")
+    }
+
+    /// 校验 compact 目录树的结构不变式：节点是 [段名,父下标,files]，父下标恒小于自身下标。
+    fn check_dir_tree(doc: &Value) -> Vec<Value> {
+        let dirs = doc["dirs"].as_array().expect("compact 必须带 dirs").clone();
+        for (i, node) in dirs.iter().enumerate() {
+            let arr = node.as_array().expect("目录节点必须是三元组数组");
+            assert_eq!(arr.len(), 3, "目录节点必须是 [段名,父下标,files]");
+            assert!(arr[0].is_string(), "段名必须是字符串");
+            let parent = arr[1].as_i64().expect("父下标必须是整数");
+            assert!(parent < i as i64, "父下标必须小于自身下标（可顺序展开），node={i}");
+            assert!(arr[2].is_array(), "files 必须是数组");
+        }
+        dirs
+    }
+
+    /// 把 compact 的目录树展开回 (path,size,is_dir,mtime)。
     fn expand_compact(doc: &Value) -> Vec<(String, u64, bool, u64)> {
+        let dirs = check_dir_tree(doc);
         let mut out = Vec::new();
-        for dir in doc["dirs"].as_array().expect("dirs") {
-            let d = dir["path"].as_str().unwrap();
-            for f in dir["files"].as_array().unwrap() {
+        for (i, node) in dirs.iter().enumerate() {
+            let d = expand_dir(&dirs, i);
+            for f in node[2].as_array().unwrap() {
                 let name = f[0].as_str().unwrap();
                 out.push((
-                    join_parent(d, name),
+                    join_parent(&d, name),
                     f[1].as_u64().unwrap(),
                     f[3].as_str() == Some("d"),
                     f[2].as_u64().unwrap(),
@@ -612,9 +692,9 @@ mod tests {
         let full_doc: Value =
             serde_json::from_str(&render_files(&head(), &files, &ctx(OutputMode::Full, 0)).unwrap())
                 .unwrap();
-        assert_eq!(compact_doc["schema_version"], json!(2));
+        assert_eq!(compact_doc["schema_version"], json!(3));
         assert_eq!(compact_doc["mode"], json!("compact"));
-        assert_eq!(full_doc["schema_version"], json!(2));
+        assert_eq!(full_doc["schema_version"], json!(3));
         assert_eq!(full_doc["mode"], json!("full"));
 
         let compact = expand_compact(&compact_doc);
@@ -637,29 +717,255 @@ mod tests {
     }
 
     #[test]
-    fn compact_groups_by_parent_dir() {
+    fn compact_dir_tree_shares_ancestors() {
         let files = file_fixture();
         let doc: Value = serde_json::from_str(
             &render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap(),
         )
         .unwrap();
-        let dirs = doc["dirs"].as_array().unwrap();
-        let paths: Vec<&str> = dirs.iter().map(|d| d["path"].as_str().unwrap()).collect();
-        assert_eq!(
-            paths,
-            vec!["F:/projects/rust-seek", "F:/projects/rust-seek/src"],
-            "同一父目录必须只出现一次且按 path 顺序"
-        );
-        assert_eq!(dirs[0]["files"].as_array().unwrap().len(), 5);
-        assert_eq!(dirs[1]["files"].as_array().unwrap().len(), 6);
+        let dirs = check_dir_tree(&doc);
+        // F:/projects/rust-seek 与 F:/projects/rust-seek/src 共享 4 段祖先：
+        // 每段只存一次，目录不再各存一份完整路径。
+        let names: Vec<&str> = dirs.iter().map(|d| d[0].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["F:", "projects", "rust-seek", "src"]);
+        let parents: Vec<i64> = dirs.iter().map(|d| d[1].as_i64().unwrap()).collect();
+        assert_eq!(parents, vec![-1, 0, 1, 2]);
+        // 只有真正承载命中的目录才带 files
+        assert!(dirs[0][2].as_array().unwrap().is_empty());
+        assert!(dirs[1][2].as_array().unwrap().is_empty());
+        assert_eq!(dirs[2][2].as_array().unwrap().len(), 5);
+        assert_eq!(dirs[3][2].as_array().unwrap().len(), 6);
+        assert_eq!(expand_dir(&dirs, 2), "F:/projects/rust-seek");
+        assert_eq!(expand_dir(&dirs, 3), "F:/projects/rust-seek/src");
         // 目录也进结果集：kind = "d"
-        let kinds: Vec<&str> = dirs[1]["files"]
+        let kinds: Vec<&str> = dirs[3][2]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|f| f[3].as_str())
             .collect();
         assert!(kinds.contains(&"d"));
+    }
+
+    #[test]
+    fn compact_single_dir_is_one_chain_with_one_leaf() {
+        let files: Vec<FileEntry> = (0..40u64)
+            .map(|i| FileEntry {
+                path: format!("F:/repo/crates/core/src/m{i}.rs"),
+                size: i,
+                is_dir: false,
+                mtime_unix: fixed_mtime(i),
+            })
+            .collect();
+        let doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap(),
+        )
+        .unwrap();
+        let dirs = check_dir_tree(&doc);
+        // 同目录只保留一条祖先链，files 只挂在叶子节点上
+        assert_eq!(dirs.len(), 5);
+        assert_eq!(
+            dirs.iter().filter(|d| !d[2].as_array().unwrap().is_empty()).count(),
+            1
+        );
+        assert_eq!(dirs.last().unwrap()[2].as_array().unwrap().len(), 40);
+        assert_eq!(expand_dir(&dirs, 4), "F:/repo/crates/core/src");
+    }
+
+    #[test]
+    fn compact_deep_path_segments_roundtrip() {
+        let deep = "F:/a/bb/ccc/dddd/eeeee/ffffff/ggggggg/hhhhhhhh/deep.rs";
+        let files = vec![FileEntry {
+            path: deep.to_string(),
+            size: 7,
+            is_dir: false,
+            mtime_unix: fixed_mtime(1),
+        }];
+        let doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(expand_compact(&doc), vec![(deep.to_string(), 7, false, fixed_mtime(1))]);
+        let dirs = check_dir_tree(&doc);
+        assert_eq!(dirs.len(), 9, "路径 9 段（含盘符）必须恰好 9 个节点");
+        assert_eq!(
+            expand_dir(&dirs, dirs.len() - 1),
+            "F:/a/bb/ccc/dddd/eeeee/ffffff/ggggggg/hhhhhhhh"
+        );
+    }
+
+    #[test]
+    fn compact_empty_result_is_empty_dir_tree() {
+        let doc: Value = serde_json::from_str(
+            &render_files(&head(), &[], &ctx(OutputMode::Compact, 0)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["schema_version"], json!(3));
+        assert_eq!(doc["count"], json!(0));
+        assert_eq!(doc["total_count"], json!(0));
+        assert_eq!(doc["dirs"], json!([]));
+        assert!(doc["next_cursor"].is_null());
+        assert_eq!(expand_compact(&doc).len(), 0);
+    }
+
+    #[test]
+    fn compact_utf8_segments_roundtrip() {
+        let mut files = Vec::new();
+        for i in 0..12u64 {
+            files.push(FileEntry {
+                path: format!("F:/项目/子目录{i}/文件名_{i}_测试.rs"),
+                size: i,
+                is_dir: false,
+                mtime_unix: fixed_mtime(i),
+            });
+        }
+        let full_doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Full, 0)).unwrap(),
+        )
+        .unwrap();
+        let compact_doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap(),
+        )
+        .unwrap();
+        let mut a: Vec<String> = expand_compact(&compact_doc).into_iter().map(|r| r.0).collect();
+        let mut b: Vec<String> = expand_full(&full_doc).into_iter().map(|r| r.0).collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "UTF-8 段名拼接后必须逐字还原");
+        let text = serde_json::to_string(&compact_doc).unwrap();
+        assert!(text.contains("项目") && text.contains("子目录11"));
+    }
+
+    #[test]
+    fn compact_schema_version_is_3_and_full_stays_flat() {
+        let files = file_fixture();
+        let compact_doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap(),
+        )
+        .unwrap();
+        let full_doc: Value =
+            serde_json::from_str(&render_files(&head(), &files, &ctx(OutputMode::Full, 0)).unwrap())
+                .unwrap();
+        assert_eq!(compact_doc["schema_version"], json!(3));
+        assert_eq!(full_doc["schema_version"], json!(3));
+        // compact：dirs 是前缀树节点，节点里没有完整 path 字段
+        let dirs = check_dir_tree(&compact_doc);
+        assert!(!dirs.is_empty());
+        assert!(dirs.iter().all(|d| d.get("path").is_none()));
+        // full：仍是 v5.14 逐文件对象，不带 compact 的 dirs
+        assert!(full_doc["dirs"].is_null());
+        assert_eq!(full_doc["files"].as_array().unwrap().len(), files.len());
+    }
+
+    #[test]
+    fn compact_merges_non_adjacent_same_dir_in_preserve_order() {
+        // 调用方按相关性排好序时同一目录可能不相邻：目录节点仍只出现一次，
+        // files 按输入顺序追加（展开是无损多重集，不依赖目录相邻）。
+        let files = vec![
+            FileEntry { path: "F:/p/b/one.rs".into(), size: 1, is_dir: false, mtime_unix: fixed_mtime(1) },
+            FileEntry { path: "F:/p/a/two.rs".into(), size: 2, is_dir: false, mtime_unix: fixed_mtime(2) },
+            FileEntry { path: "F:/p/b/three.rs".into(), size: 3, is_dir: false, mtime_unix: fixed_mtime(3) },
+        ];
+        let doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Compact, 0).preserve()).unwrap(),
+        )
+        .unwrap();
+        let dirs = check_dir_tree(&doc);
+        let b_dir = dirs
+            .iter()
+            .position(|d| d[0].as_str() == Some("b"))
+            .expect("b 目录节点");
+        assert_eq!(dirs[b_dir][2].as_array().unwrap().len(), 2, "同目录非相邻命中必须合并");
+        assert_eq!(dirs.iter().filter(|d| d[0].as_str() == Some("b")).count(), 1);
+        let mut paths: Vec<String> = expand_compact(&doc).into_iter().map(|r| r.0).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["F:/p/a/two.rs", "F:/p/b/one.rs", "F:/p/b/three.rs"]);
+    }
+
+    #[test]
+    fn compact_truncated_page_expands_to_lossless_subset() {
+        let files = many_files(400, 17);
+        let all_doc: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap(),
+        )
+        .unwrap();
+        let mut expected: Vec<String> = expand_compact(&all_doc).into_iter().map(|r| r.0).collect();
+        expected.sort();
+        let page = render_files(&head(), &files, &ctx(OutputMode::Compact, 1200)).unwrap();
+        assert!(page.len() <= 1200);
+        let page_doc: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page_doc["truncated"], json!(true));
+        let page_paths: Vec<String> = expand_compact(&page_doc).into_iter().map(|r| r.0).collect();
+        assert_eq!(page_paths.len(), page_doc["count"].as_u64().unwrap() as usize);
+        // 页内不重，且每一条都在完整结果里（前缀树每页独立重建，不依赖上一页状态）
+        let mut uniq = page_paths.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), page_paths.len());
+        for p in &page_paths {
+            assert!(expected.binary_search(p).is_ok(), "截断页出现完整结果里没有的路径: {p}");
+        }
+    }
+
+    /// T3.1b 目标回归：100 条命中分散在 100 个互不相同的长目录、每目录 1 个文件
+    /// （真实整机 Cargo.toml 分布形态：3 套 toolchain 各占约 1/3，共享一段很长的
+    /// `.rustup/toolchains/<tc>/lib/rustlib/src/rust/library` 前缀，各自再带子目录）。
+    /// v2（每目录存完整 path）在这组上是 12.1% 节省；前缀树必须压到 <=55% 字节。
+    #[test]
+    fn compact_is_at_least_45_percent_smaller_one_file_per_long_dir() {
+        let mut files = Vec::new();
+        let toolchains = [
+            "esp",
+            "stable-x86_64-pc-windows-gnu",
+            "stable-x86_64-pc-windows-msvc",
+        ];
+        let subs = [
+            "", "/alloc", "/alloctests", "/backtrace", "/compiler-builtins",
+            "/compiler-builtins/builtins-shim", "/compiler-builtins/libm",
+            "/compiler-builtins/crates/libm-macros", "/core", "/coretests",
+            "/panic_abort", "/panic_unwind", "/portable-simd",
+            "/portable-simd/crates/core_simd", "/portable-simd/crates/std_float",
+            "/proc_macro", "/profiler_builtins", "/std", "/std_detect",
+            "/stdarch/crates/core_arch", "/stdarch/crates/stdarch-test",
+            "/stdarch/examples", "/sysroot", "/test", "/unwind",
+            "/windows_targets", "/rustc-std-workspace-alloc",
+            "/rustc-std-workspace-core", "/rustc-std-workspace-std",
+            "/library-extra/deep/one", "/library-extra/deep/two",
+            "/library-extra/deep/three", "/library-extra/deep/four",
+        ];
+        let mut i = 0u64;
+        for tc in toolchains {
+            for sub in subs {
+                files.push(FileEntry {
+                    path: format!(
+                        "C:/Users/dev/.rustup/toolchains/{tc}/lib/rustlib/src/rust/library{sub}/Cargo.toml"
+                    ),
+                    size: 275 + i,
+                    is_dir: false,
+                    mtime_unix: fixed_mtime(i),
+                });
+                i += 1;
+            }
+        }
+        // 3 × 33 = 99：再补一条不同前缀的，凑满 100 个互不相同的目录。
+        files.push(FileEntry {
+            path: "C:/Qualcomm/AIStack/QAIRT/2.29.0.241129/examples/Genie/Genie/src/Cargo.toml"
+                .to_string(),
+            size: 275,
+            is_dir: false,
+            mtime_unix: fixed_mtime(100),
+        });
+        assert_eq!(files.len(), 100);
+        let full = render_files(&head(), &files, &ctx(OutputMode::Full, 0)).unwrap();
+        let compact = render_files(&head(), &files, &ctx(OutputMode::Compact, 0)).unwrap();
+        assert!(
+            compact.len() * 100 <= full.len() * 55,
+            "100 个长目录: full={} compact={}，目标 <=55%",
+            full.len(),
+            compact.len()
+        );
+        let left = expand_compact(&serde_json::from_str(&compact).unwrap());
+        assert_eq!(left.len(), 100);
     }
 
     #[test]
@@ -683,9 +989,10 @@ mod tests {
                 .unwrap();
 
         let mut compact = Vec::new();
-        for dir in compact_doc["dirs"].as_array().unwrap() {
-            let d = dir["path"].as_str().unwrap();
-            for f in dir["files"].as_array().unwrap() {
+        let dirs = check_dir_tree(&compact_doc);
+        for (node_idx, dir) in dirs.iter().enumerate() {
+            let d = expand_dir(&dirs, node_idx);
+            for f in dir[2].as_array().unwrap() {
                 let matches: Vec<(u64, String)> = f[4]
                     .as_array()
                     .unwrap()
@@ -693,7 +1000,7 @@ mod tests {
                     .map(|m| (m[0].as_u64().unwrap(), m[1].as_str().unwrap().to_string()))
                     .collect();
                 compact.push((
-                    join_parent(d, f[0].as_str().unwrap()),
+                    join_parent(&d, f[0].as_str().unwrap()),
                     f[1].as_u64().unwrap(),
                     f[2].as_u64().unwrap(),
                     f[3].as_u64().unwrap(),

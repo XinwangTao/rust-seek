@@ -316,3 +316,111 @@ decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 
 
 帧 P95 需可见窗口：再起一个 `RUST_SEEK_INSTANCE_SUFFIX` 相同的实例触发 ShowEvent（或按热键），用 WM_MOUSEMOVE 驱动 ~20 s 后读 frames JSON 的 `frame_p95_us`。
 
+## 11. T4.5 结果动作面板（Ctrl+K，2026-11-30）
+
+> 设计：M4-ux.md §2.4；任务卡 T4.5。只改 \`src/app.rs\`。
+
+### 11.1 交付内容
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 动作枚举 | app.rs（\`ResultAction\`） | 7 个动作的唯一来源：打开 / 在文件夹中显示 / 复制路径 / 复制文件名 / 复制文件内容 / 在终端打开所在目录 / 复制为 Markdown 链接。\`ALL\` 顺序固定且「打开」恒为第 0 项（默认动作，Enter/双击语义不变）；\`label()\`/\`hint()\` 单一来源，面板与右键菜单共用 |
+| 动作 → 命令映射 | app.rs（\`plan_action\` / \`terminal_spec\` / \`native_path\` / \`parent_dir_of\` / \`file_url\` / \`markdown_link\`） | 纯函数：\`explorer.exe /select, <原生路径>\`（沿用既有两参数规则）；终端优先 \`wt.exe -d <目录>\`，PATH 无 \`wt.exe\` 时回退 \`powershell.exe -NoExit -Command Set-Location -LiteralPath '<目录>'\`（路径内 \`'\` 转义为 \`''\`）；Markdown 链接对非 ASCII/空格/\`#\`/\`(\`/\`)\` 百分号编码，保留盘符冒号与 \`/\` |
+| 复制文件内容 | app.rs（\`read_text_for_copy\` / \`decode_text\`） | 上限 \`COPY_CONTENT_MAX_BYTES = 256 KB\`（超限在读之前按 metadata 拒绝并给 KB 数）；目录 / 含 NUL 的二进制 / 非 UTF-8 一律拒绝并给中文原因；支持 UTF-16LE BOM |
+| 动作面板 | app.rs（\`show_action_panel\`） | 居中 \`egui::Window\`：7 项 + 当前光标高亮 + 底部快捷键提示；↑↓ 循环、Enter 执行、Esc 关闭、Ctrl+K 再按一次也关闭；结果区工具栏另有「⚡ 动作 (Ctrl+K)」按钮供鼠标 |
+| 快捷键接线 | app.rs（\`update_visible\` 键盘段） | \`Ctrl+K\` 打开（无结果时写状态栏提示，不静默）；\`Ctrl+Enter\` = 在文件夹中显示（设计稿 §2.4）；面板打开期间 ↑↓/Enter/Esc 全部 \`consume_key\` 掉，避免同帧又移动结果列表选中项；Esc 优先级改为 关面板 > 取消搜索 > 关预览 > 收起窗口 |
+| 统一执行路径 | app.rs（\`execute_action\` / \`RowAction::Act\`） | 右键菜单与动作面板走同一个 \`execute_action\`（\`RowAction::Act(ResultAction, path)\` 回到结果区统一执行），新增动作只改枚举；右键菜单原有「复制文件夹路径 / 置顶 / 多选 / 导出」保留 |
+| 失败可见 | app.rs（\`copy_action_text\` 等） | 复制成功写状态栏；系统剪贴板被占用时退回 egui 剪贴板并说明原因；打开/Explorer/终端失败都写 \`self.status\`（新增 \`reveal_in_explorer_checked\` 返回 Err 供状态栏用） |
+| 单测 | app.rs（\`action_onboarding_tests\`） | 10 条：枚举顺序与标签唯一、Reveal→explorer 参数（中文/空格路径）、打开与三项复制映射、Markdown 百分号编码、wt/PowerShell 两分支 + 单引号转义、终端目标 = 父目录（裸文件名回退 \`.\`）、复制内容 UTF-8/UTF-16、二进制拒绝、256 KB 上限、↑↓ 光标循环 |
+
+### 11.2 实测
+
+| 验收项 | 命令 / 环境 | 结果 |
+|---|---|---|
+| 单测 | \`cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t45-dev\` | **295 passed; 0 failed; 16 ignored**（\`--lib action_onboarding\` → 15 passed，含 10 条 T4.5） |
+| release 构建 | \`cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t45\` | Finished release profile |
+| 隔离实例冒烟 | \`LOCALAPPDATA=target/verify-t45-smoke/lappdata\` + \`RUST_SEEK_INSTANCE_SUFFIX=t45-final\` + \`RUST_SEEK_TEST_ISOLATED=1\` + \`RUST_SEEK_READONLY=1\` + \`RUST_SEEK_STATE_DIR=target/verify-t45-smoke/state\`，可见 15 s | 进程存活、ws 122 MB、frames=585，**p50=148 µs / p95=221 µs（0.221 ms ≤ 16 ms）**、max=104.5 ms（启动首帧）；真实 \`prefs.json\` 的 SHA256 与 mtime 前后一致 |
+| 面板渲染 | 输入 \`app\` 后 Ctrl+K，截图 \`target/verify-t45-smoke/h2-panel.png\` | 「⚡ 动作 · app.rs」+ 7 项全部可见，首项「▶ 打开」高亮，底部「↑↓ 选择 · Enter 执行 · Esc 关闭 · Ctrl+K 再次打开」 |
+| Enter 执行默认动作 | 面板打开后按 Enter | 面板关闭、状态栏「已打开 app.rs」（截图 \`p6-after-copy.png\`） |
+| Esc 关闭面板 | 面板打开后按 Esc | 面板消失、窗口不收起（截图哈希与打开态不同） |
+
+### 11.3 决策与差异
+
+- **复制走系统剪贴板**：\`clipboard::set_clipboard_text\` 写 CF_UNICODETEXT，资源管理器/编辑器可直接粘贴；被占用时降级到 egui 剪贴板并提示。
+- **未实现「复制文件对象 CF_HDROP」**：设计稿 §2.4 的 \`Ctrl+C\` 语义变更不属于本次 brief 的 7 个动作清单，且需要改 \`src/clipboard.rs\`（写范围外）。因此 \`Ctrl+C\` **保持旧语义（复制路径）**，动作清单里给显式「复制路径」——有意收敛，不破坏既有习惯。
+- **面板用 Window 而非行内动作条**：任务卡要求「egui 弹窗、键盘可操作」，居中 Window 能容纳 7 项且不挤压结果列表。
+- **Ctrl+Enter 复用 Reveal**：设计稿列出的快捷键，与面板同一 \`execute_action\`，一行成本；不改 Enter 默认语义。
+- **失败一律可见**：所有分支都写 \`self.status\`（打开/Explorer/终端失败、剪贴板被占用、二进制拒绝、超限），没有仅 \`eprintln\` 的静默路径。
+
+### 11.4 未做 / 限制
+
+- **脚本化键盘 ↑↓ 未跑通**：本机非交互会话下合成方向键（\`SendKeys\` / \`keybd_event\` / 扫描码 \`SendInput\`）在中文输入法与焦点切换后不稳定，无法稳定把面板光标移到第 3 项再断言剪贴板。光标循环已抽成纯函数 \`action_cursor_step\`（含边界/空列表单测）；Enter 执行路径已用真实按键验证（默认项「打开」生效）。**建议 Lead 手测一次**：Ctrl+K → ↓↓ → Enter，确认剪贴板为选中文件路径。
+- **右键菜单项未逐项点击**：菜单项全部改走 \`RowAction::Act\`（与面板同一路径），编译期保证一致；鼠标点击自动化同样受限。
+- **终端动作未真启动**：本机 \`wt.exe\` 存在（WindowsApps 别名），两分支参数由单测锁定；为避免弹出终端影响用户会话未做真实 spawn。
+- 不 commit（任务卡）；T4.5/T4.7 主体已随 \`4e7b4b2\` 由 Lead 提交，之后只追加「光标纯函数 + 单测」一小段（未提交）。
+
+## 12. T4.7 首次启动 3 步引导（2026-11-30）
+
+> 设计：M4-ux.md §2.6；任务卡 T4.7。只改 \`src/app.rs\`。
+
+### 12.1 交付内容
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 版本号 | app.rs（\`Prefs.onboarding_version: u32\` + \`#[serde(default)]\`） | 0 = 未完成（显示引导），\`ONBOARDING_VERSION = 1\` = 完成/跳过（不再自动出现）；升常量才会对老用户重弹；旧版 prefs 缺字段按 0 处理 |
+| 状态机 | app.rs（\`OnboardingState\`） | \`for_version()\` 决定可见性，\`next()/prev()/is_last()/skip()\`；3 步 = \`ONBOARDING_STEPS\`。纯数据，单测不碰真实配置文件 |
+| 引导条 | app.rs（\`show_onboarding_banner\`） | \`TopBottomPanel::top("onboarding_banner")\` 在搜索面板上方：非模态、不抢焦点、不阻塞搜索；左侧「新手引导 N/3」，右侧「◀ 上一步」「下一步 ▶」/「知道了」、「跳过」 |
+| 三步文案 | app.rs（\`onboarding_step_text\`） | ① 呼出热键：显示 prefs 里实际生效的 \`hotkey_label()\`；② 索引状态：\`index::stats()\` 的 \`entries\`/\`load_ms\` 通俗化，\`entries == 0\`（首启未建好）时改说「索引准备中」，不显示误导性的 0；③ 完成：提示 Ctrl+K / Space / Ctrl+P 与「设置里可重新显示」 |
+| 持久化 | app.rs（\`finish_onboarding\`） | 「知道了」与「跳过」同一函数：隐藏 + 版本号写 1 + \`save_prefs()\` + 状态栏反馈；重启不再出现 |
+| 重新显示 | app.rs（设置窗口「新手引导」） | 「重新显示新手引导」把版本号清 0 并重建状态机，关闭设置后引导条再现 |
+| 索引快照 | app.rs（\`onboarding_index\`） | 进入第 2 步时取一次 \`index::stats()\`（entries, load_ms），UI 线程不每帧读索引/状态文件 |
+| 隔离安全 | app.rs（\`prefs_path\`） | \`RUST_SEEK_TEST_ISOLATED=1\` 时 prefs 落 \`RUST_SEEK_STATE_DIR/prefs.json\`（未设则进程级临时目录），验收实例绝不读写真实用户 prefs；正常启动路径不变 |
+| 单测 | app.rs（\`action_onboarding_tests\`） | 5 条：3 步状态机（0→1→2→\`next()\` 在末步返回 false→\`prev()\`）、版本号门控、（真实热键 / 准备中不出现 0 / 就绪带条目数与 ms / 末步提 Ctrl+K）、\`Prefs\` 往返 + 旧 prefs 缺字段兼容 |
+
+### 12.2 实测
+
+| 验收项 | 环境 / 截图 | 结果 |
+|---|---|---|
+| 首启显示 3 步 | 隔离实例 + \`onboarding_version=0\`，\`smoke/i1-step1.png\` \`i2-step2.png\` \`i3-step3.png\` | 依次显示「新手引导 1/3」（实际热键文案）、「2/3」（索引准备中）、「3/3」（完成提示 + 「知道了」）；三帧哈希两两不同 |
+| 引导不阻塞搜索 | 第 2 步显示期间输入 \`app\`（\`q6-panel.png\`） | 引导条与结果列表同时可见，搜索框可聚焦输入 |
+| 跳过写版本号 | 点「跳过」后读 \`<STATE_DIR>/prefs.json\` | \`onboarding_version\` **0 → 1**，引导条消失（\`m1-banner.png\` ≠ \`m2-skipped.png\`） |
+| 重启不再显示 | 同状态目录重启；另以预置 version=1 启动（\`smoke/v1-boot.png\`） | 无「新手引导」行，工具栏直接贴搜索框上方（对比 version=0 的 \`i1-step1.png\`） |
+| 真实 prefs 不受影响 | 冒烟 + e2e 全程 | 真实 \`%LOCALAPPDATA%\rust-seek\prefs.json\` SHA256 与 mtime 前后一致；隔离 prefs 落在 \`--state-dir\` |
+| 单测 / 构建 | 同 §11.2 | 295 passed / 0 failed；release 构建通过 |
+
+### 12.3 决策与差异
+
+- **上方引导条而非空态卡**：任务卡明确「搜索面板上方、可关闭、非模态、不阻塞搜索」，故用 \`TopBottomPanel\`；设计稿 §2.6 的「空结果区引导卡」是更早形态，未采用。
+- **第 3 步用「知道了」显式收尾**：完成动作必须显式触发才写版本号，避免没读完就被判完成；「跳过」任何一步可点。
+- **索引数据只取一次**：进入第 2 步快照 \`index::stats()\`，不破坏 T4.1「UI 线程零文件 IO」红线。
+- **隔离 prefs 重定向**：没有这条就无法安全验收「清空 prefs → 首启」；仅在 \`RUST_SEEK_TEST_ISOLATED=1\` 下生效。
+- **版本号语义**：只比较 \`< ONBOARDING_VERSION\`，未来升版本即可重弹，不需要第二套 flag。
+
+### 12.4 未做 / 限制
+
+- **「知道了」按钮的自动点击未断言**：脚本里最终按钮坐标受布局影响，点击会落到相邻按钮；「跳过」路径已验证写版本号 1（同一 \`finish_onboarding\`，单测覆盖状态机）。建议 Lead 手测「走完 3 步 → 知道了 → 重启不再出现」。
+- **纯键盘走完引导（Tab/Enter）未验证**：egui Tab 焦点链在隔离实例里同样受合成输入限制；按钮均可鼠标点击，且引导条不抢输入焦点。
+- **设置页「重新显示新手引导」未点击验证**：与清 0 同一路径（单测覆盖 \`for_version(0).visible\`）。
+- 不 commit，产物只落 \`target/verify-t45*\`。
+
+### 12.5 复现命令
+
+    cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t45-dev
+    cargo test --lib action_onboarding --target-dir F:/projects/rust-seek/target/verify-t45-dev
+    cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t45
+
+隔离实例（PowerShell；结束按 PID 杀掉，不碰用户实例）：
+
+    $env:LOCALAPPDATA='F:/projects/rust-seek/target/verify-t45-smoke/lappdata'
+    $env:RUST_SEEK_INSTANCE_SUFFIX='t45-final'
+    $env:RUST_SEEK_TEST_ISOLATED='1'
+    $env:RUST_SEEK_READONLY='1'
+    $env:RUST_SEEK_NO_UPDATE='1'
+    $env:RUST_SEEK_STATE_DIR='F:/projects/rust-seek/target/verify-t45-smoke/state'
+    $env:RUST_SEEK_FRAME_LOG='F:/projects/rust-seek/target/verify-t45-smoke/frames.json'
+    # 首启引导：state 目录里放 {"onboarding_version":0,...} 的 prefs.json；不想看引导就写 1
+    F:/projects/rust-seek/target/verify-t45/release/rust-seek.exe
+
+成套冒烟脚本（取窗口/置顶/截图/真实 prefs 前后 SHA256 比对/按 PID 收尾）：\`target/verify-t45-smoke/run-smoke.ps1\`、\`run-e2e-q.ps1\`、\`run-bootcheck.ps1\`（均在 \`target/\` 下，不入库）。
+
+

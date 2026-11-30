@@ -92,7 +92,7 @@ fn handle_one(req: &Value, out: &mut impl Write) -> io::Result<bool> {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "rust-seek", "version": env!("CARGO_PKG_VERSION"), "rust_seek_schema": 2 }
+            "serverInfo": { "name": "rust-seek", "version": env!("CARGO_PKG_VERSION"), "rust_seek_schema": 3 }
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_defs() })),
@@ -158,7 +158,7 @@ index_maybe_stale:true means the result is usable but files created/renamed afte
                     "refresh_index": { "type": "boolean", "default": false, "description": "Rebuild the whole-drive name index (takes ~20s in the background) instead of querying it. Results for this call come from a normal walk." },
                     "use_index": { "type": "boolean", "default": false, "description": "Also serve large subdirectory roots from the name index (whole-drive roots already do). Much faster but results may lag the index by up to 4h, so newly created files can be missing." },
                     "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; whole-drive searches take ~20-40s)." },
-                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): hits grouped by parent directory, short tuples [name,size,mtime_unix,kind]; full: v5.14 one-object-per-file shape (compatibility escape hatch)." },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default, schema_version 3): hits in a prefix-shared directory tree. dirs is a flat node list [segment_name, parent_index, file_tuples]; a node stores only its own path segment and parent_index -1 marks a root, so the full directory is the ancestor segments joined with \"/\" (repeated prefixes such as C:/Qualcomm/AIStack/QAIRT/... are stored once). file_tuples are [name,size,mtime_unix,kind]. full: v5.14 one-object-per-file shape (structure unchanged)." },
                     "max_output_chars": { "type": "integer", "default": 12000, "description": "Hard cap on this tool text in UTF-8 bytes (default 12000, max 200000, 0 = unlimited). Truncation happens at entry boundaries; the response then carries truncated/truncate_reason/next_cursor." },
                     "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." },
                     "rank": { "type": "string", "enum": ["relevance", "path", "recent"], "default": "relevance", "description": "Result ordering: relevance (default; exact/prefix/substring name hit, shallower path, fresher mtime, build dirs demoted) | path (v5.14 lexical path order) | recent (mtime desc). Ties always break on path asc. rank_scope tells whether ordering was global (index) or only within the collected page (walk)." }
@@ -190,7 +190,7 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
                     "skip_dirs": { "type": "array", "items": { "type": "string" } },
                     "use_index": { "type": "boolean", "default": false, "description": "Also serve subdirectory roots from the name index (drive roots already do, when exts is given). Much faster but newly created files can be missing until the index refreshes." },
                     "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; much slower on whole drives)." },
-                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): hits grouped by parent directory, short tuples [name,size,mtime_unix,match_count,[[line,text],...]]; full: v5.14 shape." },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default, schema_version 3): hits in a prefix-shared directory tree (dirs entries [segment_name,parent_index,file_tuples], see search_files); file_tuples are [name,size,mtime_unix,match_count,[[line,text],...]]. full: v5.14 shape." },
                     "max_output_chars": { "type": "integer", "default": 20000, "description": "Hard cap on this tool text in UTF-8 bytes (default 20000, max 200000, 0 = unlimited). Truncation happens at entry boundaries; the response then carries truncated/truncate_reason/next_cursor." },
                     "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." },
                     "rank": { "type": "string", "enum": ["relevance", "path", "recent"], "default": "relevance", "description": "Result ordering for the returned files: relevance (default) | path (v5.14 lexical order) | recent (mtime desc). Ties break on path asc." }
@@ -242,7 +242,7 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
                     "skip_dirs": { "type": "array", "items": { "type": "string" }, "description": "Extra directory names to prune, on top of the defaults." },
                     "budget_ms": { "type": "integer", "default": 10000, "description": "Wall-clock budget for the walk fallback in ms (0 = unlimited)." },
                     "rank": { "type": "string", "enum": ["recent", "relevance", "path"], "default": "recent", "description": "Ordering: recent (default, mtime desc) | relevance | path." },
-                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact" },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default, schema_version 3): same prefix-shared directory tree as search_files; full: v5.14 one-object-per-file shape." },
                     "max_output_chars": { "type": "integer", "default": 12000, "description": "Hard cap on this tool text in UTF-8 bytes (default 12000, max 200000, 0 = unlimited)." }
                 }
             }
@@ -2119,13 +2119,33 @@ mod tests {
         p.to_string_lossy().replace('\\', "/")
     }
 
+    /// compact 的 dirs 是前缀树：节点 `[段名, 父下标, files]`，根节点的父下标为 -1；
+    /// 完整目录 = 祖先段名用 "/" 依次拼接（与 full 的 path 口径一致）。
+    fn dirs_node_path(dirs: &[Value], idx: usize) -> String {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut cur = Some(idx);
+        while let Some(i) = cur {
+            let node = &dirs[i];
+            segs.push(node[0].as_str().unwrap());
+            let parent = node[1].as_i64().unwrap();
+            cur = if parent < 0 { None } else { Some(parent as usize) };
+        }
+        segs.reverse();
+        segs.join("/")
+    }
+
     fn doc_paths(doc: &Value) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(dirs) = doc["dirs"].as_array() {
-            for d in dirs {
-                let base = d["path"].as_str().unwrap();
-                for f in d["files"].as_array().unwrap() {
-                    out.push(format!("{}/{}", base, f[0].as_str().unwrap()));
+            for (i, node) in dirs.iter().enumerate() {
+                let base = dirs_node_path(dirs, i);
+                for f in node[2].as_array().unwrap() {
+                    let name = f[0].as_str().unwrap();
+                    out.push(if base.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{base}/{name}")
+                    });
                 }
             }
         } else if let Some(files) = doc["files"].as_array() {
@@ -2146,7 +2166,7 @@ mod tests {
         let v = result_doc(&r);
         assert!(v["error"]["hint"].as_str().unwrap().contains("正则"));
         assert!(v["error"]["suggestion"].as_str().unwrap().contains("regex:false"));
-        assert_eq!(v["schema_version"], json!(2));
+        assert_eq!(v["schema_version"], json!(3));
     }
 
     #[test]
@@ -2216,7 +2236,7 @@ mod tests {
         );
         let full_doc = result_doc(&full);
         let compact_doc = result_doc(&compact);
-        assert_eq!(compact_doc["schema_version"], json!(2));
+        assert_eq!(compact_doc["schema_version"], json!(3));
         assert_eq!(compact_doc["mode"], json!("compact"));
         assert_eq!(full_doc["mode"], json!("full"));
         let mut a = doc_paths(&full_doc);
@@ -2339,7 +2359,7 @@ mod tests {
             json!({ "path": fwd(&p), "start_line": 3, "end_line": 5 }),
         );
         let doc = result_doc(&r);
-        assert_eq!(doc["schema_version"], json!(2));
+        assert_eq!(doc["schema_version"], json!(3));
         assert_eq!(doc["mode"], json!("compact"));
         assert_eq!(doc["start_line"], json!(3));
         assert_eq!(doc["end_line"], json!(5));

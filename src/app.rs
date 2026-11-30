@@ -3662,12 +3662,7 @@ impl App {
             let Some(panel) = self.action_panel.as_mut() else {
                 return;
             };
-            if down {
-                panel.cursor = (panel.cursor + 1) % n;
-            }
-            if up {
-                panel.cursor = (panel.cursor + n - 1) % n;
-            }
+            panel.cursor = action_cursor_step(panel.cursor, up, down, n);
             if enter {
                 Some(ResultAction::ALL[panel.cursor])
             } else {
@@ -4458,6 +4453,21 @@ fn is_utf16_le_bom(bytes: &[u8]) -> bool {
 struct ActionPanelState {
     targets: Vec<String>,
     cursor: usize,
+}
+
+/// ↑/↓ 在动作列表里循环移动光标（纯函数，便于单测）。
+fn action_cursor_step(cursor: usize, up: bool, down: bool, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut c = cursor.min(len - 1);
+    if down {
+        c = (c + 1) % len;
+    }
+    if up {
+        c = (c + len - 1) % len;
+    }
+    c
 }
 
 enum RowAction {
@@ -5270,6 +5280,23 @@ mod action_onboarding_tests {
         // 上限之下照常可复制
         let p2 = temp_file("small", &vec![b'b'; 1024]);
         assert!(read_text_for_copy(&forward(&p2), COPY_CONTENT_MAX_BYTES).is_ok());
+    }
+
+
+    // --- T4.5 动作面板键盘光标 ---
+
+    #[test]
+    fn action_cursor_wraps_in_both_directions() {
+        let n = ResultAction::ALL.len();
+        assert_eq!(action_cursor_step(0, false, true, n), 1, "↓ 前进一项");
+        assert_eq!(action_cursor_step(n - 1, false, true, n), 0, "↓ 到底回绕到首项");
+        assert_eq!(action_cursor_step(0, true, false, n), n - 1, "↑ 从首项回绕到末项");
+        assert_eq!(action_cursor_step(2, true, false, n), 1);
+        assert_eq!(action_cursor_step(1, false, false, n), 1, "没按方向键不动");
+        assert_eq!(action_cursor_step(9, false, false, n), n - 1, "越界光标夹回末项");
+        assert_eq!(action_cursor_step(3, false, false, 0), 0, "空列表不出 panic");
+        // 默认动作仍是「打开」：光标初始 0 时 Enter = 打开，不改变既有语义
+        assert_eq!(ResultAction::ALL[0], ResultAction::Open);
     }
 
     // --- T4.7 引导状态机与文案 ---
