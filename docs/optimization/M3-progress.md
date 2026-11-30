@@ -176,3 +176,60 @@
 - 200k 候选上限是内存/延迟折中；撞上限时可能漏掉更早的近期文件，已置 truncated 但未细分原因。
 - 未实现设计文档的 `index::recent` top-K 堆（本切片写范围禁止改 index.rs）。
 
+## M3 出口验收：MCP 6 工具 + CLI 集成测试（完成）
+
+> 实际基线 HEAD `2d320626`（任务卡写的 b98a501 已被推进；本次只构建、不改源码，工作树干净）。
+
+**一条命令验收**（脚本自带 PASS/FAIL 表格与退出码；默认 `-Exe target/verify-m3test/release/rust-seek.exe`，`-SeekExe` 默认同目录 seek.exe）：
+
+    cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-m3test
+    pwsh -NoProfile -ExecutionPolicy Bypass -File F:/projects/rust-seek/scripts/acceptance/test_mcp_tools.ps1
+
+退出码：0 = 全部 PASS，1 = 有 FAIL，2 = Exe/SeekExe 缺失等前置错误。可选参数：`-Exe`、`-SeekExe`、`-WorkDir`、`-CallTimeoutMs`、`-KeepFixture`（保留夹具调试）。
+脚本用 .NET Process 起 `rust-seek.exe --mcp`（env `RUST_SEEK_READONLY=1`、`RUST_SEEK_NO_UPDATE=1`，换行分隔 JSON-RPC 2.0），单进程内跑完全部断言；夹具在 `target/m3test-<时间戳>-<pid>`，结束自动删除。
+
+### 覆盖项（34 条断言，全部 PASS）
+
+| 组 | 断言 ID | 内容 |
+|---|---|---|
+| 协议 | P01-P05 | initialize 三字段 / ping={} / 未知方法 -32601 / 非法 JSON -32700 且进程不退 |
+| tools/list | T01-T03 | 恰好 6 工具、inputSchema.type=object、search/read 工具 properties 非空、serverInfo.rust_seek_schema=3 |
+| search_files | F01a/F01b/F02 | compact 展开与 full 的 (path,size,kind,mtime) 多重集一致；rank 三值可用；rank_scope ∈ {global,page}；rank=path 为 ordinal 字典序 |
+| token 预算 | F03/F04 | max_output_chars=1500 字节硬上限 + truncated/truncate_reason/next_cursor；cursor 续查 3 页不重不漏、并集=不分页前 N 条 |
+| search_text | G01-G03 | files[].matches[].line/text 结构（full）、compact 元组与 full 文件集合一致、max_matches_per_file 生效 |
+| index_stats | S01 | 21 个字段齐全（含 delta_segments/overlay_entries）、mode ∈ {writer,reader}、schema_version=3 |
+| read_snippet | R01-R05 | 区间读、around_line+context、E_NOT_FOUND、E_IS_DIRECTORY、E_BINARY_FILE |
+| recent | M01 | since_minutes 过滤（3 个文件、1 个 mtime 改老 → 只回 2 个新的，mtime 降序） |
+| 结构化错误 | E01-E05 | E_BAD_PATTERN + isError:true + 错误对象六字段；错误后 ping 仍应答；另测 E_MISSING_ARGUMENT / E_CURSOR_EXPIRED(retryable) / E_OUTPUT_TOO_SMALL |
+| CLI | C01/C02 | seek --drives / --stats --json 均 exit 0，字段齐全、mode ∈ {writer,reader} |
+| 只读性 | Z01-Z04 | index-v1.bin 前后 size/mtime 不变、子进程 exit 0、无残留、夹具清理干净 |
+
+### 实测结果（`target/verify-m3test`，rust-seek.exe sha256 `8D40F861EC34208D8F59174DC9E791F9AF8F6EB93F56C8FE7BB21C94949DF386`，pwsh 7.7.0）
+
+- 汇总：**PASS 34 / FAIL 0，退出码 0**；连续跑 2 次结果一致（幂等），单次约 2 s。
+- 协议：`protocolVersion=2025-06-18`；`serverInfo={name:rust-seek,version:5.14.0,rust_seek_schema:3}`；未知方法 -32601；非法 JSON -32700 后 `ping` 仍返回 `{}`。
+- compact/full：6 条夹具命中展开后 `(path,size,kind,mtime)` 多重集完全一致；rank=relevance/path/recent 均可用，rank_scope=page（子目录遍历口径）。
+- token 预算：`max_output_chars=1500` → 工具文本 **1,489 B**、`truncated=true`、`truncate_reason=max_output_chars`、`next_cursor` 388 B；续查 3 页（共 4 页，200 条夹具）每页 ≤1500 B、0 重复、并集 64 条 == 不分页查询前 64 条（顺序一致）。
+- search_text：full 结构正确（2 个命中文件）；compact 展开与 full 文件集合一致；`max_matches_per_file=3` 时 many.txt 的 matches 恰为 3（match_count=10 ≥ 3）。
+- index_stats：21 字段齐全，`mode=reader`，`entries=3,596,869`（本机磁盘缓存快照）。
+- read_snippet：区间 2-4 / around_line=5 context=1 → 4-6 行；不存在文件 E_NOT_FOUND、目录 E_IS_DIRECTORY、含 NUL 的 blob.bin E_BINARY_FILE，均 `isError:true` 且 `error.{code,error_code,hint,message,suggestion,retryable}` 齐全。
+- recent：`since_minutes=120` 只返回 2 个新文件（mtime -3h 的老文件被过滤），首条为最新文件。
+- CLI：`seek --drives` 与 `seek --stats --json` 均 exit 0，drives[].root 以 `/` 结尾、kind 非空；stats 字段齐全 `mode=reader`。
+- 只读性：`%LOCALAPPDATA%/rust-seek/index-v1.bin` 测试前后 `size=584,962,448 B`、`mtime=2026-11-30T12:48:07.5129358Z` 完全相同；MCP 子进程关闭 stdin 后 exit 0、无残留；夹具目录已删除。
+
+### 负向对照（证明脚本不是空转）
+
+用改动前存量构建 `target/release/rust-seek.exe`（2026-11-25，pre-M3）跑同一脚本：**PASS 13 / FAIL 21，退出码 1**。典型 FAIL：tools/list 只有 3 个工具、`serverInfo.rust_seek_schema` 缺失、`max_output_chars` 被忽略（28,683 B 未截断）、`index_stats`/`read_snippet`/`recent_modified_files` 报 unknown tool、错误对象无 code、CLI --stats 退出 2。夹具同样清理干净。
+
+### 实现缺口
+
+本轮 34/34 PASS、0 FAIL，**未发现实现缺口**，故不单列「集成测试发现的缺口」小节。
+
+### 未做 / 限制
+
+- 只测 MCP stdio 与 CLI 只读路径；不测 GUI、`--install-mcp` 真写、多客户端并发。
+- 夹具用 `target/m3test-*` 子目录根（显式 roots），不触发整盘索引建库（避免约 19 s 建索引 / 写缓存）；整盘索引行为仍由 `bench_mcp.ps1` + `verify.ps1` 覆盖。
+- 只读性断言按任务卡口径只覆盖 `index-v1.bin` 的 size/mtime；`index-v1.delta` 等其它缓存文件未断言。
+- `entries` 等数值随本机缓存而变，脚本只断言字段存在与 mode 取值，不锁数值。
+- 本次只新增/修改：`scripts/acceptance/test_mcp_tools.ps1`（新）、`docs/optimization/M3-progress.md`；构建产物在 `target/verify-m3test`，夹具在 `target/m3test-*`（已清理）。
+
