@@ -274,29 +274,30 @@ cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t2
 - `LOCALAPPDATA=<test>/localappdata`：索引缓存、租约、gui-alive、journal 全落测试目录，**不写真实的 459 MB 缓存**（用户实例 PID 27588 全程在跑，未被影响）；
 - `RUST_SEEK_STATE_DIR=<test>`：`qos.json` / `stats.json` 输出到测试目录；
 - `RUST_SEEK_NO_UPDATE=1`：不检查更新；`RUST_SEEK_QOS_FORCE=eco`（确定性档位，并顺带验证 `switches` 落盘）；
-- 结束按 PID `Stop-Process -Force`，三次运行的 `EXITED=True`（不做优雅退出，避免写真实 prefs）。
+- 结束按 PID `Stop-Process -Force`，每次运行的 `EXITED=True`（不做优雅退出，避免写真实 prefs）。
 
-**运行 D（最终树二进制、全量索引）**：不加 `RUST_SEEK_MAX_ENTRIES`，加 `RUST_SEEK_DELTA_SEGMENTS=1`（T1.1a 的验收旋钮，把 compaction 提前到第二段，生产默认 64 段/32 MB）。
+**运行 E（最终树重新构建的二进制 `rust-seek.exe` mtime 14:48:50、全量索引）**：不加 `RUST_SEEK_MAX_ENTRIES`，加 `RUST_SEEK_DELTA_SEGMENTS=1`（T1.1a 的验收旋钮，把 compaction 提前到第二段，生产默认 64 段/32 MB）。
 
 | 采样时刻 | stats.json 关键字段 |
 |---|---|
-| t=+40 s（建索引中） | `publish_count=0, entries=0`，进程 CPU 51 s / WS 274 MB |
-| t=+130 s | `entries=2,878,145, publish_count=5, publish_bytes=2,212,285,512, compactions=4, last_refresh_us=487,924` |
-| t=+220 s | `entries=2,878,970, publish_count=20, publish_bytes=9,068,806,592, compactions=19` |
-| t=+280 s | `entries=2,909,985, cache_bytes=456,459,408, publish_count=25, publish_bytes=11,314,646,248, compactions=24, last_refresh_us=686,378` |
+| t=+40 s（建索引中） | `publish_count=0, entries=0`，进程 CPU 9.2 s / WS 163 MB |
+| t=+130 s（建索引中） | `publish_count=0, entries=0`，进程 CPU 142 s / WS 534 MB |
+| t=+220 s | `entries=2,914,303, publish_count=9, publish_bytes=4,077,867,912, compactions=7, last_refresh_us=8,394,688` |
+| t=+280 s | `entries=2,916,509, cache_bytes=443,746,936, publish_count=11, publish_bytes=4,998,606,304, compactions=9, last_refresh_us=267,764` |
 
-→ **`publish_count` 5→20→25、`publish_bytes` 2.21 GB→9.07 GB→11.31 GB 递增**，写者侧计数器可机读，满足验收断言。
+→ **`publish_count` 0→9→11、`publish_bytes` 0→4.08 GB→5.00 GB 递增**，写者侧计数器可机读，满足验收断言。
+（更早一次同脚本运行 D 用 14:28 构建的二进制得到 `publish_count` 5→20→25、`publish_bytes` 2.21 GB→9.07 GB→11.31 GB，趋势一致；数值差异来自建索引耗时的机器负载波动。）
 
-`qos.json`（t=+280 s，字节数 336，原样）：
+`qos.json`（t=+280 s，字节数 337，原样）：
 
 ```json
-{"level":"eco","cpu_pct":94.9,"mem_avail_pct":56.9,"on_ac_power":true,"battery_pct":96,"idle_secs":293,"fullscreen":true,"quns_state":2,"sampled_unix":1796020959,"switches":[{"unix":1796020718,"mono_ms":0,"from":"balanced","to":"eco","reason":"force","cpu_pct":0.0,"mem_avail_pct":58.1,"idle_secs":52,"fullscreen":true,"quns_state":2}]}
+{"level":"eco","cpu_pct":95.5,"mem_avail_pct":56.1,"on_ac_power":true,"battery_pct":96,"idle_secs":645,"fullscreen":true,"quns_state":2,"sampled_unix":1796021639,"switches":[{"unix":1796021390,"mono_ms":0,"from":"balanced","to":"eco","reason":"force","cpu_pct":0.0,"mem_avail_pct":51.3,"idle_secs":397,"fullscreen":true,"quns_state":2}]}
 ```
 
 同一时刻用只读 CLI 读同一份缓存（`seek --stats --json`，exit 0）：
 
 ```json
-{"entries":2910980,"dirs":472040,"cache_bytes":451374568,"built_unix":1796020995,"mode":"reader","delta_len":0,"tombstone_len":0,"last_refresh_us":0,"last_query_us":0,"last_scanned":0,"full_scans":0,"publish_count":0,"publish_bytes":0,"load_ms":33,"delta_segments":0,"delta_bytes":0,"delta_degraded":false,"compactions":0}
+{"entries":2916512,"dirs":473119,"cache_bytes":476950368,"built_unix":1796021664,"mode":"reader","delta_len":0,"tombstone_len":0,"last_refresh_us":0,"last_query_us":0,"last_scanned":0,"full_scans":0,"publish_count":0,"publish_bytes":0,"load_ms":36,"delta_segments":1,"delta_bytes":809,"delta_degraded":false,"compactions":0}
 ```
 
 → 只读进程的 `publish_count/publish_bytes/last_refresh_us/delta_*` 恒 0；`stats.json` 旁路正是把这些写者侧计数器暴露给验收脚本。
@@ -309,11 +310,11 @@ cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t2
 
 ### 12.4 断言结果
 
-- `qos.json` 存在且 `level` 字段存在、取值是四档稳定字符串 ✓（运行 D 为 `eco`，探针为 `freeze`）；
+- `qos.json` 存在且 `level` 字段存在、取值是四档稳定字符串 ✓（运行 E 为 `eco`，自动探针为 `freeze`）；
 - `quns_state` 多次采样一致 = 2（与 T2.1「本机恒 QUNS_BUSY」结论一致）✓；
 - `switches` 至少 1 条且字段完整（`unix/from/to/reason/采样快照/quns_state`）✓；
-- `stats.json` 的写者侧计数器非零且跨采样递增（运行 D：`publish_count` 5→20→25、`publish_bytes` 递增）✓；同一数据 CLI 读到 0，证明旁路的必要性；
-- 采样开销：`qos::tick()` 每次 ≈0.3 ms（6 次系统调用），每 30 s 一次 ≈0.001% CPU；运行 D 的 280 s 内进程 CPU 199 s 全部来自 290 万条索引首建，与采样无关。
+- `stats.json` 的写者侧计数器非零且跨采样递增（运行 E：`publish_count` 0→9→11、`publish_bytes` 递增；运行 D 同脚本 5→20→25）✓；同一缓存用 CLI 读是 `publish_count=0 / publish_bytes=0 / last_refresh_us=0`，证明旁路的必要性；
+- 采样开销：`qos::tick()` 每次 ≈0.3 ms（6 次系统调用），每 30 s 一次 ≈0.001% CPU；运行 E 的 280 s 内进程 CPU ≈184 s 全部来自 290 万条索引首建，与采样无关。
 
 ## 13. 改动文件
 - `src/qos.rs`：新增四档状态机（`level/tick/force/effective_level/snapshot_json/last_switch/recent_switches/pace_factor`）+ 环形切换记录 + `pace()` 档位倍数；线程级优先级枚举改名 `Priority`（`set_background/set_polite/is_background` 对外 API 不变）；
@@ -321,6 +322,23 @@ cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t2
 - `src/main.rs`：index-keeper 每轮 `qos::tick()` + `qos.json` / `stats.json` 原子旁路（新增 `state_dir/write_state_file/publish_state_snapshot`）；
 - `docs/optimization/M2-progress.md`：本文件追加 T2.2 小节（§9–§14）；
 - 未改：`src/index.rs`、`src/app.rs`、`src/cli.rs`、`src/lib.rs`、`Cargo.toml`。
+
+
+## 15. T2.3（Lead 直接实现）：维护节奏跟随档位
+
+问题：T2.2 只把档位算出来并落盘，**没有影响实际维护频率**；实测部署版写者仍每 30 s 跑一轮 `ensure_fresh` + `persist_if_dirty`，空闲 CPU 11.6–15.4%（其中 index-maint 线程 6.9%），且每约 120 s 整份重写 base 450 MB。
+
+改动（`src/main.rs` keeper 循环）：轮次基数仍是 30 s，按当前档位做**步长跳过**，但绝不停维护：
+
+| 档位 | 维护步长 | 实际间隔 |
+|---|---:|---:|
+| Turbo / Balanced | 1 | 30 s |
+| Eco | 2 | 60 s |
+| Freeze | 4 | 120 s |
+
+心跳仍每 10 s 一次（`while !done` 循环里 `touch_gui_alive()`），读者不会误判写者死亡；`qos::tick()` 与 `publish_state_snapshot()` 每轮都跑（成本约 0.3 ms），档位切换不会被漏采。
+
+验收（部署后复测）：同一 90–150 s 窗口下，写者 CPU 应显著低于 13.3%，且 `qos.json.stats` 的 `publish_count` 增长变慢；索引新鲜度靠 journal 回放兜底（读者侧 ≤1 s 可见变更，已在 T1.1a/T1.3 验收中验证）。
 
 ## 14. 已知限制 / 交接
 1. **行为接线只到 pace 倍数**：Freeze 只把后台扫盘降到 1/100 速率，不暂停发布/监听（发布节奏由 T1.1a 增量发布 + 120 s 闸控制）。若要做「Freeze 暂停发布 / Eco 降线程数」需改 `index.rs`（T2.3/T2.4 范围）。

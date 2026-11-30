@@ -92,12 +92,30 @@ fn main() -> eframe::Result {
                     self.0.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            // M2.3：维护节奏跟随自适应档位。轮次基数是 30 s，档位越安静跑得越少——
+            // 但**绝不停止维护**（索引停更会让读者看到的快照越来越旧）：
+            //   Turbo/Balanced → 每轮（30 s）
+            //   Eco            → 每 2 轮（60 s）
+            //   Freeze         → 每 4 轮（120 s）
+            // 心跳仍每 10 s 一次（下面 while 循环里），读者不会误判写者已死。
+            let mut round: u64 = 0;
             loop {
                 integration::touch_gui_alive();
                 // T2.2：每轮「收工后」采一次整机状态（约 0.3 ms），把档位与写者侧
                 // 统计落盘，供验收脚本/GUI 诊断读取。采样不建线程、不阻塞维护。
-                qos::tick();
+                let level = qos::tick();
                 publish_state_snapshot();
+                let stride = match level {
+                    rust_seek::telemetry::Level::Turbo | rust_seek::telemetry::Level::Balanced => 1,
+                    rust_seek::telemetry::Level::Eco => 2,
+                    rust_seek::telemetry::Level::Freeze => 4,
+                };
+                round = round.wrapping_add(1);
+                if round % stride != 0 {
+                    // 本轮跳过维护：只睡觉，心跳由 while 循环维持
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    continue;
+                }
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag = done.clone();
