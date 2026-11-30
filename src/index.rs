@@ -426,26 +426,31 @@ fn delta_refresh_mode(index: &Index) -> bool {
     index.items().len() >= delta_refresh_min_items()
 }
 
-/// 内存覆盖层条目上限（added + removed）。查询阶段叠加覆盖层要遍历 added，
-/// 不设上限会随运行时间变慢；超限就 compaction 一次（整份重写 base 后覆盖层清空）。
-/// `RUST_SEEK_DELTA_OVERLAY_MAX` 可覆盖（测试/调参用）。
-const DELTA_OVERLAY_MAX_DEFAULT: usize = 200_000;
+/// 内存覆盖层条目上限（added + removed）。
+///
+/// 查询阶段叠加覆盖层必须遍历 added 并逐条跑 matcher，覆盖层随 ambient 变更无限
+/// 增长时热查询会从 7 ms 涨到 35 ms（T1.1e 生产实测：355 万条 base + 8.2 MB delta）。
+/// 所以只要**超过**上限就在写者侧做一次 base compaction（overlay 折进 base 后归零）。
+/// 默认 5 万条的来源：T1.1e 在「355 万条真实 base + 5 万条 overlay」实测命中 P95
+/// 24–28 ms（改前同一夹具 35.4 ms），仍能把 30 ms 门槛压在下面；再大就没有余量了。
+/// `RUST_SEEK_OVERLAY_COMPACT_ENTRIES` 可覆盖（测试/调参用）。
+const OVERLAY_COMPACT_ENTRIES_DEFAULT: usize = 50_000;
 
-fn delta_overlay_max_entries() -> usize {
-    std::env::var("RUST_SEEK_DELTA_OVERLAY_MAX")
+fn overlay_compact_entries() -> usize {
+    std::env::var("RUST_SEEK_OVERLAY_COMPACT_ENTRIES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n >= 1_000)
-        .unwrap_or(DELTA_OVERLAY_MAX_DEFAULT)
+        .unwrap_or(OVERLAY_COMPACT_ENTRIES_DEFAULT)
 }
 
-/// 覆盖层条目数是否到了必须 compaction 的规模（纯函数便于单测）。
+/// 覆盖层条目数是否**超过** compaction 上限（严格大于；纯函数便于单测）。
 fn overlay_over_limit(entries: usize, limit: usize) -> bool {
-    entries >= limit
+    entries > limit
 }
 
 fn overlay_needs_compaction(index: &Index) -> bool {
-    overlay_over_limit(index.overlay.entries(), delta_overlay_max_entries())
+    overlay_over_limit(index.overlay.entries(), overlay_compact_entries())
 }
 
 /// 事件驱动刷新的最小间隔（毫秒）：写者空闲时环境变更也持续不断，监听线程
@@ -1278,6 +1283,9 @@ pub struct IndexStats {
     pub compactions: u64,
     /// T1.1d：写者侧「只重写 delta」的自压缩次数（把历史段折叠成 1 段，不动 base）
     pub delta_compactions: u64,
+    /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
+    /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
+    pub overlay_entries: usize,
 }
 
 impl IndexStats {
@@ -1290,7 +1298,7 @@ impl IndexStats {
                 "\"last_refresh_us\":{},\"last_query_us\":{},\"last_scanned\":{},",
                 "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
                 "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
-                "\"compactions\":{},\"delta_compactions\":{}}}"
+                "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -1311,13 +1319,14 @@ impl IndexStats {
             self.delta_degraded,
             self.compactions,
             self.delta_compactions,
+            self.overlay_entries,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1337,6 +1346,7 @@ impl IndexStats {
             self.delta_degraded,
             self.compactions,
             self.delta_compactions,
+            self.overlay_entries,
         )
     }
 }
@@ -1344,9 +1354,14 @@ impl IndexStats {
 /// 索引指标快照。持索引锁只取字段、立即释放；`cache_bytes` / `reader_mode`
 /// 的 IO 都在锁外做（锁内不做任何 IO）。
 pub fn stats() -> IndexStats {
-    let (entries, dirs, built_unix) = match lock().as_ref() {
-        Some(ix) => (ix.items().len(), ix.dirs().len(), ix.built_unix),
-        None => (0, 0, 0),
+    let (entries, dirs, built_unix, overlay_entries) = match lock().as_ref() {
+        Some(ix) => (
+            ix.items().len(),
+            ix.dirs().len(),
+            ix.built_unix,
+            ix.overlay.entries(),
+        ),
+        None => (0, 0, 0, 0),
     };
     IndexStats {
         entries,
@@ -1370,6 +1385,7 @@ pub fn stats() -> IndexStats {
         delta_degraded: DELTA_DEGRADED.load(Ordering::Relaxed),
         compactions: STATS_COMPACTIONS.load(Ordering::Relaxed),
         delta_compactions: STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed),
+        overlay_entries,
     }
 }
 
@@ -6163,26 +6179,40 @@ fn delta_self_compact_bytes() -> u64 {
         .unwrap_or(DELTA_SELF_COMPACT_BYTES_DEFAULT)
 }
 
-/// 纯函数：是否该自压缩。
+/// T1.1e：delta 压缩判定结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelfCompactVerdict {
+    /// 不必动：体积与段数都没超阈值。
+    Skip,
+    /// 只重写 delta（折叠历史段成 1 段）：写盘量小，且确实能缩小。
+    Fold,
+    /// 折叠无法显著缩小（或只有 1 段、没有历史可折）⇒ delta 大本身就意味着
+    /// 覆盖层大，只重写 delta 是纯写放大，必须升级为 base compaction。
+    EscalateBase,
+}
+
+/// 纯函数：自压缩判定（T1.1e 修正版）。
 ///
-/// - 段数**超过**阈值 ⇒ 必压（折掉历史段的解码成本）；
-/// - 体积超过阈值 ⇒ 只在能显著缩小时压（折叠后体积 < 当前的 3/4）。否则「覆盖层
-///   本身就有好几 MB」时每次 append 都会重写同样大的 delta，写放大反而比不压更差。
-/// - 只有 1 段时不压：没有历史段可折，重写只会白付一次 IO。
-fn delta_self_compact_wanted(
+/// - 体积**超过**上限：能显著缩小（折叠后 < 当前的 3/4 且有多段可折）⇒ 只重写 delta；
+///   否则升级为 base compaction——这条正是 T1.1e 修的生产回归：变更路径互不相同时
+///   折叠不缩小，旧逻辑直接「跳过」，导致 delta 与 overlay 一起无限涨。
+/// - 体积未超但段数**超过**上限 ⇒ 仍自压缩（折掉历史段的解码成本）。
+/// - 只有 1 段且体积未超 ⇒ 不压（没有历史段可折，重写只会白付一次 IO）。
+fn delta_self_compact_verdict(
     segments: u64,
     bytes: u64,
     folded_bytes: u64,
     max_segments: u64,
     max_bytes: u64,
-) -> bool {
-    if segments <= 1 {
-        return false;
+) -> SelfCompactVerdict {
+    if bytes > max_bytes {
+        let foldable = segments > 1 && folded_bytes.saturating_mul(4) < bytes.saturating_mul(3);
+        return if foldable { SelfCompactVerdict::Fold } else { SelfCompactVerdict::EscalateBase };
     }
     if segments > max_segments {
-        return true;
+        return SelfCompactVerdict::Fold;
     }
-    bytes > max_bytes && folded_bytes.saturating_mul(4) < bytes.saturating_mul(3)
+    SelfCompactVerdict::Skip
 }
 
 fn delta_path_for(base: &Path) -> PathBuf {
@@ -6612,6 +6642,11 @@ fn materialize_overlay(index: &mut Index) -> bool {
 /// compaction 是低频事件（阈值级），这次停顿可以接受。每轮刷新仍是 O(变更)。
 fn compact_and_publish() -> bool {
     let Some(path) = cache_path() else { return false };
+    compact_and_publish_to(&path)
+}
+
+/// [`compact_and_publish`] 的本体：发布目标显式传入（单测用临时目录，绝不动真实缓存）。
+fn compact_and_publish_to(path: &Path) -> bool {
     // 与 publish_cache 同一把跨进程租约：同一时刻只允许一个进程重写整份缓存
     let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
         crate::lease::Acquire::Busy => return false,
@@ -6633,7 +6668,7 @@ fn compact_and_publish() -> bool {
         bump_content_gen();
         (CONTENT_GEN.load(Ordering::SeqCst), backup)
     };
-    let ok = publish_to(&path);
+    let ok = publish_to(path);
     if ok {
         // 覆盖层与「还没落盘的增量操作」都已经写进新 base：清掉，别在下一轮重复 append
         delta_clear_unflushed();
@@ -7040,17 +7075,68 @@ fn delta_name_of(path: &str) -> &str {
     path.rfind('/').map_or(path, |i| &path[i + 1..])
 }
 
-/// overlay 用的根范围判断：与 base 的 `norm_prefix` 同口径；大小写不一致时
-/// 放宽为忽略大小写（base 那条路径走 loose 线性比，overlay 照做，避免漏）。
-fn delta_in_roots(roots: &[String], path: &str) -> bool {
-    if roots.is_empty() {
-        return true;
+/// T1.1e：遍历覆盖层 `added` 中「落在 roots 下」的条目。
+///
+/// 改前这里是「每条 added 都对每个 root 调一次 `norm_prefix`」——roots 非空时
+/// 每条目至少 2 次 String 分配，5 万条 overlay 光分配就吃掉十几毫秒（生产热查询
+/// 35 ms 的主因之一）。`added` 已按路径升序，所以按 roots 前缀二分出区间，
+/// 只访问命中的那几段；整机（roots 为空）仍全扫，但不再有任何前缀分配。
+///
+/// 大小写：二分是字节序精确匹配。某个 root 的区间为空 ⇒ 多半是用户输入的大小写
+/// 与索引不一致（Windows 大小写不敏感），退回整表 + 忽略大小写比较（与改前
+/// `delta_in_roots` 语义一致；与 base 那条查询的 `loose` 回退同一口径）。
+fn for_each_overlay_added_in_roots<'a, F>(
+    added: &'a [(String, u64, u64, bool)],
+    roots: &[String],
+    mut visit: F,
+) where
+    F: FnMut(&'a (String, u64, u64, bool)),
+{
+    if added.is_empty() {
+        return;
     }
-    roots.iter().any(|root| {
+    if roots.is_empty() {
+        for e in added {
+            visit(e);
+        }
+        return;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(roots.len());
+    let mut loose: Vec<String> = Vec::new();
+    for root in roots {
         let prefix = norm_prefix(root);
-        path.get(..prefix.len())
-            .map_or(false, |head| head == prefix || head.eq_ignore_ascii_case(&prefix))
-    })
+        let (lo, hi) = overlay_prefix_bounds(added, &prefix);
+        if hi > lo {
+            ranges.push((lo, hi));
+        } else {
+            loose.push(prefix);
+        }
+    }
+    if loose.is_empty() {
+        // roots 可能嵌套或重复：先排序归并，保证每条 added 只访问一次（结果不重复）
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        for (lo, hi) in merged {
+            for e in &added[lo..hi] {
+                visit(e);
+            }
+        }
+        return;
+    }
+    for e in added {
+        if loose.iter().any(|p| {
+            e.0.get(..p.len())
+                .map_or(false, |head| head.eq_ignore_ascii_case(p))
+        }) {
+            visit(e);
+        }
+    }
 }
 
 /// 把覆盖层套到 `query_with` 的结果上：先删墓碑、再用 overlay 元数据覆盖同路径
@@ -7081,19 +7167,21 @@ fn apply_overlay_to_query<M: ItemMatcher + ?Sized>(
             }
         }
         let seen: HashSet<String> = hits.iter().map(|h| h.path.clone()).collect();
-        for (path, size, mtime, is_dir) in &overlay.added {
+        // T1.1e：只访问落在 roots 前缀区间里的 added（整机查询仍全扫，但无前缀分配）
+        for_each_overlay_added_in_roots(&overlay.added, roots, |e| {
+            let (path, size, mtime, is_dir) = (&e.0, e.1, e.2, e.3);
             if seen.contains(path.as_str()) {
-                continue;
+                return;
             }
             let name = delta_name_of(path);
-            if !exts.is_empty() && (*is_dir || !ext_matches(name, exts)) {
-                continue;
+            if !exts.is_empty() && (is_dir || !ext_matches(name, exts)) {
+                return;
             }
-            if !delta_in_roots(roots, path) || !matcher.matches(name, path) {
-                continue;
+            if !matcher.matches(name, path) {
+                return;
             }
-            hits.push(Hit { path: path.clone(), size: *size, mtime: *mtime, is_dir: *is_dir });
-        }
+            hits.push(Hit { path: path.clone(), size, mtime, is_dir });
+        });
     }
     if hits.len() > max {
         hits.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -7126,18 +7214,16 @@ fn apply_overlay_to_candidates(
             }
         }
         let seen: HashSet<String> = hits.iter().map(|h| h.path.clone()).collect();
-        for (path, size, mtime, is_dir) in &overlay.added {
-            if *is_dir || seen.contains(path.as_str()) {
-                continue;
+        for_each_overlay_added_in_roots(&overlay.added, roots, |e| {
+            let (path, size, mtime, is_dir) = (&e.0, e.1, e.2, e.3);
+            if is_dir || seen.contains(path.as_str()) {
+                return;
             }
             if !exts.is_empty() && !ext_matches(delta_name_of(path), exts) {
-                continue;
+                return;
             }
-            if !delta_in_roots(roots, path) {
-                continue;
-            }
-            hits.push(Hit { path: path.clone(), size: *size, mtime: *mtime, is_dir: false });
-        }
+            hits.push(Hit { path: path.clone(), size, mtime, is_dir: false });
+        });
     }
     if hits.len() > max {
         hits.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -7381,34 +7467,44 @@ fn delta_compaction_ops(
     Some((segments.len() as u64, raw.len() as u64, ops))
 }
 
-/// 检查阈值并执行一次自压缩（调用方负责跨进程租约；测试直接调本函数）。
-/// 返回 true = 本次确实重写了 delta。任何异常都返回 false 且不碰旧文件。
-fn self_compact_delta(base: &Path) -> bool {
+/// 读 delta 文件并给出压缩判定 + 折叠后的等效操作集。
+///
+/// `None` = 文件缺失 / base 换代 / 结构损坏（调用方一律「不动它」，交给 base
+/// compaction 兜底）。任何异常都不碰旧文件。
+fn delta_self_compact_plan(base: &Path) -> Option<(SelfCompactVerdict, Vec<DeltaOp>)> {
     let dpath = delta_path_for(base);
-    let Ok(md) = std::fs::metadata(&dpath) else { return false };
+    let md = std::fs::metadata(&dpath).ok()?;
     if !md.is_file() {
-        return false;
+        return None;
     }
-    let Some((base_unix, tag)) = read_base_identity(base) else { return false };
-    let Ok(raw) = std::fs::read(&dpath) else { return false };
-    let Some((segments, bytes, ops)) = delta_compaction_ops(&raw, base_unix, tag) else {
-        return false;
-    };
+    let (base_unix, tag) = read_base_identity(base)?;
+    let raw = std::fs::read(&dpath).ok()?;
+    let (segments, bytes, ops) = delta_compaction_ops(&raw, base_unix, tag)?;
     let folded_bytes = (DELTA_HDR
         + ops
             .iter()
             .map(|o| DELTA_OP_HDR + o.path.len().min(u16::MAX as usize))
             .sum::<usize>()) as u64;
-    if !delta_self_compact_wanted(
+    let verdict = delta_self_compact_verdict(
         segments,
         bytes,
         folded_bytes,
         delta_self_compact_segments(),
         delta_self_compact_bytes(),
-    ) {
-        return false;
+    );
+    Some((verdict, ops))
+}
+
+/// 检查阈值并执行一次**只重写 delta** 的自压缩（测试直接调本函数）。
+/// 返回 true = 本次确实重写了 delta。任何异常都返回 false 且不碰旧文件。
+///
+/// 生产入口走 [`self_compact_delta_if_needed`]（还要处理「升级为 base compaction」）。
+#[cfg(test)]
+fn self_compact_delta(base: &Path) -> bool {
+    match delta_self_compact_plan(base) {
+        Some((SelfCompactVerdict::Fold, ops)) => compact_delta_file(base, &ops),
+        _ => false,
     }
-    compact_delta_file(base, &ops)
 }
 
 /// 生产入口：追加成功后检查一次（写者侧）。跨进程租约与 append 共用，保证
@@ -7423,7 +7519,20 @@ fn self_compact_delta_if_needed() -> bool {
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
-    self_compact_delta(&base)
+    let Some((verdict, ops)) = delta_self_compact_plan(&base) else { return false };
+    match verdict {
+        SelfCompactVerdict::Skip => false,
+        SelfCompactVerdict::Fold => compact_delta_file(&base, &ops),
+        // T1.1e：delta 超过体积阈值却折不小（变更路径互不相同）⇒ overlay 本身就有
+        // 几万条，只重写 delta 是白付写放大，必须把 base + overlay 合并成新 base。
+        // 失败保持现状：覆盖层与积压都还在，下一轮 append / 刷新线程会重试。
+        SelfCompactVerdict::EscalateBase => {
+            if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+                eprintln!("[debug] delta 体积超限且折叠无效 ⇒ 升级为 base compaction");
+            }
+            compact_and_publish()
+        }
+    }
 }
 
 /// 生产写法：拿跨进程发布租约再 append，保证同一时刻只有一个进程写 delta。
@@ -9703,15 +9812,603 @@ mod tests {
         );
     }
 
-    /// 覆盖层超限 ⇒ compaction 判定（纯函数）；阈值必须有界且可调。
+    /// 覆盖层超限 ⇒ compaction 判定（纯函数）；阈值必须有界、可调，且严格「超过」才触发。
     #[test]
     fn overlay_limit_triggers_compaction_decision() {
         assert!(!overlay_over_limit(199, 200));
-        assert!(overlay_over_limit(200, 200));
+        assert!(!overlay_over_limit(200, 200), "等于阈值不能触发（T1.1e：严格大于）");
+        assert!(overlay_over_limit(201, 200));
         assert!(overlay_over_limit(10_000, 200));
-        assert!(delta_overlay_max_entries() >= 1_000, "覆盖层上限必须存在且有下界");
+        if std::env::var_os("RUST_SEEK_OVERLAY_COMPACT_ENTRIES").is_none() {
+            assert_eq!(overlay_compact_entries(), 50_000, "默认覆盖层上限必须是 5 万条");
+        }
+        assert!(overlay_compact_entries() >= 1_000, "覆盖层上限必须存在且有下界");
         let idx = synth(&["D:/a.txt"]);
         assert!(!overlay_needs_compaction(&idx), "空覆盖层不该触发 compaction");
+        // 用真实 overlay 条目数驱动判定：等于上限不触发，多一条触发
+        let limit = overlay_compact_entries();
+        let mut idx = synth(&["D:/a.txt"]);
+        idx.overlay = t11e_overlay_n(limit);
+        assert_eq!(idx.overlay.entries(), limit);
+        assert!(!overlay_needs_compaction(&idx), "等于上限不能触发");
+        idx.overlay = t11e_overlay_n(limit + 1);
+        assert!(overlay_needs_compaction(&idx), "超过上限必须触发 base compaction");
+    }
+
+    // ---------- T1.1e：覆盖层规模上限 + 查询侧前缀区间扫描 ----------
+
+    /// 环境变量守卫：用例结束恢复原值（多个用例并发跑，不能污染别的用例）。
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> EnvGuard {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, val);
+            EnvGuard(key, old)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// 造 n 条互不相同的覆盖层新增（模拟「变更路径互不相同」的 ambient 变更）。
+    fn t11e_overlay_n(n: usize) -> DeltaOverlay {
+        let ops: Vec<DeltaOp> = (0..n)
+            .map(|i| DeltaOp::set(&format!("D:/o/{i:06}.txt"), i as u64, i as u64, i % 100 == 0))
+            .collect();
+        DeltaOverlay::from_ops(&ops)
+    }
+
+    /// 带子树/边界/中文/大小写混合的样例覆盖层。
+    fn t11e_sample_overlay() -> DeltaOverlay {
+        DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/work/a.txt", 1, 1, false),
+            DeltaOp::set("D:/work/sub/b.txt", 2, 2, false),
+            DeltaOp::set("D:/work/sub/deep/c.txt", 3, 3, false),
+            DeltaOp::set("D:/work/subf/x.txt", 7, 7, false),
+            DeltaOp::set("D:/work2/d.txt", 4, 4, false),
+            DeltaOp::set("D:/work3.txt", 5, 5, false),
+            DeltaOp::set("D:/other/e.txt", 6, 6, false),
+            DeltaOp::set("D:/归档/报告.md", 8, 8, false),
+        ])
+    }
+
+    /// helper 实际访问到的 added 路径（按访问顺序）。
+    fn t11e_visit(overlay: &DeltaOverlay, roots: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for_each_overlay_added_in_roots(&overlay.added, roots, |e| out.push(e.0.clone()));
+        out
+    }
+
+    /// 改前的语义（每条 added 对每个 root 比前缀，大小写不一致时忽略大小写）：
+    /// 前缀区间扫描必须与它完全等价——不漏（假阴性）也不多（假阳性）。
+    fn t11e_naive(overlay: &DeltaOverlay, roots: &[String]) -> Vec<String> {
+        let prefixes: Vec<String> = roots.iter().map(|r| norm_prefix(r)).collect();
+        overlay
+            .added
+            .iter()
+            .filter(|e| {
+                prefixes.is_empty()
+                    || prefixes.iter().any(|p| {
+                        e.0.get(..p.len())
+                            .map_or(false, |h| h == p.as_str() || h.eq_ignore_ascii_case(p))
+                    })
+            })
+            .map(|e| e.0.clone())
+            .collect()
+    }
+
+    /// stats：overlay_entries 必须等于 added+removed，并出现在 JSON / 逐行输出里。
+    #[test]
+    fn overlay_entries_stats_field() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = WriterMode::enter();
+        let mut index = tiny_index();
+        index.overlay = DeltaOverlay::from_ops(&[
+            DeltaOp::set("C:/a/new.txt", 1, 2, false),
+            DeltaOp::del("C:/a/two.rs"),
+            DeltaOp::set("D:/b/新目录", dir_item_size(), 3, true),
+        ]);
+        assert_eq!(index.overlay.entries(), 3);
+        *lock() = Some(Box::new(index));
+
+        let st = stats();
+        assert_eq!(st.overlay_entries, 3, "overlay_entries 必须等于 added+removed");
+        let json = st.to_json();
+        assert!(
+            json.contains("\"overlay_entries\":3"),
+            "JSON 必须暴露 overlay_entries：{json}"
+        );
+        assert!(st.to_lines().contains("overlay_entries: 3"), "逐行输出必须带 overlay_entries");
+
+        *lock() = None;
+    }
+
+    /// 阈值可被环境变量覆盖（测试/调参入口），且恢复后回到 5 万条默认。
+    #[test]
+    fn overlay_compact_threshold_env_override() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let default = overlay_compact_entries();
+        {
+            let _env = EnvGuard::set("RUST_SEEK_OVERLAY_COMPACT_ENTRIES", "1234");
+            assert_eq!(overlay_compact_entries(), 1234);
+            assert!(!overlay_over_limit(1234, overlay_compact_entries()));
+            assert!(overlay_over_limit(1235, overlay_compact_entries()));
+        }
+        assert_eq!(overlay_compact_entries(), default, "用例结束必须恢复原阈值");
+    }
+
+    /// 前缀区间定位：各种子目录 / 边界 / 整机 roots 都与改前线性筛完全一致。
+    #[test]
+    fn overlay_prefix_ranges_match_naive_subdir() {
+        let overlay = t11e_sample_overlay();
+        let cases: &[&[&str]] = &[
+            &["D:/work"],
+            &["D:/work/"],
+            &["D:/work/sub"],
+            &["D:/work/sub/deep"],
+            &["D:/"],
+            &["D:/other"],
+            &["D:/work", "D:/other"],
+            &["D:/工作"],
+            &["D:/work2"],
+            &["D:/work3"],
+            &["D:/nonexistent"],
+        ];
+        for roots in cases {
+            let roots: Vec<String> = roots.iter().map(|s| s.to_string()).collect();
+            let got = t11e_visit(&overlay, &roots);
+            let want = t11e_naive(&overlay, &roots);
+            assert_eq!(got, want, "roots={roots:?} 前缀区间结果与线性筛不一致");
+        }
+        // 前缀边界：sub 只命中 sub/ 子树，不含 subf
+        let sub = t11e_visit(&overlay, &["D:/work/sub".to_string()]);
+        assert!(sub.iter().all(|p| p.starts_with("D:/work/sub/")), "sub 区间混入邻居: {sub:?}");
+        assert!(!sub.iter().any(|p| p.contains("subf")), "sub 不能吃掉 subf");
+    }
+
+    /// 子目录查询不再扫全量覆盖层：访问条数 = 该子树条数（5 万条里只碰 3 条）。
+    #[test]
+    fn overlay_prefix_ranges_skip_outside_subtree() {
+        let mut overlay = t11e_overlay_n(50_000);
+        overlay.apply_ops(&[
+            DeltaOp::set("D:/sparse/a.txt", 1, 1, false),
+            DeltaOp::set("D:/sparse/b.txt", 2, 2, false),
+            DeltaOp::set("D:/sparse/sub/c.txt", 3, 3, false),
+        ]);
+        assert_eq!(overlay.added.len(), 50_003);
+        let got = t11e_visit(&overlay, &["D:/sparse".to_string()]);
+        assert_eq!(got.len(), 3, "子目录查询只能访问该子树内的覆盖层条目: {got:?}");
+        assert_eq!(got, t11e_naive(&overlay, &["D:/sparse".to_string()]));
+        // 整机 roots 仍全扫（语义要求，无法避免），但路径必须一条不差
+        let all = t11e_visit(&overlay, &[]);
+        assert_eq!(all.len(), overlay.added.len());
+    }
+
+    /// roots 为空仍全扫；嵌套/重复 roots 只访问一次（结果不重复）。
+    #[test]
+    fn overlay_prefix_ranges_empty_roots_and_nested_no_dup() {
+        let overlay = t11e_sample_overlay();
+        assert_eq!(t11e_visit(&overlay, &[]).len(), overlay.added.len(), "整机 roots 必须全扫");
+        let roots = vec![
+            "D:/".to_string(),
+            "D:/work".to_string(),
+            "D:/work/".to_string(),
+            "D:/work/sub".to_string(),
+            "D:/work".to_string(), // 重复 root
+        ];
+        let got = t11e_visit(&overlay, &roots);
+        let mut dedup = got.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(got.len(), dedup.len(), "嵌套/重复 roots 不能重复访问: {got:?}");
+        assert_eq!(got, t11e_naive(&overlay, &roots));
+    }
+
+    /// root 大小写与索引不一致：退回整表忽略大小写（与改前语义一致，绝不漏）。
+    #[test]
+    fn overlay_prefix_ranges_case_insensitive_fallback() {
+        let overlay = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/Work/Sub/One.txt", 1, 1, false),
+            DeltaOp::set("D:/Work/Sub/Two.txt", 2, 2, false),
+            DeltaOp::set("D:/Work/Other.txt", 3, 3, false),
+            DeltaOp::set("D:/work/lower.txt", 4, 4, false),
+            DeltaOp::set("D:/elsewhere/x.txt", 5, 5, false),
+        ]);
+        let roots = vec!["d:/work/sub".to_string()];
+        let got = t11e_visit(&overlay, &roots);
+        assert_eq!(got, t11e_naive(&overlay, &roots), "大小写回退必须与改前语义一致");
+        assert_eq!(got.len(), 2, "应命中 One/Two（忽略大小写）: {got:?}");
+    }
+
+    /// delta 体积超限且折叠不能显著缩小 ⇒ 真实 delta 文件上给出 EscalateBase。
+    #[test]
+    fn delta_self_compact_plan_escalates_when_unshrinkable() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_delta_writer_state();
+        let (dir, path) = t11c_publish_base("t11e-escalate");
+        t11d_append_rounds(&path, 5);
+        let (segs, bytes) = t11d_segments_and_bytes(&delta_path_for(&path));
+        assert!(segs > 1 && bytes > 0);
+        // 把体积阈值压到 1 字节：变更路径互不相同 ⇒ 折叠后体积≈原体积，折不动
+        let _env_bytes = EnvGuard::set("RUST_SEEK_DELTA_COMPACT_BYTES", "1");
+        let _env_segs = EnvGuard::set("RUST_SEEK_DELTA_COMPACT_SEGMENTS", "100000");
+        let (verdict, ops) = delta_self_compact_plan(&path).expect("delta 可解析");
+        assert_eq!(
+            verdict,
+            SelfCompactVerdict::EscalateBase,
+            "折不动必须升级 base compaction"
+        );
+        assert!(!ops.is_empty(), "升级判定也要能拿到等效操作集");
+        // 只重写 delta 的旧入口在这种情况下必须拒绝（不能白付写放大）
+        assert!(!self_compact_delta(&path), "折不动时不允许只重写 delta");
+        t11c_cleanup(&dir);
+    }
+
+    /// base compaction 之后：overlay 归零、发布出新 base、查询结果集与合并前完全一致。
+    #[test]
+    fn overlay_over_limit_base_compaction_clears_and_keeps_results() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = WriterMode::enter();
+        // 隔离 LOCALAPPDATA：compact_and_publish_to 要抢 PUBLISH 租约（锁文件在
+        // %LOCALAPPDATA%/rust-seek），不能和用户正在跑的 GUI 抢同一个真实租约。
+        let iso = t13_temp_root("t11e-iso");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        let path = iso.join("cache").join("index-v1.bin");
+
+        let limit = overlay_compact_entries();
+        let mut index = synth(&["D:/o/keep.txt", "D:/work/a.txt", "D:/work/gone.txt"]);
+        index.overlay = t11e_overlay_n(limit + 1);
+        index.overlay.apply_ops(&[
+            DeltaOp::set("D:/work/a.txt", 77, 88, false),
+            DeltaOp::del("D:/work/gone.txt"),
+        ]);
+        // 超限判定（写者侧下一轮刷新就会走 base compaction）
+        assert!(overlay_needs_compaction(&index), "超过 {limit} 条必须要求 compaction");
+        *lock() = Some(Box::new(index));
+
+        // 合并前的结果集（子目录 roots 走前缀区间）
+        let re = Regex::new("^a\\.txt$").expect("正则");
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let sub_roots = vec!["D:/work".to_string()];
+        let (before_hits, ..) = query_with(&matcher, &sub_roots, &HashSet::new(), 50, None)
+            .expect("有索引时必须返回 Some");
+        let before: Vec<String> = before_hits.iter().map(|h| h.path.clone()).collect();
+        let before_meta: Vec<(u64, u64)> = before_hits.iter().map(|h| (h.size, h.mtime)).collect();
+        assert_eq!(before, vec!["D:/work/a.txt".to_string()]);
+        assert_eq!(before_meta, vec![(77, 88)], "覆盖层元数据必须生效");
+
+        // 触发 base compaction（真实发布路径，目标在隔离目录）
+        assert!(compact_and_publish_to(&path), "超限后 base compaction 必须成功");
+        let (after_items, after_overlay) = {
+            let guard = lock();
+            let ix = guard.as_ref().expect("索引还在");
+            (ix.items().len(), ix.overlay.entries())
+        };
+        assert_eq!(after_overlay, 0, "compaction 后 overlay 必须归零");
+        assert_eq!(stats().overlay_entries, 0, "stats 也必须看到 overlay 归零");
+        assert!(after_items >= limit + 1, "新 base 必须包含合并后的覆盖层条目: {after_items}");
+
+        // 查询结果与合并前完全一致（子目录 + 整机两种 roots 都比）
+        let (after_hits, ..) = query_with(&matcher, &sub_roots, &HashSet::new(), 50, None)
+            .expect("compaction 后查询必须可用");
+        let after: Vec<String> = after_hits.iter().map(|h| h.path.clone()).collect();
+        let after_meta: Vec<(u64, u64)> = after_hits.iter().map(|h| (h.size, h.mtime)).collect();
+        assert_eq!(after, before, "compaction 前后结果集必须完全一致");
+        assert_eq!(after_meta, before_meta);
+        let (all_hits, ..) =
+            query_with(&matcher, &[], &HashSet::new(), 50, None).expect("整机查询");
+        assert_eq!(
+            all_hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>(),
+            before,
+            "整机 roots 的结果同样不能变"
+        );
+
+        // 发布出来的新 base 可被新进程载入（覆盖层已固化进条目表）
+        let loaded = load_cache_from(&path).expect("compaction 后新 base 必须可载入");
+        assert!(item_index_of(loaded.blob(), loaded.items(), "D:/work/a.txt").is_some());
+        assert!(item_index_of(loaded.blob(), loaded.items(), "D:/work/gone.txt").is_none());
+
+        *lock() = None;
+        drop(env_guard);
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    /// 发布失败 ⇒ 返回 false 但仍保持现状：查询结果不丢（等下一轮重试）。
+    #[test]
+    fn compaction_publish_failure_keeps_results_for_retry() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = WriterMode::enter();
+        let iso = t13_temp_root("t11e-fail");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        // 目标路径的父目录是一个普通文件 ⇒ create_dir_all / create 必失败
+        let blocker = iso.join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let bad_path = blocker.join("index-v1.bin");
+
+        let mut index = synth(&["D:/work/a.txt", "D:/work/gone.txt"]);
+        index.overlay = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/work/new.txt", 5, 6, false),
+            DeltaOp::del("D:/work/gone.txt"),
+        ]);
+        *lock() = Some(Box::new(index));
+        let re = Regex::new("txt$").unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let roots = vec!["D:/work".to_string()];
+        let (before_hits, ..) = query_with(&matcher, &roots, &HashSet::new(), 50, None).unwrap();
+        let before: Vec<String> = before_hits.iter().map(|h| h.path.clone()).collect();
+
+        assert!(!compact_and_publish_to(&bad_path), "写盘目标不可用时发布必须失败");
+        let (after_hits, ..) = query_with(&matcher, &roots, &HashSet::new(), 50, None)
+            .expect("发布失败后索引必须仍然可用（保持现状，等下一轮重试）");
+        let after: Vec<String> = after_hits.iter().map(|h| h.path.clone()).collect();
+        assert_eq!(after, before, "发布失败不能丢变更（覆盖层/内存表至少有一条路径保住）");
+        assert!(after.contains(&"D:/work/new.txt".to_string()));
+        assert!(!after.contains(&"D:/work/gone.txt".to_string()));
+
+        *lock() = None;
+        drop(env_guard);
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    /// 失败回退机制：把「更早的覆盖层」并回当前覆盖层时，当前值优先、旧变更不丢。
+    #[test]
+    fn compaction_failure_restore_merges_older_overlay() {
+        let mut current = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/w/a.txt", 2, 2, false), // 发布期间的新值
+            DeltaOp::del("D:/w/gone.txt"),
+        ]);
+        let older = DeltaOverlay::from_ops(&[
+            DeltaOp::set("D:/w/a.txt", 1, 1, false), // 旧值：不能盖掉新值
+            DeltaOp::set("D:/w/b.txt", 5, 5, false), // 只在旧覆盖层里：必须补回
+            DeltaOp::del("D:/w/ghost.txt"),
+        ]);
+        merge_older_overlay(&mut current, older);
+        assert_eq!(current.find("D:/w/a.txt").map(|e| (e.1, e.2)), Some((2, 2)), "当前值优先");
+        assert_eq!(current.find("D:/w/b.txt").map(|e| e.1), Some(5), "旧变更必须补回");
+        assert!(current.removed.contains("D:/w/ghost.txt"), "旧墓碑必须补回");
+        assert!(current.removed.contains("D:/w/gone.txt"));
+    }
+
+    /// 端到端：同一覆盖层下，子目录 roots（前缀区间）的结果必须恰好是整机结果里
+    /// 落在该子树下的那部分——不重不漏，与改前语义一致。
+    #[test]
+    fn overlay_prefix_query_results_identical_to_full_scan() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = synth(&["D:/work/base.txt", "D:/work/sub/base.txt", "D:/work/subf/x.txt"]);
+        index.overlay = t11e_sample_overlay();
+        *lock() = Some(Box::new(index));
+        let re = Regex::new("\\.txt$").unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let (all, ..) = query_with(&matcher, &[], &HashSet::new(), 50, None).unwrap();
+        let all: Vec<String> = all.iter().map(|h| h.path.clone()).collect();
+        let (sub, ..) = query_with(
+            &matcher,
+            &["D:/work/sub".to_string()],
+            &HashSet::new(),
+            50,
+            None,
+        )
+        .unwrap();
+        let sub: Vec<String> = sub.iter().map(|h| h.path.clone()).collect();
+        let want: Vec<String> = all
+            .iter()
+            .filter(|p| p.starts_with("D:/work/sub/"))
+            .cloned()
+            .collect();
+        assert_eq!(sub, want, "子目录 roots 结果必须等于整机结果里的子树部分");
+        *lock() = None;
+    }
+
+    // ---------- T1.1e：生产规模性能探针（默认忽略；release 下跑） ----------
+
+    /// 隔离夹具：复制真实 base 到 target/t11e-perf，并造 5 万条 overlay 的 delta。
+    ///
+    /// **只读真实缓存**（只 copy 出来，绝不写 %LOCALAPPDATA%\rust-seek）；
+    /// 产物全部落在 target/t11e-perf。delta 均匀取样 base 里 5 万条真实路径并改 mtime，
+    /// 等价于「隔离写者灌入 5 万次 ambient 文件变更」，但不需要真建 5 万个文件。
+    fn t11e_ensure_fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let real_dir = PathBuf::from(
+            std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA 必须存在"),
+        )
+        .join("rust-seek");
+        let real_base = real_dir.join("index-v1.bin");
+        assert!(real_base.is_file(), "真实 base 不存在: {}", real_base.display());
+        let iso_cache = PathBuf::from("F:/projects/rust-seek/target/t11e-perf/iso").join("rust-seek");
+        std::fs::create_dir_all(&iso_cache).expect("创建隔离目录失败");
+        let base = iso_cache.join("index-v1.bin");
+        let dpath = iso_cache.join("index-v1.delta");
+        let dback = iso_cache.join(".delta-50k.bak");
+        let real_len = std::fs::metadata(&real_base).unwrap().len();
+        let need_copy = match std::fs::metadata(&base) {
+            Ok(md) => md.len() != real_len,
+            Err(_) => true,
+        };
+        if need_copy {
+            let _ = std::fs::remove_file(&dpath);
+            let _ = std::fs::remove_file(&dback);
+            println!("复制真实 base {} B → {}", real_len, base.display());
+            std::fs::copy(&real_base, &base).expect("复制真实 base 失败");
+        }
+        if !dback.is_file() {
+            let ix = load_cache_from(&base).expect("隔离 base 可载入");
+            let total = ix.items().len();
+            let want = 50_000usize;
+            let step = (total / want).max(1);
+            let (built, tag) = read_base_identity(&base).expect("base 头可读");
+            let mut ops: Vec<DeltaOp> = Vec::with_capacity(want);
+            let mut i = 0usize;
+            while i < total && ops.len() < want {
+                let it = &ix.items()[i];
+                let path = ix.path(it).to_string();
+                let is_dir = item_is_dir(it);
+                let size = if is_dir { dir_item_size() } else { it.size };
+                ops.push(DeltaOp::set(&path, size, it.mtime.saturating_add(1), is_dir));
+                i += step;
+            }
+            drop(ix);
+            println!("造 overlay：{} 条真实路径（step={step}, base_items={total}）", ops.len());
+            let per = ops.len().div_ceil(50);
+            let mut raw: Vec<u8> = Vec::new();
+            for (seq, chunk) in ops.chunks(per).enumerate() {
+                raw.extend_from_slice(&encode_delta_segment(seq as u64 + 1, built, tag, chunk));
+            }
+            std::fs::write(&dpath, &raw).expect("写隔离 delta 失败");
+            std::fs::copy(&dpath, &dback).expect("备份隔离 delta 失败");
+            println!("delta: {} B / {} 段", raw.len(), ops.len().div_ceil(per));
+        }
+        (base, dpath, dback)
+    }
+
+    /// 跑一组查询，返回 [p50_us, p95_us] 与最后一次的命中路径（升序去重）。
+    fn t11e_measure(roots: &[String], pattern: &str, iters: usize) -> (Vec<u64>, Vec<String>) {
+        let re = Regex::new(pattern).expect("正则");
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let mut us: Vec<u64> = Vec::with_capacity(iters);
+        let mut last: Vec<String> = Vec::new();
+        for i in 0..iters {
+            let t = Instant::now();
+            let (hits, ..) = query_with(&matcher, roots, &HashSet::new(), 100, None)
+                .expect("索引必须已载入");
+            let e = t.elapsed().as_micros() as u64;
+            if i >= 2 {
+                us.push(e); // 前 2 次是预热
+            }
+            last = hits.into_iter().map(|h| h.path).collect();
+        }
+        us.sort_unstable();
+        let pct = |p: usize| -> u64 {
+            if us.is_empty() {
+                return 0;
+            }
+            let rank = (p * us.len()).div_ceil(100).clamp(1, us.len()) - 1;
+            us[rank]
+        };
+        last.sort();
+        last.dedup();
+        (vec![pct(50), pct(95)], last)
+    }
+
+    fn t11e_ms(pair: &[u64]) -> (f64, f64) {
+        (pair[0] as f64 / 1000.0, pair[1] as f64 / 1000.0)
+    }
+
+    /// 夹具自检（默认忽略）：隔离 base + delta 必须载入成 5 万条 overlay。
+    /// 运行：cargo test --lib live_t11e_make_overlay_fixture -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t11e_make_overlay_fixture() {
+        let (base, dpath, _dback) = t11e_ensure_fixture();
+        let iso = base.parent().unwrap().parent().unwrap().to_path_buf();
+        std::env::set_var("LOCALAPPDATA", &iso);
+        std::env::set_var("RUST_SEEK_READONLY", "1");
+        std::env::set_var("RUST_SEEK_NO_UPDATE", "1");
+        *lock() = None;
+        assert!(try_load(), "隔离 base+delta 载入失败");
+        let st = stats();
+        println!(
+            "fixture: base={} B entries={} delta={} B segments={} overlay_entries={}",
+            std::fs::metadata(&base).unwrap().len(),
+            st.entries,
+            std::fs::metadata(&dpath).map(|m| m.len()).unwrap_or(0),
+            st.delta_segments,
+            st.overlay_entries
+        );
+        assert_eq!(st.overlay_entries, 50_000, "夹具必须正好 5 万条覆盖层条目");
+        assert!(st.entries > 3_000_000, "隔离 base 必须是生产规模快照，实际 {}", st.entries);
+        *lock() = None;
+    }
+
+    /// T1.1e 性能验收（默认忽略，release 下跑）：真实 355 万条 base + 5 万条 overlay，
+    /// 测命中/零命中 P50/P95，再触发 base compaction 确认 overlay 归零且 P95 回落。
+    ///
+    /// 运行：cargo test --release --lib live_t11e_overlay_perf -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t11e_overlay_perf() {
+        let (base, dpath, dback) = t11e_ensure_fixture();
+        let iso = base.parent().unwrap().parent().unwrap().to_path_buf();
+        std::env::set_var("LOCALAPPDATA", &iso);
+        std::env::set_var("RUST_SEEK_READONLY", "1");
+        std::env::set_var("RUST_SEEK_NO_UPDATE", "1");
+        let all_roots = vec!["C:/".to_string(), "D:/".to_string()];
+        let sub_roots = vec!["C:/Users".to_string()];
+        let hit_pat = "Cargo.toml";
+        let zero_pat = "zzz_t11e_no_hit_9f3a";
+
+        // ---- 1) 基线：同一份 base、无 delta ----
+        if dpath.exists() {
+            std::fs::remove_file(&dpath).expect("删 delta 失败");
+        }
+        *lock() = None;
+        assert!(try_load(), "无 delta 载入失败");
+        let base_st = stats();
+        assert_eq!(base_st.overlay_entries, 0);
+        let (base_hit, _) = t11e_measure(&all_roots, hit_pat, 22);
+        let (base_zero, _) = t11e_measure(&all_roots, zero_pat, 22);
+        let (base_sub, _) = t11e_measure(&sub_roots, hit_pat, 22);
+        *lock() = None;
+
+        // ---- 2) 50k overlay（复制夹具 delta 回来后重新载入） ----
+        std::fs::copy(&dback, &dpath).expect("恢复 delta 失败");
+        assert!(try_load(), "带 delta 载入失败");
+        let ov_st = stats();
+        assert_eq!(ov_st.overlay_entries, 50_000, "必须载入 5 万条覆盖层条目");
+        assert!(ov_st.delta_segments >= 30, "夹具 delta 段数: {}", ov_st.delta_segments);
+        let (ov_hit, ov_hit_set) = t11e_measure(&all_roots, hit_pat, 22);
+        let (ov_zero, ov_zero_set) = t11e_measure(&all_roots, zero_pat, 22);
+        let (ov_sub, ov_sub_set) = t11e_measure(&sub_roots, hit_pat, 22);
+
+        // ---- 3) 触发 base compaction（把 overlay 折进 base） ----
+        let t = Instant::now();
+        assert!(compact_and_publish(), "base compaction 失败");
+        let compact_cost = t.elapsed().as_millis();
+        let after_st = stats();
+        assert_eq!(after_st.overlay_entries, 0, "compaction 后覆盖层必须归零");
+        assert!(!dpath.exists(), "compaction 后 delta 必须删除");
+        let (after_hit, after_hit_set) = t11e_measure(&all_roots, hit_pat, 22);
+        let (after_zero, after_zero_set) = t11e_measure(&all_roots, zero_pat, 22);
+        let (after_sub, after_sub_set) = t11e_measure(&sub_roots, hit_pat, 22);
+
+        // ---- 4) 结果集不变（compaction 只改存储形态，不改查询语义） ----
+        assert_eq!(ov_hit_set, after_hit_set, "compaction 前后命中结果集必须一致");
+        assert_eq!(ov_zero_set, after_zero_set, "零命中结果必须一致");
+        assert_eq!(ov_sub_set, after_sub_set, "子目录命中结果集必须一致");
+
+        let rows = [
+            ("命中(整机 roots)", &base_hit, &ov_hit, &after_hit),
+            ("零命中(整机 roots)", &base_zero, &ov_zero, &after_zero),
+            ("命中(子目录 roots)", &base_sub, &ov_sub, &after_sub),
+        ];
+        println!("
+=== T1.1e 实测（base entries={}, overlay_entries={}, delta={} B / {} 段, compaction {} ms）",
+            base_st.entries, ov_st.overlay_entries, ov_st.delta_bytes, ov_st.delta_segments, compact_cost);
+        println!("{:<20} {:>18} {:>18} {:>18}", "场景", "无overlay P50/P95", "5万overlay P50/P95", "compaction后 P50/P95");
+        for (name, b, o, a) in rows {
+            let (bp, b95) = t11e_ms(b);
+            let (op, o95) = t11e_ms(o);
+            let (ap, a95) = t11e_ms(a);
+            println!("{name:<20} {:>7.2}/{:<8.2} {:>7.2}/{:<8.2} {:>7.2}/{:<8.2}", bp, b95, op, o95, ap, a95);
+        }
+        let (_, ov_hit_p95) = t11e_ms(&ov_hit);
+        let (_, after_hit_p95) = t11e_ms(&after_hit);
+        assert!(
+            after_hit_p95 <= base_hit[1] as f64 / 1000.0 + 1.0,
+            "compaction 后命中 P95 必须回落到无 overlay 基线附近: {after_hit_p95:.2} ms"
+        );
+        println!(
+            "结论：5 万条 overlay 命中 P95 = {ov_hit_p95:.2} ms（门槛 30 ms），compaction 后 = {after_hit_p95:.2} ms
+"
+        );
+        *lock() = None;
     }
 
     /// 去抖：距上次刷新不足间隔 ⇒ 不刷；够了 ⇒ 刷。默认间隔 ≥1 s（段数 ≤60/min）。
@@ -10287,19 +10984,44 @@ mod tests {
     }
 
     /// 阈值是「超过才压缩」：等于阈值不抖；段数超限必压；体积超限只在能显著缩小时压；
-    /// 只有 1 段（或折叠后一样大）不压——否则会变成每次 append 都重写一遍的写放大。
+    /// 折不动（含只有 1 段、没有历史可折）⇒ 升级为 base compaction（T1.1e 修正）。
     #[test]
-    fn delta_self_compact_wanted_thresholds() {
+    fn delta_self_compact_verdict_thresholds() {
+        use SelfCompactVerdict::*;
         let (seg, bytes) = (64u64, 4 * 1024 * 1024u64);
-        // 段数维度
-        assert!(!delta_self_compact_wanted(seg, 0, 0, seg, bytes), "等于阈值不能触发");
-        assert!(delta_self_compact_wanted(seg + 1, 0, 0, seg, bytes), "段数超限必须触发");
-        assert!(!delta_self_compact_wanted(1, 0, 0, seg, bytes), "只有 1 段没有历史可折，不压");
-        // 体积维度：必须能缩掉 1/4 以上
-        assert!(delta_self_compact_wanted(2, bytes + 1, bytes / 2, seg, bytes), "体积超限且能显著缩小");
-        assert!(!delta_self_compact_wanted(2, bytes + 1, bytes, seg, bytes), "体积超限但折不小，不能白写");
-        assert!(!delta_self_compact_wanted(2, bytes, bytes / 4, seg, bytes), "等于阈值不能触发");
-        assert!(!delta_self_compact_wanted(2, 1024, 512, u64::MAX, u64::MAX));
+        // 段数维度（体积未超）
+        assert_eq!(delta_self_compact_verdict(seg, 0, 0, seg, bytes), Skip, "等于阈值不能触发");
+        assert_eq!(delta_self_compact_verdict(seg + 1, 0, 0, seg, bytes), Fold, "段数超限必压");
+        assert_eq!(
+            delta_self_compact_verdict(1, 0, 0, seg, bytes),
+            Skip,
+            "只有 1 段且体积未超：没有历史可折，不动"
+        );
+        // 体积维度：必须能缩掉 1/4 以上才值得只重写 delta
+        assert_eq!(
+            delta_self_compact_verdict(2, bytes + 1, bytes / 2, seg, bytes),
+            Fold,
+            "体积超限且能显著缩小"
+        );
+        assert_eq!(
+            delta_self_compact_verdict(2, bytes + 1, bytes, seg, bytes),
+            EscalateBase,
+            "体积超限但折不小 ⇒ 升级 base compaction，不再跳过（T1.1e）"
+        );
+        assert_eq!(
+            delta_self_compact_verdict(1, bytes + 1, bytes + 1, seg, bytes),
+            EscalateBase,
+            "只有 1 段但体积超限 ⇒ delta 大本身说明 overlay 大，同样升级"
+        );
+        assert_eq!(
+            delta_self_compact_verdict(2, bytes, bytes / 4, seg, bytes),
+            Skip,
+            "等于阈值不能触发"
+        );
+        assert_eq!(
+            delta_self_compact_verdict(2, 1024, 512, u64::MAX, u64::MAX),
+            Skip
+        );
     }
 
     /// 核心等价性：N 段历史压成 1 段后，覆盖层必须与「把全部历史操作重放一遍」逐元素一致，
@@ -10313,7 +11035,10 @@ mod tests {
         let all = t11d_append_rounds(&path, 70);
         let (segs_before, bytes_before) = t11d_segments_and_bytes(&dpath);
         assert_eq!(segs_before, 70);
-        assert!(delta_self_compact_wanted(segs_before as u64, bytes_before, 0, 64, 4 << 20));
+        assert_eq!(
+            delta_self_compact_verdict(segs_before as u64, bytes_before, 0, 64, 4 << 20),
+            SelfCompactVerdict::Fold
+        );
 
         assert!(self_compact_delta(&path), "超过阈值必须自压缩成功");
         let (segs_after, bytes_after) = t11d_segments_and_bytes(&dpath);

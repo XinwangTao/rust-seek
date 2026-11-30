@@ -466,7 +466,55 @@ $env:T11D_ROUNDS='8'; python F:/projects/rust-seek/target/t11d-bench.py
 ### 处置
 1. 已派发 **T1.1e**：overlay 规模上限（>5 万条触发 base compaction 把 overlay 折进 base）+ 查询侧按 roots 前缀二分区间扫描 + 阈值修正（折叠无效时升级为 base compaction）。
 2. 门禁口径澄清：**load_ms 门槛 50 ms 需要随索引规模调整**（当前 579 MB / 355 万条，实测 38–54 ms）；建议改为「每 100 MB ≤ 9 ms」或直接把门槛提到 70 ms，待 T1.1e 后再定。
-3. 本轮部署保留（功能正常、零命中正常），但**热查询指标暂不达标**，直到 T1.1e 落地。
+3. 本轮部署保留（功能正常、零命中正常），但**热查询指标暂不达标**，直到 T1.1e 落地（**已于 §10 落地并验收 PASS**）。
+
+## 10. T1.1e 实施与验收：覆盖层规模上限 + 前缀区间扫描（2026-11-30 20:4x）
+
+### 改动（只改 `src/index.rs`）
+1. **观测**：`IndexStats.overlay_entries`（added+removed），JSON 与逐行输出都带；生产缓存可直接读出 overlay 规模（本轮实测 89,557 条 / delta 9.21 MB / 8 段）。
+2. **查询侧（不变语义）**：`apply_overlay_to_query/candidates` 不再「每条 added × 每个 root 调一次 `norm_prefix`」（roots 非空时每条目 ≥2 次 String 分配），改为 `for_each_overlay_added_in_roots`：在已按路径升序的 added 上按 roots 前缀二分出区间，嵌套/重复 roots 排序归并后每条只访问一次；某 root 区间为空时退回整表 `eq_ignore_ascii_case`（与改前 `delta_in_roots` 语义等价，不假阴性）。整机 roots 仍全扫（语义要求），但**零前缀分配**。
+3. **base compaction 触发**：overlay 条目数 **> `RUST_SEEK_OVERLAY_COMPACT_ENTRIES`（默认 50_000，严格大于）** 时，写者侧走既有 `compact_and_publish`（PUBLISH 租约 + `CACHE_PUBLISH` 锁 → `materialize_overlay` 合并进 items/dirs → `publish_to` 整份发布并删 delta），完成后 overlay 归零；失败保持现状、下一轮刷新/追加重试（覆盖层与积压都不丢）。
+4. **自压缩阈值修正**：`delta_self_compact_verdict` 三态 Skip/Fold/EscalateBase。delta 体积 > 4 MB 且折叠后不能缩到 < 3/4（含只有 1 段、没有历史可折）⇒ 不再「跳过」，直接升级为 base compaction（delta 大本身就意味着 overlay 大，只重写 delta 是纯写放大）。`compact_and_publish` 拆出 `compact_and_publish_to(path)`，单测可用隔离目录发布、绝不碰真实缓存。
+
+### 单测
+`cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11e-dev` → **314 passed / 0 failed / 18 ignored**（既有 303 条全绿 + 新增 11 条常规用例；另加 2 条 `#[ignore]` 实机探针）。
+新增覆盖：`overlay_entries_stats_field`、`overlay_compact_threshold_env_override`、`overlay_limit_triggers_compaction_decision`（严格 > 边界）、`overlay_prefix_ranges_match_naive_subdir`、`overlay_prefix_ranges_skip_outside_subtree`（5 万条里只访问 3 条）、`overlay_prefix_ranges_empty_roots_and_nested_no_dup`、`overlay_prefix_ranges_case_insensitive_fallback`、`delta_self_compact_verdict_thresholds`（EscalateBase 断言）、`delta_self_compact_plan_escalates_when_unshrinkable`、`overlay_over_limit_base_compaction_clears_and_keeps_results`（隔离目录发布新 base，overlay 归零、结果集逐元素一致）、`compaction_publish_failure_keeps_results_for_retry`、`compaction_failure_restore_merges_older_overlay`、`overlay_prefix_query_results_identical_to_full_scan`。
+release 二进制：`cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11e` 通过。本工程 PE 资源（图标/版本）嵌入使每次重新链接的 sha256 不稳定（同源码两次链接会变），故 sha 不作校验口径；性能测量用的 T1.1e 二进制 = `6AA4308A…`（随后仅改 `#[cfg(test)]` 探针断言并重链为 `78E0DBD6…`），改前基线 HEAD f490992 = `F885879E…`。
+
+### 性能验收（同一台机、同一缓存状态、只读测量；改前/改后同夹具交替跑）
+**A. 生产缓存 A/B**（真实 base 3,550,380 条 / 578,735,128 B，overlay=89,557、delta=9,212,925 B / 8 段；测量前后 `cache_bytes/delta_bytes/overlay_entries` 完全一致 ⇒ 未改动生产缓存）
+
+| 二进制 | 命中 wall P50 | 命中 wall P95 | 零命中 wall P50 | 零命中 wall P95 |
+|---|---:|---:|---:|---:|
+| HEAD f490992（改前） | 31.83 ms | 35.94 ms | 13.27 ms | 14.39 ms |
+| **T1.1e** | **21.46 ms** | **23.88 ms** | **6.39 ms** | **7.05 ms** |
+
+**B. 隔离夹具 A/B**（复制真实 base 到 `target/t11e-perf/iso`；delta 6,266,885 B / 50 段、overlay 50,000；579 MB base 页缓存预热后交替跑）
+
+| 二进制 | 命中 wall P50 | 命中 wall P95 | 零命中 wall P50 | 零命中 wall P95 |
+|---|---:|---:|---:|---:|
+| HEAD f490992（改前） | 32.27 ms | 35.33 ms | 12.35 ms | 13.80 ms |
+| **T1.1e** | **24.12 ms** | **26.81 ms** | **6.24 ms** | **6.72 ms** |
+
+**C. 进程内（`query_with`，release，同进程 A/B，不含 IPC）**：命中 P50/P95 无 overlay 13.10/15.07 → 5 万 overlay 14.25/14.98 → compaction 后 11.80/12.95 ms；零命中 4.80/5.70 → 5.15/5.82 → 3.92/4.26 ms；compaction 前后命中/零命中结果集**逐元素一致**。compaction 单次 1.1–5.9 s（585 MB 整份发布 + mmap→owned 拷贝，阈值级低频）。触发 compaction 后 stats：`overlay_entries=0, delta_segments=0, delta_bytes=0, entries=3,550,380, cache_bytes=584,627,848`。
+
+### 复现命令
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11e-dev
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11e
+# 夹具（复制真实 base + 造 5 万条 overlay 的 delta，只读真实缓存）
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11e-dev live_t11e_make_overlay_fixture -- --ignored --nocapture
+$env:LOCALAPPDATA='F:/projects/rust-seek/target/t11e-perf/iso'
+& scripts/acceptance/bench_mcp.ps1 -Exe 'F:/projects/rust-seek/target/verify-t11e/release/rust-seek.exe' -OutFile 'F:/projects/rust-seek/target/t11e-perf/final2-fixture-newbin.json'
+# 进程内三段（无 overlay / 5 万 overlay / compaction 后）+ 触发 base compaction
+cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11e live_t11e_overlay_perf -- --ignored --nocapture
+```
+产物：`target/t11e-perf/`（iso 夹具、`*.json` 原始测量、`old-src` + `target/verify-t11e-old` 改前基线二进制）、`target/verify-t11e*` 构建目录。真实缓存与用户实例全程只读、未触碰。
+
+### 结论与遗留
+- **热查询回归修复**：同一生产状态 hit P95 **35.94 → 23.88 ms（-34%）**、zero P95 **14.39 → 7.05 ms（-51%）**，M1 门槛（≤30 ms）PASS；即使整机 roots，查询侧也不再有任何前缀分配。
+- overlay 上限把「无限增长」变成「>5 万条必折」；delta 体积超 4 MB 折不动时同样升级 base compaction，不会再出现「压缩被跳过、delta 无限涨」。
+- 遗留：① `load_ms` 门槛仍待按规模调整（本轮未动）；② base compaction 是 585 MB 整份重写，生产 50k 阈值下的实际触发频率需 soak 观察（按当前变更速率估计数小时级）；③ overlay 超限触发次数尚无独立计数器（`compactions` 与自压缩共用 `publish_to` 的删除路径计数），后续可加。
 
 ## T1.1 Delta + 墓碑（O(变更量)）
 
