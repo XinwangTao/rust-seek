@@ -728,6 +728,31 @@ pwsh -NoProfile -File F:/projects/rust-seek/target/t11f-tools/measure.ps1 -Bin F
 2. **CPU 6.1–7.0% 未达 ≤ 2%**：同上，主要成本是热目录枚举；T1.1h 才能压到 ≤3%。
 3. 刷新的「频率」轴已加自适应窗口，但本机 ambient 脏目录中位数只有 50–100（未达 >200 阈值），所以本机收益主要来自单轮成本下降。
 
+
+## 15. T1.1g 部署验收（Lead，2026-11-30 23:0x–23:2x，部署 sha 0BBEC9BC）
+
+### 关键结果：**`load_ms` = 0 ms**
+
+| 组 | 条件 | load_ms |
+|---|---|---:|
+| v8（部署后，页热） | 5 次独立进程 | **0 / 0 / 1 / 0 / 0 ms**，`verify=background`、`cache_corrupt=false` |
+| v7（部署前，同机同内容） | 5 次独立进程 | 91–108 ms（冷页缓存）/ 31–50 ms（热） |
+
+缓存升到 v8 的时机：写者在 22:57 发布了一次 base compaction（`publish_count=1`，magic 从 `RSIDX\x07` → `\x08`），从此刻起所有读者都走可信路径。
+
+### 部署过程中观察到的「compaction 噪声」（必须记录）
+- 部署后最初 4 分钟里，门禁一度出现 **hot-p95 308 ms / zero-p95 211 ms**（远超门槛）。
+- 同期 `stats.json` 显示写者正在做 base compaction（overlay 从 22,470 折进 base，`publish_count` 0→1），585 MB 整份重写 + fsync 抢占磁盘；compaction 结束后**同一脚本立刻回到 hot 28.17 / zero 8.09 ms（4 PASS）**。
+- 结论：**base compaction 期间查询会劣化 10×**，这是当前架构的已知代价。缓解方向（下一轮）：compaction 用更低的 I/O 优先级 + 在 QoS Freeze/Eco 档才做，或把 compaction 拆成「增量段合并（小文件）」避免整份重写。
+
+### 部署后门禁（settled）
+hot P95 **28.17 ms** / zero P95 **8.09 ms** / **load_ms 0.00 ms** / cli 163 ms → **4 PASS / 0 FAIL**；M3 工具套件 **34/34 PASS**（`test_mcp_tools.ps1` 打新构建）。
+
+### 格式兼容与回滚风险（重要）
+- 缓存升到 **v8** 后，**旧二进制（v5.14 及之前的所有版本）读不了 v8**（MAGIC 不匹配 → 回退整盘遍历/重建）。
+- 因此回滚到旧二进制会触发一次 20–40 s 的重建；`rust-seek.exe.bak-20261130-230530` 仍在（回滚可用，但要接受重建）。
+- v4/v5/v7 缓存仍可被新二进制读（走全量 UTF-8 校验路径），不影响渐进升级。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。
@@ -822,7 +847,7 @@ pwsh -NoProfile -File F:/projects/rust-seek/target/t11f-tools/measure.ps1 -Bin F
 | v7（deployed 5.14.0 旧 seek） | 热 | 30 / 29 / 30 | — |
 
 `RUST_SEEK_DEBUG=1` 内部计时：
-- v8：`cache load version=V8 trusted=true verify=background in 51.5µs`
+- v8：`cache load version=V8 trusted=true verify=background in 51.5µs`（最终二进制复测 42.9µs；`load_ms` 5 次 = 0/0/0/0/0）
 - v7：`cache load version=V7 trusted=false verify=full in 49.4ms / 295.4ms`
 
 后台校验（真实 v8 缓存，ignored 夹具 `live_t11g_verify_real_v8_cache`）：载入 **284.2 µs**（3,602,758 条 / blob 386 MB），后台哈希 **188.3 ms** 通过、`corrupt=false`、`verified_key_set=true`。若进程在后台校验完成前退出（如 `seek --stats` 约 14 ms 退出），校验留给下一个长命进程，不影响正确性。
