@@ -424,3 +424,96 @@ decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 
 成套冒烟脚本（取窗口/置顶/截图/真实 prefs 前后 SHA256 比对/按 PID 收尾）：\`target/verify-t45-smoke/run-smoke.ps1\`、\`run-e2e-q.ps1\`、\`run-bootcheck.ps1\`（均在 \`target/\` 下，不入库）。
 
 
+
+## 13. T4.8 可见态带结果帧耗时 + 纯键盘链路验收（2026-12-01）
+
+> 任务卡 T4.8（M4 出口条件）。本切片只新增 `scripts/acceptance/test_ui_frames.ps1`；**未改 `src/`、未改 Cargo.toml、未 commit、未加依赖**。产物在 `target/verify-t48/`（不入库）。
+
+### 13.1 交付
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 验收脚本 | `scripts/acceptance/test_ui_frames.ps1`（新） | 起隔离实例 → 置可见 → 驱动出结果 → 读 `RUST_SEEK_FRAME_LOG` 断言 `frame_p95_us <= 16000`；纯键盘链路源码级断言（输出行号）；PASS/FAIL/SKIP 表 + 退出码；失败打印帧日志/进程状态诊断；结束只按自己的 PID 杀实例 |
+| 产物 | `target/verify-t48/` | `frames.json`（帧日志）、`shots/results-empty.png` / `results-ok.png`（结果截图证据）、`state/prefs.json`（隔离 prefs）、`lappdata/`（隔离 LOCALAPPDATA） |
+
+### 13.2 驱动「带结果」的可行路径（先试任务卡给的两条，再退到替身）
+
+| 路径 | 结论 | 源码证据 |
+|---|---|---|
+| P1 预置 prefs 让面板打开即带查询 | **不可行** | `Prefs`（app.rs:317）共 18 个字段，**没有 pattern 字段**；pattern 初值恒为 `String::new()`（app.rs:1124）。prefs 只能恢复 last_path / scope / last_mode / sort / ext 等 |
+| P2 用 `--search` 预置 GUI | **不可行** | main.rs:48 先跑 `cli::run_if_requested()` 并 `std::process::exit`，`eframe::run_native` 在 main.rs:169；`--search` 由 cli.rs:310 处理，是无窗口的 headless CLI 通道 |
+| P3 替身（已采用）：向**隔离实例自己的 HWND** 投递 `WM_KEYDOWN + WM_CHAR + WM_KEYUP` | **可行，已实测** | 搜索框首帧自动聚焦（app.rs:2731），投递后触发 live search（app.rs:2487-2503）。**不用全局 SendInput、不抢焦点、不经过中文 IME 组合链**；每条字符的 3 条消息必须相邻入队（winit KeyEventBuilder 用 PeekMessage 把 WM_CHAR 并进前一条 KEYDOWN） |
+| 交叉计数（「直接调用查询」） | 可行 | `seek --search rs --roots F:/projects/rust-seek --count` → **26**（CLI 是文件名**字面量**口径；GUI 侧默认开容错、含子序列命中，所以打到 2000 上限。两者口径不同但都 >0） |
+
+**启动方式偏离（如实记录）**：任务卡写「起隔离实例（`--hidden`）→ Win32 `ShowWindow(SW_SHOW)` 让它可见」。实测在本构建上 `--hidden` 启动后 App 用 `ViewportCommand::Visible(false)` 自隐，**此后投递给该 HWND 的 WM_* 消息不再被处理**（帧计数冻结；连 `WM_SYSCOMMAND/SC_MINIMIZE` 都不生效，可反过来当「消息是否被派发」的判据）。故改为**直接可见启动**（不带 `--hidden`），随后仍执行 `ShowWindow(SW_SHOW)` + `SetWindowPos(SWP_SHOWWINDOW)` + `SetForegroundWindow`。隔离度不变：独立 `RUST_SEEK_INSTANCE_SUFFIX` / `RUST_SEEK_STATE_DIR` / `LOCALAPPDATA`，`RUST_SEEK_TEST_ISOLATED=1`、`RUST_SEEK_READONLY=1`、`RUST_SEEK_NO_UPDATE=1`。
+
+**踩坑（已写进脚本注释）**：
+- **不要补发 Enter「兜底」**：结果已存在时 Enter = 打开选中文件（app.rs:2651-2666 `open::that`），实测会拉起默认程序 / OpenWith 对话框，并**卡住后续 `PrintWindow` 截图**（本轮曾因此把脚本挂死 5 分钟）。「目录」范围已开 live search，不必按 Enter。
+- `PrintWindow(PW_RENDERFULLCONTENT)` 对 GL 窗口是可靠的截图证据，但**同步跨线程**：窗口忙碌/被系统对话框挡住时可能长时间阻塞，所以轮询截图次数要克制。
+- 隔离 prefs 里把 `dock_bottom` 置 `false`：否则「失焦 300 ms 自动收起」（app.rs:2462-2481）在非交互会话（`SetForegroundWindow` 失败）下会把窗口收走，测量口径失效。
+
+### 13.3 断言清单与实跑结果
+
+exe：`target/lead-r14/release/rust-seek.exe`，sha256 `E343D62EDC8C37EF…`，mtime 2026-11-30T17:09:24Z（>= 最后一次 src 提交 `dc276c2` @ 17:02:08Z）；git HEAD `8528488`。
+
+| # | 断言 | 结果 |
+|---|---|---|
+| 1 | 构建新鲜度：exe 不早于最后一次 src 提交 | PASS |
+| 2 | P1「预置 prefs 自动搜索」确实做不到（PASS = 结论成立、如实报告） | PASS（app.rs:317 / app.rs:1124） |
+| 3 | P2 `--search` 是 CLI 前置通道，不能预置 GUI 查询 | PASS（main.rs:48 < main.rs:169） |
+| 4 | `Space` → 预览切换 | PASS（app.rs:2593 `key_pressed(Key::Space)`；`toggle_preview` app.rs:3241） |
+| 5 | `Esc` → 关闭链路 | PASS（app.rs:1551） |
+| 6 | `Esc` **优先关预览**（不是先收窗口） | PASS（预览分支 app.rs:2452 → `preview.close()` app.rs:2453 **早于** 收起窗口 app.rs:2455） |
+| 7 | `Ctrl+K` → 动作面板 | PASS（app.rs:2548 `Key::K && modifiers.ctrl`） |
+| 8 | `↑/↓` → 结果选择 | PASS（ArrowUp app.rs:1628 / ArrowDown app.rs:1629；导航逻辑 app.rs:2565-2588） |
+| 9 | `Enter` → 打开选中项 | PASS（Enter app.rs:1630；`open::that(&win)` app.rs:2666） |
+| 10 | 搜索框首帧自动聚焦（注入文本的前提） | PASS（app.rs:2731 `pat_resp.request_focus()`） |
+| 11 | 隔离实例启动 + 窗口可见 | PASS（`fg_now=False`：非交互会话前台锁，已用 `dock_bottom=false` 规避） |
+| 12 | 帧日志建立 | PASS |
+| 13 | 结果列表已填充（结果区亮像素占比：空 0.21% → **3.37%**，阈值 1.2% / 4×空基线；`results-ok.png` 可见「显示 2000/2000」「找到 2000+ 个文件（已截断）」、搜索框为 `rs`） | PASS（第 1 次注入即成功） |
+| 14 | 帧样本量 ≥ 200，且测量期间 `hidden_frames` 不增长 | PASS（Δframes=716，hiddenΔ=0） |
+| 15 | **可见态单帧 P95 ≤ 16000 µs（16 ms）** | **PASS：p95 = 620 µs** |
+| 16 | CLI 交叉计数 > 0 | PASS（26） |
+| 17 | 启动前已存在的 rust-seek 实例全部仍在（未误杀用户实例） | PASS（pid 51864） |
+| 18 | 真实用户 `prefs.json` 未被写 | PASS（mtime/大小前后一致） |
+
+合计 **PASS=21 FAIL=0 SKIP=0 WARN=1**（WARN = `SetForegroundWindow` 未生效），**退出码 0**。
+
+### 13.4 T4.8 帧耗时实测与瓶颈
+
+同一构建多次复跑（每次 6 s 测量窗口，鼠标移动驱动 ~100-125 次）：
+
+| 轮次 | GUI 结果数 | frames（测量期 Δ） | P50 | P95 | max | 可见行数估计 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1（首次 PASS） | 1740 | 1202 | 353 µs | 401 µs | 1.40 ms | ~19 |
+| 2 | 2000（上限） | 916 | 348 µs | 395 µs | 7.42 ms | ~19 |
+| 3（最终） | 2000（上限） | 716 | 366 µs | **620 µs** | 6.97 ms | ~19 |
+
+- **结论：可见态带结果的 P95 = 0.40–0.62 ms，远低于 16 ms（60 fps），M4 单帧出口条件达标**。任务卡要求「仅当 P95 超 16 ms 才写瓶颈定位、且本切片不改源码」——未超限，无需改源码。
+- 口径：帧计时来自 `src/perf.rs`（1024 帧环形窗口，nearest-rank P95）；egui 是事件驱动、静止不重绘，故用 `WM_MOUSEMOVE` 指针移动驱动重绘（与既有 T4.1/T4.2 口径一致）；读 JSON 前等过 2 s 落盘周期再补两帧，确保读到最新快照。
+- `max` 的 1.4–7.4 ms 落在「搜索启动 + 结果批量落地」的那几帧（排序 / 行高预计算），不在 P95（1024 帧窗口）的代表性区间内；P95 稳定 < 1 ms。
+- **若将来超 16 ms，按这三处定位**：① 可见行数 = 结果区高度 / 行高（文件名模式 22 pt，`result_row_height` app.rs:1457-1462），本窗约 19 行，文本模式/预览展开会变高；② 每帧重算行高向量 + 可视区域布局（`show_viewport` app.rs:3114，行高预计算 app.rs:3099-3115）；③ 结果批量落地时的 `sort_results` 与「⚠ 结果已截断」分支。本轮未观察到每帧重建 GPU 纹理（未触发图片纹理路径）。
+- 可见行数只有 ~19 行：2000 条结果**不等于**每帧渲染 2000 行——虚拟化生效，这也是 P95 能 <1 ms 的主因。
+
+### 13.5 M4 出口验收（本切片覆盖部分）
+
+- [x] **UI 单帧 ≤ 16 ms（帧计时埋点，可见态 + 结果列表已填充）**：P95 = 0.62 ms（样本 Δ716 帧；另两轮 0.40 / 0.40 ms）
+- [x] **纯键盘链路（源码级证据）**：Space / Esc（优先关预览）/ Ctrl+K / ↑↓ / Enter 均有 `key_pressed` 处理，行号见 §13.3
+- [x] 隔离与安全：未写真实 prefs / 索引缓存；未 kill 用户实例；按 PID 收尾
+- [ ] **未覆盖 / 未自动化（如实标注）**：
+  - 预览**带内容**（Space 后的文本/图片纹理）帧耗时；`Ctrl+K` 动作面板**打开期间**的帧耗时；结果列表**滚动**（滚轮 / ↑↓ 到列表深处）帧耗时——本轮只用指针移动驱动，未做滚动压力。
+  - 键盘链路的**行为**验证只到「源码级 + 打字注入」：真实按键的 Space / Esc / Ctrl+K / ↑↓ / Enter 端到端未自动化（合成方向键/组合键在中文 IME + 焦点切换下不稳定，T4.5 已记录同一限制）；「Esc 优先关预览」只有代码顺序证据，未实跑。
+  - 非交互会话 `SetForegroundWindow` 失败 → **失焦自动收起**路径未验证；真实中文 IME 输入未覆盖。
+  - 隐藏态空闲 CPU 属 T4.1（`target/acceptance/run-t41-isolated.ps1` 已有）。
+
+### 13.6 复跑命令
+
+    # 默认：自动取 target 下最新 release 构建（多切片并行时会给出 WARN 并记录所选 exe）
+    pwsh scripts/acceptance/test_ui_frames.ps1
+
+    # 验收留证推荐：显式固定二进制
+    pwsh scripts/acceptance/test_ui_frames.ps1 -ExePath F:/projects/rust-seek/target/lead-r14/release/rust-seek.exe
+
+    # 其它可选参数：-Pattern rs -SearchRoot F:/projects/rust-seek -MeasureSec 6 -P95LimitUs 16000 -NoDrive
+
+退出码：0 = 无 FAIL；1 = 有 FAIL。产物：`target/verify-t48/frames.json`、`target/verify-t48/shots/{results-empty,results-ok}.png`、`target/verify-t48/state/prefs.json`。脚本幂等（每次清自己的 frames/prefs 后重跑），不写真实用户目录。
