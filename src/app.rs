@@ -999,8 +999,12 @@ impl App {
         };
 
         // T4.6：按 prefs 恢复三档性能预设（qos::force 是进程内状态，不需要跨进程）。
-        // 默认 None = 自动：与既有「平衡（自动）」行为完全一致。
-        qos::force(perf_preset.forced_level());
+        // 只有显式选择「省电优先/性能优先」才强制；默认 None = 自动时**不调** force，
+        // 否则会把 RUST_SEEK_QOS_FORCE 排障开关当作「显式 force(None)」清掉，
+        // 等于悄悄改变既有诊断行为。
+        if let Some(level) = perf_preset.forced_level() {
+            qos::force(Some(level));
+        }
         // 状态胶囊的数据源是写者进程落盘的 qos.json / stats.json：独立线程每 2 s 读一次，
         // UI 线程只取 Arc 快照（零文件 I/O、读取失败静默降级）。
         let capsule = CapsuleReader::spawn(capsule_state_dir());

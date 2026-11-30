@@ -256,3 +256,63 @@ decay 分段边界（含 1h/1d/7d/30d 精确闭区间与时钟回拨）、opens 
     cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t42-dev
     cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t42
 
+## 10. T4.6 状态胶囊 + 三档性能预设（2026-11-30）
+
+> 设计：M4-ux.md §2.5；任务卡（T4.6）。本切片只改 `src/app.rs`（未改 `src/qos.rs`：读侧解析与文案映射全在 app.rs，qos 已有的 `level()` / `force()` / `parse_level()` 够用）。
+
+### 10.1 交付内容
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 状态胶囊 | app.rs（状态栏右侧） | 小圆点 + 通俗文案：turbo=空闲加速中 / balanced=常规运行 / eco=省电模式 / freeze=已让出资源；stats 可读时前缀条目数（如「292 万文件 · 省电模式」），读不到 qos.json 时显示「索引就绪」。悬停 tooltip：档位原因（qos.json.switches 最后一条 reason 的中文映射）、索引条目、最近刷新耗时、delta 段数/大小、发布次数 |
+| 胶囊数据读取 | app.rs（`CapsuleReader`） | 独立线程每 2 s 读一次 `qos.json` + `stats.json`（状态目录与 main.rs 写者一致：RUST_SEEK_STATE_DIR > `LOCALAPPDATA%\rust-seek`），UI 线程只取 Arc 快照（零文件 I/O）；文件缺失/半截/非法 JSON 静默降级，读到哪半用哪半 |
+| 三档性能预设 | app.rs（设置窗口「性能模式」） | 省电优先→`qos::force(Eco)`；平衡（自动）→`qos::force(None)`；性能优先→`qos::force(Turbo)`；选择写 `Prefs.perf_preset`（None=自动），重启时 `App::new` 按 prefs 调一次 `qos::force`；设置页显示进程内实时档位 + 自动/手动锁定 |
+| 设置页滚动 | app.rs（show_settings_window） | 设置项增多后整页高度超过 600 px 面板，整页包进竖向 ScrollArea；否则最底部「性能模式」会被裁掉、用户点不到 |
+| 单测 | app.rs（`capsule_preset_tests`） | 8 条：四档文案映射、条目数格式化、qos/stats 解析容错（空/半截/非法/非对象/目录缺失）、半截文件只缺那一半、reason 中文映射、Preset→Level 与 as_pref 往返、Prefs 往返 + 旧版缺字段兼容 |
+
+### 10.2 实测
+
+| 验收项 | 命令 / 环境 | 结果 |
+|---|---|---|
+| 单测 | `cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t46-dev` | 271 passed; 0 failed; 16 ignored（`--lib capsule_preset` → 8 passed） |
+| release 构建 | `cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t46` | Finished release profile |
+| 隔离实例稳定性 | `RUST_SEEK_INSTANCE_SUFFIX=t46-final2` + `RUST_SEEK_TEST_ISOLATED=1` + `RUST_SEEK_READONLY=1` + `RUST_SEEK_STATE_DIR=F:/cache/temp/t46-final2-state` + `RUST_SEEK_FRAME_LOG=F:/cache/temp/t46-final2-frames.json`（最终构建） | 进程存活 ~30 s 无崩溃、ws 489 MB；`qos.json`/`stats.json` 落在临时状态目录；真实 `prefs.json`、`index-v1.bin` 未被改动 |
+| 帧 P95 | 同一隔离实例（第二个同名进程触发 ShowEvent 显示窗口），WM_MOUSEMOVE 驱动 20 s | `frames=2490, frame_p50_us=137, frame_p95_us=202`（0.202 ms ≤ 16 ms），`uptime_ms=28609`，进程存活 |
+| 胶囊渲染 | 同一实例截图 `F:/cache/temp/t46-final2-capsule.png` | 右下显示「● 0 文件 · 省电模式」（该轮 qos.json 实测 level=eco），圆点在文案左侧；右侧 ⚙/📋/▾ 按钮不受影响 |
+| 排障开关回归 | 同一构建 + `RUST_SEEK_QOS_FORCE=turbo`（不写 prefs） | `qos.json` 实测 `level=turbo, reason=force`；证明「自动」启动不再把环境变量强制清掉 |
+
+隐藏态单帧最大 105 ms 是启动首帧（索引映射 + 首帧布局），之后隐藏态停止重绘（T4.1 既有行为）；P95 取 1024 帧环形窗口，可见驱动 2500+ 帧后启动长帧已被挤出窗口。
+
+### 10.3 决策与差异
+
+- **胶囊位置/形态**：设计稿 §2.5 写「底部左侧三态（实时/稍旧/降级）」；任务卡明确「状态栏右侧、小圆点 + 短文案 + 悬停详情、四档文案」，按任务卡实现。
+- **数据来源走文件旁路**：任务卡要求读 `qos.json`/`stats.json`；GUI 本身是写者，但按任务卡走文件（读者侧将来 MCP/排障同源）。代价：`qos.json` 由 index-keeper 每轮（≥30 s）落盘，胶囊档位最多滞后一个维护轮；设置页的「当前生效档位」用进程内 `qos::level()`，切预设后立即可见。
+- **qos.rs 未改**：读侧解析、文案映射都在 app.rs；任务卡允许「仅在必要时加只读接口」，实测无必要（未越界改 qos.rs，写范围允许）。
+- **默认行为不变**：`Prefs.perf_preset` 默认 None 时启动**不调** `qos::force`（自动档完全交给状态机），因此 `RUST_SEEK_QOS_FORCE` 排障开关仍生效（已实测回归）；只有用户显式选「省电优先/性能优先」才强制，设置里改回「平衡（自动）」时才显式 `force(None)` 解除锁定。不改索引/搜索/排序语义。
+- **半截文件**：main.rs 写状态是「同目录临时文件 + rename」原子写，正常不会读到半截；但进程被强杀/磁盘异常仍可能留下，解析失败一律降级（有单测覆盖）。
+
+### 10.4 未做 / 限制
+
+- **设置页未做 GUI 手测截图**：本机环境下 `PostMessage(WM_LBUTTONDOWN/UP)` 合成的点击不被 eframe/winit 接收（同坐标点「Aa」复选框截图逐字节不变），无法自动点开设置窗口；「性能模式」一节仅编译 + 单测级验证。建议 Lead 手测一次：点 ⚙ → 滚到底部「性能模式」三选一，确认档位文案与实时值刷新。
+- **预设切换的后台吞吐效果未量化**：单测覆盖 Preset→`qos::force` 映射，`qos::force` 行为由既有 `qos::tests::force_overrides_and_clears` 覆盖；「切省电后 background_threads/pace 变化」的端到端测量需要写真实 prefs 或驱动 GUI 点击，本切片未做。
+- 悬停 tooltip 的排版/换行未截图验证（字段与中文文案由 `capsule_tooltip_lines` 单测覆盖）。
+- 不 commit（任务卡）。
+
+### 10.5 复现命令
+
+    cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t46-dev
+    cargo test --lib capsule_preset --target-dir F:/projects/rust-seek/target/verify-t46-dev
+    cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t46
+
+隔离实例（PowerShell，结束后按 PID 杀掉；不碰用户实例）：
+
+    $env:RUST_SEEK_INSTANCE_SUFFIX='t46-final'
+    $env:RUST_SEEK_TEST_ISOLATED='1'
+    $env:RUST_SEEK_READONLY='1'
+    $env:RUST_SEEK_NO_UPDATE='1'
+    $env:RUST_SEEK_STATE_DIR='F:/cache/temp/t46-state-final'
+    $env:RUST_SEEK_FRAME_LOG='F:/cache/temp/t46-frames-final.json'
+    F:/projects/rust-seek/target/verify-t46/release/rust-seek.exe --hidden
+
+帧 P95 需可见窗口：再起一个 `RUST_SEEK_INSTANCE_SUFFIX` 相同的实例触发 ShowEvent（或按热键），用 WM_MOUSEMOVE 驱动 ~20 s 后读 frames JSON 的 `frame_p95_us`。
+
