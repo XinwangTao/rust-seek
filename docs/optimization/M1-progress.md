@@ -768,6 +768,79 @@ pwsh -NoProfile -File F:/projects/rust-seek/target/t11f-tools/measure.ps1 -Bin F
 1. ✅ T1.4 stats（已提交 7c9f90a）
 2. ✅ T1.5 600 万合成基准（查询侧门槛 PASS）
 3. T1.3 盘根对账（两处 `NEED_FULL_SCAN` 同改）
-4. ✅ T1.1a 发布增量段（写盘放大，P0）→ ✅ T1.1b 刷新 Delta 化 + 事件合并去抖（刷新 P95 = 1.04 ms @2.9M 合成）→ ⏳ T1.1c compaction + v8 兼容
+4. ✅ T1.1a 发布增量段（写盘放大，P0）→ ✅ T1.1b 刷新 Delta 化 + 事件合并去抖（刷新 P95 = 1.04 ms @2.9M 合成）→ ⏳ T1.1c compaction（v8 格式/旧格式只读兼容已由 T1.1g 落地，见 §14）
 5. T1.2 扩展名倒排（查询已达标，降为 P1）
 6. M2 前置：写者常驻 CPU 归因（当前 110–125% 单核，主线程隐藏态自旋 97.5% 归 M4 T4.1）
+
+
+## 14. T1.1g `load_ms` 与规模解耦：v8 可信 UTF-8 标志 + 后台哈希校验（2026-11-30 22:3x–23:0x，工作树 db26826 + 本切片未提交改动）
+
+- 状态：**代码 / 单测 / release 构建 / 真实 586 MB 缓存升级 + 载入实测全部完成**；裸全量 `cargo test --lib` = **336 passed / 0 failed**（连跑 3 次）。
+- 只改 `src/index.rs` + `src/lease.rs`（仅测试专用 env 锁，见 §14.5）+ 本文档；未 commit、未改 MCP/GUI/QoS/CLI/Cargo；用户实例与真实缓存目录全程未触碰，所有实测在隔离目录 `target/t11g-cold`。
+- 一句话结论：**同一份 586 MB / 360 万条目缓存，v8 载入 `load_ms = 0`（5/5 次独立进程；内部实测 51.5 µs），v7 对照 31–105 ms**。载入路径不再触碰路径池正文，冷/热页缓存差异上界只剩头页 1–2 次页错误。
+
+### 14.1 根因（承接 §11）
+`load_cache_from` 在 mmap 后对 blob（386 MB）+ dir_blob（54 MB）整段并行 UTF-8 校验，必须触碰每个文件页 ⇒ 成本 ≈ 页错误 ≈ 与缓存大小线性（冷 91–108 ms）。T1.1g 把这步从「读侧同步」搬到「写侧声明 + 读侧后台哈希」。
+
+### 14.2 格式与实现
+1. **v8 头**：`MAGIC = RSKIDX\x08\x00`；64 字节头后追加 `blob_hash u64le[64..72]` + `dir_blob_hash u64le[72..80]`（`HDR_V8=80`）。读侧 `parse_cache_header` 同时解析 v4(56B)/v5/v7(64B)/v8(80B)：v4–v7 保持旧的全量校验路径，只有 v8+`FLAG_UTF8_TRUSTED` 才跳过。
+2. **写者**：`publish_to` 置 `FLAG_UTF8_TRUSTED`（flags bit2 = `1<<2`）；两段内容哈希**在索引锁外**随 1 MB 分块写盘顺带计算，正文写完后 `seek(0)` 回填头部——锁内仍只拷 1 MB，不会为哈希持锁扫 400 MB。发布仍是「临时文件 + fsync + 原子 rename」。
+3. **读者**：`load_cache_from_mode`（`load_cache_from` 的薄包装）对可信 v8 跳过 `utf8_valid_parallel`，直接 `from_utf8_unchecked` 构造映射视图；随后 `schedule_background_verify` 起后台线程（同内容每进程一次）对 mmap 两段算同一哈希并与头部比对。校验期间查询照常。
+4. **失败语义**：哈希不匹配 ⇒ `CACHE_CORRUPT=true` + `NEED_FULL_SCAN=true` + 清空内存索引（查询退回遍历/重建），并把该文件戳 `(len, mtime_nanos)` 记为毒戳，同一份文件之后直接拒绝载入（读者不会反复挂坏快照）。**不 panic、不返回坏数据**。
+5. **哈希**：自实现 64 位字循环（xor → rotate27 → multiply）+ 末尾雪崩（`HashState` 可增量喂入，结果与整段一致），不引依赖。强度：非密码学哈希，只兜底位翻转 / 外部篡改 /（已由原子 rename 排除的）半截写；实测吞吐 ~2.3 GB/s（§14.4）。
+6. **`IndexStats`**：`load_ms` 口径更新为「mmap + 头解析（+ 旧格式的同步校验）」；新增 `utf8_verify: "full" | "background" | "skipped"` 与 `cache_corrupt: bool`（`to_json` / `to_lines` 同步暴露）。
+
+**`from_utf8_unchecked` 的安全不变量**（写进 `FLAG_UTF8_TRUSTED` 常量注释）：① 两段路径池字节全部来自内存 `String`，写者从不做非 UTF-8 改写；② 发布是临时文件 + 原子 rename，读者只会看到完整文件；③ 头部内容哈希是位翻转/篡改的兜底，不是抗主动攻击的完整性证明。
+
+### 14.3 单测（+11 条；另 +2 条 ignored 真实夹具）
+| 用例 | 断言 |
+|---|---|
+| `cache_header_v8_roundtrip` | v8 头全字段往返；缺可信位 ⇒ 判成 full 校验 |
+| `cache_header_parses_legacy_versions` | v4/v5/v7 头解析出版本与 usn_count，无哈希/可信位；坏 magic 拒绝 |
+| `hash64_vectors_and_streaming` | 7 组固定向量（独立实现算出）+ 10 种切分流式等价 + 单比特敏感 |
+| `cache_v8_trusted_load_skips_sync_validation` | 写出的 v8 带可信位、两段哈希正确；载入 mode ∈ {background,skipped} 且内容一致 |
+| `cache_v8_without_trusted_flag_uses_full_verify` | 缺标志 ⇒ mode="full"，内容仍可读 |
+| `cache_v8_trusted_skips_utf8_scan_but_untrusted_rejects` | 非法 UTF-8 + 正确哈希：可信路径能载入（证明没跑校验）；去掉标志 ⇒ None（证明校验生效） |
+| `background_verify_accepts_good_and_rejects_tampered` | 未篡改通过；位翻转失败 |
+| `hash_mismatch_clears_index_and_poisons_snapshot` | 标记 corrupt + 清空索引 + NEED_FULL_SCAN；stats JSON / 逐行暴露 cache_corrupt |
+| `poisoned_snapshot_is_not_loaded_again` | 毒戳期间拒绝载入；清毒戳后恢复 |
+| `publish_to_writes_v8_trusted_header_with_hashes` | 生产发布路径写出的头：v8 + 可信位 + 两段哈希逐字节等于实际内容；发布→载入一致（含目录标记） |
+| `load_ms_excludes_utf8_verification` | 2 MB+ 路径池可信载入：mode 非 full、墙钟 < 50 ms |
+| `live_t11g_upgrade_real_base_to_v8`（ignored） | 真实 v7 base 载入后原样发布成 v8 的夹具 |
+| `live_t11g_verify_real_v8_cache`（ignored） | 真实 v8 缓存：载入 284 µs，后台校验 188 ms 通过、corrupt=false |
+
+### 14.4 真实 586 MB 缓存：升级 + 载入实测
+夹具：真实 `%LOCALAPPDATA%\rust-seek\index-v1.bin`（**586,262,376 B / 3,602,758 条 / 602,016 目录 / v7**，built_unix=1796048598）复制到 `target/t11g-cold/iso`，用新写者的 ignored 夹具载入后原样发布 ⇒ **v8：586,262,392 B（+16 B 头部）、flags=5（COMPLETE|UTF8_TRUSTED）、blob_hash=4B0D18AFFFCF92AC、dir_blob_hash=D31E595DFB4A65D0、升级时载入 294 ms**。v7 对照副本放在同根 `target/t11g-cold/iso-v7`。
+
+命令：`$env:LOCALAPPDATA='F:/projects/rust-seek/target/t11g-cold/iso'; target/verify-t11g/release/seek.exe --stats --json`（二进制由 `cargo build --release --bins --target-dir target/verify-t11g` 产出）
+
+| 组 | 条件 | `load_ms`（独立进程） | 进程 wall |
+|---|---|---:|---|
+| **v8** | 页缓存热 | **0 / 0 / 0 / 0 / 0** | 14–16 ms（启动占大头；首跑 106 ms） |
+| **v8** | 4 GB 写读压力后（同窗口 v7 首跑 105 ms ⇒ 压力确实扫掉过页缓存） | **0 / 0 / 0** | — |
+| v7（同内容、新二进制） | 热 | 396（首跑）/ 49 / 45 / 34 / 31 | — |
+| v7（deployed 5.14.0 旧 seek） | 热 | 30 / 29 / 30 | — |
+
+`RUST_SEEK_DEBUG=1` 内部计时：
+- v8：`cache load version=V8 trusted=true verify=background in 51.5µs`
+- v7：`cache load version=V7 trusted=false verify=full in 49.4ms / 295.4ms`
+
+后台校验（真实 v8 缓存，ignored 夹具 `live_t11g_verify_real_v8_cache`）：载入 **284.2 µs**（3,602,758 条 / blob 386 MB），后台哈希 **188.3 ms** 通过、`corrupt=false`、`verified_key_set=true`。若进程在后台校验完成前退出（如 `seek --stats` 约 14 ms 退出），校验留给下一个长命进程，不影响正确性。
+
+**冷页缓存说明（如实）**：本会话非管理员，无法 `SetSystemFileCacheSize` / 清 standby；本机空闲内存 ~37 GB，4 GB 写读压力只能挤出一次（v7 105 ms，随后压力数据自身常驻、再压不生效）。所以「严格 5 次全新冷启动」在本机权限下无法复现，已给**首次（冷窗口，v7 对照可证）+ 热**两组。v8 载入数学上不读正文（只碰头页 + metadata）⇒ 冷时上界 = 头页 1–2 次缺页，亚毫秒；v8 组在与 v7 冷窗口相同的条件下仍为 0 ms。
+（建议：门禁 `load_ms` 门槛可从 50 ms 收紧到 **≤ 5 ms**，v8 之后与规模无关。）
+
+### 14.5 顺带修复：既有测试 env 竞态（与 T1.1g 业务逻辑无关）
+- 现象：加入新单测后裸全量套件稳定 1 条失败 `lease::tests::busy_when_another_handle_holds_the_file`；baseline 克隆连跑 3 次全绿。
+- 归因：`index::tests` 的 `overlay_over_limit_base_compaction_clears_and_keeps_results` 与 `compaction_publish_failure_keeps_results_for_retry` 会临时 `set_var("LOCALAPPDATA", iso)`；并发的 lease 测试若在「建 holder」与「try_acquire」之间跨过这次 env 改写，两次 `lease_dir()` 落到不同目录 ⇒ 返回 Mine 而非 Busy。这是既有测试竞态，新增 11 条测试改变调度窗口后暴露。
+- 修法（Lead 授权）：`src/lease.rs` 新增 `#[cfg(test)] pub(crate) static ENV_TEST_LOCK`，lease 4 条测试与 index 上述 2 条测试共用；**生产代码零改动，既有断言一条未放宽/删除、无 `#[ignore]`**。
+- 修后：裸全量 336 passed / 0 failed × 3 次（每次 1.7–2.4 s）。
+
+### 14.6 验收命令
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11g-dev          # 336 passed / 0 failed（×3）
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11g  # Finished release
+$env:LOCALAPPDATA='F:/projects/rust-seek/target/t11g-cold/iso'; target/verify-t11g/release/seek.exe --stats --json   # load_ms=0
+```
+产物：`target/t11g-cold/`（隔离 v8/v7 副本 + pressure.bin）、`target/verify-t11g*`（构建目录）、`target/t11g-tools/hashvec.rs`（哈希向量独立实现）。用户实例（`F:/整理/03-Rust项目/rust-seek/target/release/rust-seek.exe`，pid 10168）与真实缓存目录全程未动。
+

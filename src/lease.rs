@@ -173,9 +173,23 @@ pub fn held_names() -> Vec<&'static str> {
     SELF_HELD.lock().map(|h| h.clone()).unwrap_or_default()
 }
 
+/// 测试专用：串行化「会改写进程环境变量」的用例。
+///
+/// `LOCALAPPDATA` 是进程全局的：`index::tests` 里两条发布用例会临时把它指到隔离目录，
+/// 而 lease 测试要先建 holder 再 `try_acquire`。两者并发时 `lease_dir()` 可能在这两次
+/// 读取之间落到不同目录（env 已改写 / 已恢复），于是 Busy 变成 Mine——这是**既有测试竞态**，
+/// 与生产语义无关（生产 env 不变）。这里用一把测试锁把两边串起来，零生产改动。
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 拿测试 env 锁：poison 也要能继续（测试失败不该让后面全被传染）。
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// 测试用完删掉锁文件，别把垃圾留在用户的 %LOCALAPPDATA%\rust-seek 里。
     fn cleanup(name: &'static str) {
@@ -187,6 +201,7 @@ mod tests {
     /// 拿到 → 释放 → 能再次拿到（句柄语义，不靠时间戳）。
     #[test]
     fn acquire_then_release_then_reacquire() {
+        let _env = env_guard();
         let name: &'static str = "test-lease-release";
         match try_acquire(name) {
             Acquire::Mine(lease) => drop(lease),
@@ -205,6 +220,7 @@ mod tests {
     /// 同一进程内可重入：第二次是 AlreadyMine，不能把自己挡住。
     #[test]
     fn reentrant_in_process() {
+        let _env = env_guard();
         let name: &'static str = "test-lease-reentrant";
         let held = match try_acquire(name) {
             Acquire::Mine(l) => l,
@@ -219,6 +235,7 @@ mod tests {
     /// 进程内租约表在 drop 后必须清干净（否则后续重型 I/O 永远「AlreadyMine」）。
     #[test]
     fn registry_is_cleaned_on_drop() {
+        let _env = env_guard();
         let name: &'static str = "test-lease-registry";
         {
             let _held = match try_acquire(name) {
@@ -237,6 +254,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn busy_when_another_handle_holds_the_file() {
+        let _env = env_guard();
         use std::os::windows::fs::OpenOptionsExt;
         let name: &'static str = "test-lease-busy";
         let Some(dir) = lease_dir() else { return };

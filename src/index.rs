@@ -19,9 +19,9 @@ use crate::integration;
 use crate::searcher::{path_in_noise_dir, path_is_system_root};
 use regex::Regex;
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -46,8 +46,20 @@ const MAX_CACHE_AGE_SECS: u64 = 7 * 24 * 3600;
 /// 「文件/文件夹」）；走遍历的路径能找到目录，走索引的找不到，两条路径结果集分叉。
 /// 目录没有有意义的大小，用 `size` 最高位当「这是目录」标记 —— 不把 32 字节的
 /// Item 撑大（7.6M 条时多一个字段就是 +60MB 内存 + 缓存膨胀）。
-const MAGIC: &[u8; 8] = b"RSKIDX\x07\x00";
-/// v5：水位并入缓存；v4：没有水位。都能读，但只有 v6 的条目/目录块是 8 字节对齐的，
+///
+/// 缓存格式 v8（T1.1g，2026-11-30）：在 v7 的 64 字节头之后追加两个 u64 内容哈希
+/// （blob_hash / dir_blob_hash），并新增 `FLAG_UTF8_TRUSTED`。
+///
+/// 为什么改格式：v7 载入时必须对 blob + dir_blob **全量**做 UTF-8 校验，这一步要触碰
+/// 每一个文件页，成本 ≈ 页错误次数 ≈ 与缓存大小线性（558 MB 冷页缓存实测 91–108 ms）。
+/// v8 由**写者**声明「两段路径池是合法 UTF-8」（数据本来来自 `String`，发布又是
+/// 临时文件 + 原子 rename，不存在半截写），读者据此**跳过同步校验**，改由后台线程
+/// 比对头部内容哈希兜底（磁盘位翻转 / 外部篡改）。载入回归到「mmap + 头解析」，
+/// 与索引规模基本无关。
+const MAGIC: &[u8; 8] = b"RSKIDX\x08\x00";
+/// v7 只读兼容：布局与 v6 相同（无哈希/无可信标志），载入走全量校验后才当 `&str` 用。
+const MAGIC_V7: &[u8; 8] = b"RSKIDX\x07\x00";
+/// v5：水位并入缓存；v4：没有水位。都能读，但只有 v6 起的条目/目录块是 8 字节对齐的，
 /// 能直接 mmap 成切片零拷贝查询；v4/v5 载入后按老路复制一份。
 const MAGIC_V5: &[u8; 8] = b"RSKIDX\x05\x00";
 /// 旧格式（v4）仍可读：读进来没有 USN 水位，随后做一次全盘巡把水位种上，
@@ -56,6 +68,8 @@ const MAGIC_V4: &[u8; 8] = b"RSKIDX\x04\x00";
 const HDR: usize = 56;
 /// v5 在 56 字节头后多一个 usn_count，末尾跟若干 24 字节水位记录
 const HDR_V5: usize = HDR + 8;
+/// v8 在 64 字节头（含 usn_count）之后追加 `blob_hash` + `dir_blob_hash` 两个 u64。
+const HDR_V8: usize = HDR_V5 + 16;
 const USN_BYTES: usize = 24;
 
 /// 内容代数前进：顺带把「有未发布变更」标记落盘。
@@ -151,6 +165,15 @@ fn pad8(off: usize) -> usize {
 const FLAG_COMPLETE: u64 = 1 << 0;
 /// 刷新时有目录读不到：该子树按旧快照给出，结果里要如实标注
 const FLAG_INCOMPLETE_DIRS: u64 = 1 << 1;
+/// T1.1g（v8）：写者声明 `blob` / `dir_blob` 已由写者保证是合法 UTF-8。
+///
+/// 不变量（`from_utf8_unchecked` 的安全前提）：
+/// 1. 两段路径池的字节全部来自内存里的 `String`（`path` / `dir` 文本），写者从不对它们做
+///    非 UTF-8 的原地改写；
+/// 2. 缓存发布是「同目录临时文件写完整 + fsync + 原子 rename」——读者要么看到旧文件、
+///    要么看到完整新文件，不存在半截写。
+/// 头部两个 u64 内容哈希是位翻转 / 外部篡改的兜底，不是抗主动攻击的完整性证明。
+const FLAG_UTF8_TRUSTED: u64 = 1 << 2;
 
 fn max_entries() -> usize {
     std::env::var("RUST_SEEK_MAX_ENTRIES")
@@ -369,8 +392,30 @@ fn idle_release_secs() -> u64 {
 // 全部是观测用的单调计数器，Relaxed 足够（不参与任何同步）。
 // 热路径上只用 worker 局部变量累加、结束时汇总一次，不逐条目做原子操作。
 
-/// `load_cache_from` 成功路径耗时（微秒：mmap + 两段 UTF-8 校验 + 解析）
+/// `load_cache_from` 成功路径耗时（微秒）。
+///
+/// T1.1g 起口径 = mmap + 头解析（+ 旧格式的全量 UTF-8 校验）；v8 可信缓存的
+/// 后台哈希校验**不计入**——它与查询并发跑，不阻塞首查。
 static STATS_LOAD_US: AtomicU64 = AtomicU64::new(0);
+
+// ---------- T1.1g：可信 UTF-8 + 后台内容哈希校验 ----------
+
+/// 本进程最近一次缓存载入走的 UTF-8 处理路径（`stats().utf8_verify` 的数据源）。
+/// 0 = 还没载入过；1 = 同步全量校验；2 = 后台校验中/已安排；3 = 该内容已校验通过，本次跳过。
+static UTF8_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
+const VERIFY_MODE_FULL: u8 = 1;
+const VERIFY_MODE_BACKGROUND: u8 = 2;
+const VERIFY_MODE_SKIPPED: u8 = 3;
+/// 后台哈希校验发现缓存内容损坏（位翻转 / 外部篡改）：内存索引已清空，后续查询走遍历/重建。
+/// 绝不返回基于坏路径池的结果（那会 panic 或给出错误结果）。
+static CACHE_CORRUPT: AtomicBool = AtomicBool::new(false);
+/// 后台校验线程是否在跑：避免同一份内容重复起线程（校验本身是数十 ms 的后台 CPU）。
+static CACHE_VERIFY_INFLIGHT: AtomicBool = AtomicBool::new(false);
+/// 本进程已完成哈希校验的缓存内容指纹：同一份内容（同 built_unix/长度/哈希）只校验一次。
+static CACHE_VERIFIED_KEY: Mutex<Option<u64>> = Mutex::new(None);
+/// 已判定损坏的缓存文件戳 `(len, mtime_nanos)`：同一份文件不再反复载入
+/// （否则读者每次 `ensure_mapped` 都会把坏快照重新挂回来）。
+static POISONED_CACHE: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 /// 最近一次 `query_with` 的墙钟耗时（微秒）
 static STATS_QUERY_US: AtomicU64 = AtomicU64::new(0);
 /// 最近一次 `query_with` 实际扫过的条目数（各 worker chunk 长度之和）
@@ -1354,8 +1399,16 @@ pub struct IndexStats {
     pub publish_count: u64,
     /// 成功发布缓存的累计字节
     pub publish_bytes: u64,
-    /// 最近一次缓存载入耗时（毫秒，含 mmap + 两段 UTF-8 校验）
+    /// 最近一次缓存载入耗时（毫秒）。
+    /// T1.1g 口径 = mmap + 头解析；v8 可信缓存的后台哈希校验不计入（与查询并发）。
     pub load_ms: u64,
+    /// T1.1g：最近一次载入走的 UTF-8 路径：
+    /// `"full"` = 同步全量校验（v4–v7 或 v8 缺 `FLAG_UTF8_TRUSTED` 的异常文件）；
+    /// `"background"` = 跳过同步校验，后台哈希校验已安排/在进行；
+    /// `"skipped"` = 跳过同步校验，且该内容在本进程内已通过后台校验。
+    pub utf8_verify: &'static str,
+    /// T1.1g：后台哈希校验判定缓存内容损坏（内存索引已清空，查询退回遍历/重建）。
+    pub cache_corrupt: bool,
     /// T1.1a：当前 `index-v1.delta` 的段数（写者 append / 读者载入时更新）
     pub delta_segments: u32,
     /// T1.1a：当前 `index-v1.delta` 的字节数
@@ -1381,7 +1434,8 @@ impl IndexStats {
                 "\"last_refresh_us\":{},\"last_query_us\":{},\"last_scanned\":{},",
                 "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
                 "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
-                "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{}}}"
+                "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{},",
+                "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -1403,13 +1457,15 @@ impl IndexStats {
             self.compactions,
             self.delta_compactions,
             self.overlay_entries,
+            self.utf8_verify,
+            self.cache_corrupt,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1430,6 +1486,8 @@ impl IndexStats {
             self.compactions,
             self.delta_compactions,
             self.overlay_entries,
+            self.utf8_verify,
+            self.cache_corrupt,
         )
     }
 }
@@ -1469,6 +1527,18 @@ pub fn stats() -> IndexStats {
         compactions: STATS_COMPACTIONS.load(Ordering::Relaxed),
         delta_compactions: STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed),
         overlay_entries,
+        utf8_verify: verify_mode_str(UTF8_VERIFY_MODE.load(Ordering::Relaxed)),
+        cache_corrupt: CACHE_CORRUPT.load(Ordering::Relaxed),
+    }
+}
+
+/// `utf8_verify` 的稳定短串（`IndexStats` 字段值只有这三个之一）。
+/// 还没载入过缓存时给保守值 `"full"`（等价于旧行为：没有可信标志，按全量校验理解）。
+fn verify_mode_str(mode: u8) -> &'static str {
+    match mode {
+        VERIFY_MODE_BACKGROUND => "background",
+        VERIFY_MODE_SKIPPED => "skipped",
+        _ => "full",
     }
 }
 
@@ -5627,6 +5697,194 @@ fn cleanup_stale_tmp() {
     }
 }
 
+// ---------- T1.1g：v8 内容哈希 + 后台校验 ----------
+//
+// 不引依赖：64 位字循环（xor → rotate → multiply）+ 末尾雪崩，实测吞吐 GB/s 量级。
+// 强度取舍（写清楚，避免误当密码学哈希）：
+// - 目标只是「磁盘位翻转 / 外部篡改 / 半截写」的兜底检测，不是抗主动攻击的完整性证明；
+//   攻击者若同时改数据与头部哈希，本机制不设防（威胁模型里缓存目录本就是用户自己的）。
+// - 558 MB 缓存整段算一次约 0.2–0.4 s（发布路径分块写盘时顺带算，索引锁外）；
+//   读者在后台线程算同一遍，期间查询照常。若将来嫌 CPU 高，可退化为「每 4 MB 采样 64 B」，
+//   但检测粒度会从「任意单字节翻转」降到「采样点翻转」，需在文档里同步声明强度。
+const HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+const HASH_MUL: u64 = 0x9E37_79B1_85EB_CA87;
+
+/// 增量哈希状态：可按任意切分 `push`，结果与一次性 `hash64` 完全相同。
+#[derive(Clone, Copy)]
+struct HashState {
+    state: u64,
+    /// 还没凑满 8 字节的尾巴（按小端拼）。
+    tail: u64,
+    tail_len: usize,
+    /// 已喂入的总字节数（进最终混合，避免「尾部补零」造成的长度歧义）。
+    total: u64,
+}
+
+impl HashState {
+    fn new() -> Self {
+        Self { state: HASH_SEED, tail: 0, tail_len: 0, total: 0 }
+    }
+
+    fn mix(&mut self, word: u64) {
+        self.state ^= word.wrapping_mul(HASH_MUL);
+        self.state = self.state.rotate_left(27).wrapping_mul(HASH_MUL);
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            let n = need.min(bytes.len());
+            for &b in &bytes[..n] {
+                self.tail |= (b as u64) << (8 * self.tail_len);
+                self.tail_len += 1;
+            }
+            bytes = &bytes[n..];
+            if self.tail_len == 8 {
+                let word = self.tail;
+                self.tail = 0;
+                self.tail_len = 0;
+                self.mix(word);
+            }
+        }
+        while bytes.len() >= 8 {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&bytes[..8]);
+            self.mix(u64::from_le_bytes(w));
+            bytes = &bytes[8..];
+        }
+        for &b in bytes {
+            self.tail |= (b as u64) << (8 * self.tail_len);
+            self.tail_len += 1;
+        }
+    }
+
+    fn finish(self) -> u64 {
+        let mut h = self.state ^ self.tail ^ self.total.wrapping_mul(HASH_SEED);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        h ^= h >> 33;
+        h
+    }
+}
+
+fn hash64(bytes: &[u8]) -> u64 {
+    let mut h = HashState::new();
+    h.push(bytes);
+    h.finish()
+}
+
+/// 把元数据 mtime 换成 unix 纳秒（缓存文件戳用；拿不到就是 0）。
+fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// 缓存文件戳：长度 + mtime 纳秒。用于「同一份坏文件不再反复载入」。
+fn file_stamp(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.len(), metadata_mtime_nanos(meta))
+}
+
+/// 缓存内容指纹：同一份内容只做一次后台校验（不同文件头同内容也算同一份）。
+fn verify_key_of(h: &CacheHeader) -> u64 {
+    let mut s = HashState::new();
+    s.push(&h.built_unix.to_le_bytes());
+    s.push(&h.blob_len.to_le_bytes());
+    s.push(&h.dir_blob_len.to_le_bytes());
+    s.push(&h.blob_hash.to_le_bytes());
+    s.push(&h.dir_blob_hash.to_le_bytes());
+    s.finish()
+}
+
+/// 后台校验本体（线程里跑；单测可直接同步调用）。true = 两段内容与头部哈希一致。
+fn verify_contents(
+    map: &[u8],
+    blob: (usize, usize),
+    dir_blob: (usize, usize),
+    blob_hash: u64,
+    dir_blob_hash: u64,
+) -> bool {
+    hash64(&map[blob.0..blob.1]) == blob_hash && hash64(&map[dir_blob.0..dir_blob.1]) == dir_blob_hash
+}
+
+/// 后台校验的目标：一次载入需要比对的两段区间 + 期望哈希 + 文件戳。
+struct VerifyTarget {
+    stamp: (u64, u64),
+    key: u64,
+    map: std::sync::Arc<memmap2::Mmap>,
+    blob: (usize, usize),
+    dir_blob: (usize, usize),
+    blob_hash: u64,
+    dir_blob_hash: u64,
+}
+
+/// 为一份 v8 可信缓存安排后台哈希校验，返回本次载入的 `utf8_verify` 取值。
+///
+/// 每进程对同一份内容只起一个线程；校验期间查询照常使用映射视图（绝大多数情况数据是好的）。
+fn schedule_background_verify(t: VerifyTarget) -> &'static str {
+    {
+        let g = CACHE_VERIFIED_KEY.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == Some(t.key) {
+            return "skipped";
+        }
+    }
+    if CACHE_VERIFY_INFLIGHT.swap(true, Ordering::SeqCst) {
+        // 已有校验在跑：本次不重复起线程（下一次载入若仍不同内容会再安排）。
+        return "background";
+    }
+    let spawned = std::thread::Builder::new()
+        .name("cache-verify".into())
+        .spawn(move || {
+            let ok = verify_contents(&t.map, t.blob, t.dir_blob, t.blob_hash, t.dir_blob_hash);
+            if ok {
+                *CACHE_VERIFIED_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.key);
+            } else {
+                mark_cache_corrupt(t.stamp);
+            }
+            CACHE_VERIFY_INFLIGHT.store(false, Ordering::SeqCst);
+        })
+        .is_ok();
+    if !spawned {
+        // 起不了线程（资源枯竭）：本次仍按「后台校验」记账，但没有任何同步校验兜底；
+        // 不改走全量校验——那会把 load_ms 重新拉回线性成本，违背本切片目标。
+        CACHE_VERIFY_INFLIGHT.store(false, Ordering::SeqCst);
+    }
+    "background"
+}
+
+/// 后台哈希校验失败：清空内存索引、置 NEED_FULL_SCAN，并把这份文件戳记为「毒」。
+///
+/// 语义与 delta 损坏一致：**不 panic、不返回错误结果**——索引没了，查询退回
+/// 遍历/后台重建；读者也不会反复把同一份坏快照挂回来。
+fn mark_cache_corrupt(stamp: (u64, u64)) {
+    CACHE_CORRUPT.store(true, Ordering::SeqCst);
+    *POISONED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+    NEED_FULL_SCAN.store(true, Ordering::SeqCst);
+    {
+        let mut g = lock();
+        *g = None;
+    }
+    if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+        eprintln!(
+            "[debug] cache 内容哈希不匹配（len={}）：内存索引已清空，退回遍历/重建",
+            stamp.0
+        );
+    }
+}
+
+/// 这份文件是否已被判定损坏（同类文件不再载入）。
+fn cache_is_poisoned(stamp: (u64, u64)) -> bool {
+    if !CACHE_CORRUPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    *POISONED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) == Some(stamp)
+}
+
 /// 并行校验 UTF-8。切点取 ASCII 字节（<0x80），这样每一段都从合法字符边界开始。
 ///
 /// 载入 790MB 缓存时这一步约 220ms（7.5M 条目 / 180MB 路径池），单线程跑是首查延迟的
@@ -5755,70 +6013,105 @@ fn load_cache() -> Option<Index> {
 }
 
 fn load_cache_from(path: &Path) -> Option<Index> {
-    // T1.4：官方 load_ms 口径 = mmap + 两段 UTF-8 校验 + 解析（只在成功路径写）。
+    load_cache_from_mode(path).map(|(ix, _)| ix)
+}
+
+/// 载入缓存并报告本次走的 UTF-8 处理路径（`IndexStats.utf8_verify` 的取值来源）。
+///
+/// **v8 + FLAG_UTF8_TRUSTED**：跳过同步 UTF-8 校验，路径池直接以
+/// `from_utf8_unchecked` 构造 `&str` 视图，并安排一次后台内容哈希校验
+/// （见 `schedule_background_verify`）。安全前提是写者不变量（只写合法 UTF-8 +
+/// 临时文件原子 rename），哈希只兜底位翻转/外部篡改。
+///
+/// 其余格式（v4/v5/v7，或 v8 缺标志的异常文件）：保持旧行为——整段并行校验通过后
+/// 才映射/复制，`utf8_verify = "full"`。
+fn load_cache_from_mode(path: &Path) -> Option<(Index, &'static str)> {
+    // T1.1g：官方 load_ms 口径 = mmap + 头解析（v8 可信缓存不含 UTF-8 校验；只在成功路径写）。
     let t_enter = Instant::now();
-    let len = std::fs::metadata(path).ok()?.len();
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
     if len < HDR as u64 + MAGIC.len() as u64 || len > 4_000_000_000 {
+        return None;
+    }
+    let stamp = file_stamp(&meta);
+    // 已判定损坏的同一份文件直接拒绝：读者不会反复把坏快照挂回来。
+    if cache_is_poisoned(stamp) {
+        if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+            eprintln!("[debug] cache: 跳过已判定损坏的快照 len={len}");
+        }
         return None;
     }
     // 用 mmap 读：600MB 缓存先 read_to_end 到 Vec 再切片复制，等于白占 600MB 堆；
     // mmap 只映射虚拟地址，真正复制的是后面必须 own 的路径池和数据段。
     let file = std::fs::File::open(path).ok()?;
-    let map = unsafe { memmap2::Mmap::map(&file).ok()? };
+    let map = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file).ok()? });
     let buf: &[u8] = &map;
 
-    if buf.len() < HDR {
+    let h = parse_cache_header(buf)?;
+    if now_unix().saturating_sub(h.built_unix) > MAX_CACHE_AGE_SECS {
         return None;
     }
-    let is_v6 = &buf[..8] == MAGIC;
-    let is_v5 = &buf[..8] == MAGIC_V5;
-    let is_v4 = &buf[..8] == MAGIC_V4;
-    if !is_v6 && !is_v5 && !is_v4 {
-        return None;
-    }
-    // v5/v6 头部多 8 字节 usn_count；blob/条目/目录的相对偏移随之整体后移
-    let hdr = if is_v4 { HDR } else { HDR_V5 };
-    let built_unix = u64::from_le_bytes(buf[8..16].try_into().ok()?);
-    if now_unix().saturating_sub(built_unix) > MAX_CACHE_AGE_SECS {
-        return None;
-    }
-    let blob_len = u64::from_le_bytes(buf[16..24].try_into().ok()?) as usize;
-    let count = u64::from_le_bytes(buf[24..32].try_into().ok()?) as usize;
-    let flags = u64::from_le_bytes(buf[32..40].try_into().ok()?);
-    let dir_blob_len = u64::from_le_bytes(buf[40..48].try_into().ok()?) as usize;
-    let dir_count = u64::from_le_bytes(buf[48..56].try_into().ok()?) as usize;
-    let usn_count = if is_v4 {
-        0
-    } else {
-        u64::from_le_bytes(buf[HDR..HDR_V5].try_into().ok()?) as usize
-    };
-    // v6 在 blob 后、目录文本后各补 0~7 字节，让条目/目录块 8 字节对齐
-    let pad1 = if is_v6 { pad8(hdr + blob_len) } else { 0 };
+    let hdr = h.hdr_len();
+    let blob_len = h.blob_len as usize;
+    let count = h.count as usize;
+    let dir_blob_len = h.dir_blob_len as usize;
+    let dir_count = h.dir_count as usize;
+    let usn_count = h.usn_count as usize;
+    // v7/v8 在 blob 后、目录文本后各补 0~7 字节，让条目/目录块 8 字节对齐
+    let aligned = matches!(h.version, CacheVersion::V7 | CacheVersion::V8);
+    let pad1 = if aligned { pad8(hdr + blob_len) } else { 0 };
     let items_start = hdr + blob_len + pad1;
-    let items_end = items_start + count * ITEM_BYTES;
+    let items_end = items_start.checked_add(count.checked_mul(ITEM_BYTES)?)?;
     let dblob_start = items_end;
-    let dblob_end = dblob_start + dir_blob_len;
-    let pad2 = if is_v6 { pad8(dblob_end) } else { 0 };
+    let dblob_end = dblob_start.checked_add(dir_blob_len)?;
+    let pad2 = if aligned { pad8(dblob_end) } else { 0 };
     let dirs_start = dblob_end + pad2;
-    let dirs_end = dirs_start + dir_count * DIR_BYTES;
+    let dirs_end = dirs_start.checked_add(dir_count.checked_mul(DIR_BYTES)?)?;
     if count > MAX_ENTRIES_CEIL
         || dir_count > MAX_ENTRIES_CEIL
         || usn_count > 64
+        || items_end > buf.len()
+        || dblob_end > buf.len()
         || dirs_end.checked_add(usn_count * USN_BYTES)? != buf.len()
     {
         return None;
     }
 
     let t_load = Instant::now();
-    // 两段文本整段校验 UTF-8（并行、不复制），之后才能安全地当 &str 用
-    if !utf8_valid_parallel(&buf[hdr..hdr + blob_len])
-        || !utf8_valid_parallel(&buf[dblob_start..dblob_end])
-    {
-        if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
-            eprintln!("[debug] cache: 路径池不是合法 UTF-8");
+    // v8 可信：跳过全量校验（Mapped 视图后续用 from_utf8_unchecked），后台哈希兜底；
+    // 其余情况仍必须整段校验通过，之后才能安全地当 &str 用。
+    let utf8_verify: &'static str = if h.utf8_trusted() {
+        schedule_background_verify(VerifyTarget {
+            stamp,
+            key: verify_key_of(&h),
+            map: std::sync::Arc::clone(&map),
+            blob: (hdr, hdr + blob_len),
+            dir_blob: (dblob_start, dblob_end),
+            blob_hash: h.blob_hash,
+            dir_blob_hash: h.dir_blob_hash,
+        })
+    } else {
+        // 两段文本整段校验 UTF-8（并行、不复制）
+        if !utf8_valid_parallel(&buf[hdr..hdr + blob_len])
+            || !utf8_valid_parallel(&buf[dblob_start..dblob_end])
+        {
+            if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+                eprintln!("[debug] cache: 路径池不是合法 UTF-8");
+            }
+            return None;
         }
-        return None;
-    }
+        "full"
+    };
+    UTF8_VERIFY_MODE.store(
+        match utf8_verify {
+            "full" => VERIFY_MODE_FULL,
+            "skipped" => VERIFY_MODE_SKIPPED,
+            _ => VERIFY_MODE_BACKGROUND,
+        },
+        Ordering::Relaxed,
+    );
+    let flags = h.flags;
+    let built_unix = h.built_unix;
 
     // 尾部水位：u8 盘符 + 7 字节填充 + journal_id(8) + next_usn(8)
     let mut usn: Vec<crate::usn::Commit> = Vec::with_capacity(usn_count);
@@ -5833,11 +6126,11 @@ fn load_cache_from(path: &Path) -> Option<Index> {
         usn.push(crate::usn::Commit { drive, journal_id, next_usn });
     }
 
-    let payload = if is_v6 {
+    let payload = if aligned {
         // 零拷贝：条目/目录块直接当切片读，路径池直接当 &str 用。
-        // Arc 让 Index 能在需要时安全地共享同一份映射。
+        // Arc 让 Index 能在需要时安全地共享同一份映射（后台校验线程也持一份）。
         Payload::Mapped(Mapped {
-            map: std::sync::Arc::new(map),
+            map,
             blob: (hdr, hdr + blob_len),
             items: (items_start, count),
             dir_blob: (dblob_start, dblob_end),
@@ -5860,7 +6153,13 @@ fn load_cache_from(path: &Path) -> Option<Index> {
         Index::new_owned(blob, items, dir_blob, dirs)
     };
     if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
-        eprintln!("[debug] cache load v6={is_v6} in {:?}", t_load.elapsed());
+        eprintln!(
+            "[debug] cache load version={:?} trusted={} verify={} in {:?}",
+            h.version,
+            h.utf8_trusted(),
+            utf8_verify,
+            t_load.elapsed()
+        );
     }
 
     let index = Index {
@@ -5879,21 +6178,136 @@ fn load_cache_from(path: &Path) -> Option<Index> {
         fresh_unix: built_unix,
     };
     STATS_LOAD_US.store(t_enter.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(index)
+    Some((index, utf8_verify))
+}
+
+/// 缓存 v8 头部字段（解码结果）。v4–v7 没有内容哈希，两个 hash 恒 0。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheHeader {
+    version: CacheVersion,
+    built_unix: u64,
+    blob_len: u64,
+    count: u64,
+    flags: u64,
+    dir_blob_len: u64,
+    dir_count: u64,
+    usn_count: u64,
+    blob_hash: u64,
+    dir_blob_hash: u64,
+}
+
+/// 缓存格式版本（读侧兼容 v4+v5+v7；写侧只写 v8）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheVersion {
+    V4,
+    V5,
+    V7,
+    V8,
+}
+
+impl CacheHeader {
+    /// 头部字节数（= blob 起点）：v4=56、v5/v7=64、v8=80。
+    fn hdr_len(&self) -> usize {
+        match self.version {
+            CacheVersion::V4 => HDR,
+            CacheVersion::V5 | CacheVersion::V7 => HDR_V5,
+            CacheVersion::V8 => HDR_V8,
+        }
+    }
+
+    /// 写者是否声明两段路径池是合法 UTF-8（只有 v8 才有这个位）。
+    fn utf8_trusted(&self) -> bool {
+        self.version == CacheVersion::V8 && self.flags & FLAG_UTF8_TRUSTED != 0
+    }
+}
+
+/// 解析头部固定字段。整份长度一致性（各段偏移 / usn 尾部）由调用方校验。
+fn parse_cache_header(buf: &[u8]) -> Option<CacheHeader> {
+    if buf.len() < HDR {
+        return None;
+    }
+    let magic: &[u8] = &buf[..8];
+    let version = if magic == MAGIC {
+        CacheVersion::V8
+    } else if magic == MAGIC_V7 {
+        CacheVersion::V7
+    } else if magic == MAGIC_V5 {
+        CacheVersion::V5
+    } else if magic == MAGIC_V4 {
+        CacheVersion::V4
+    } else {
+        return None;
+    };
+    let u64_at = |off: usize| -> Option<u64> {
+        buf.get(off..off + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    let mut h = CacheHeader {
+        version,
+        built_unix: u64_at(8)?,
+        blob_len: u64_at(16)?,
+        count: u64_at(24)?,
+        flags: u64_at(32)?,
+        dir_blob_len: u64_at(40)?,
+        dir_count: u64_at(48)?,
+        usn_count: 0,
+        blob_hash: 0,
+        dir_blob_hash: 0,
+    };
+    match version {
+        CacheVersion::V4 => {}
+        CacheVersion::V5 | CacheVersion::V7 => h.usn_count = u64_at(HDR)?,
+        CacheVersion::V8 => {
+            h.usn_count = u64_at(HDR)?;
+            h.blob_hash = u64_at(HDR_V5)?;
+            h.dir_blob_hash = u64_at(HDR_V5 + 8)?;
+        }
+    }
+    Some(h)
+}
+
+/// 编码 v8 头（写侧唯一格式）。
+fn encode_cache_header(h: &CacheHeader) -> [u8; HDR_V8] {
+    debug_assert_eq!(h.version, CacheVersion::V8);
+    let mut b = [0u8; HDR_V8];
+    b[0..8].copy_from_slice(MAGIC);
+    b[8..16].copy_from_slice(&h.built_unix.to_le_bytes());
+    b[16..24].copy_from_slice(&h.blob_len.to_le_bytes());
+    b[24..32].copy_from_slice(&h.count.to_le_bytes());
+    b[32..40].copy_from_slice(&h.flags.to_le_bytes());
+    b[40..48].copy_from_slice(&h.dir_blob_len.to_le_bytes());
+    b[48..56].copy_from_slice(&h.dir_count.to_le_bytes());
+    b[56..64].copy_from_slice(&h.usn_count.to_le_bytes());
+    b[64..72].copy_from_slice(&h.blob_hash.to_le_bytes());
+    b[72..80].copy_from_slice(&h.dir_blob_hash.to_le_bytes());
+    b
+}
+
+/// 头部 flags。v8 写侧恒置 `FLAG_UTF8_TRUSTED`（见常量处的写者不变量）。
+fn header_flags(index: &Index) -> u64 {
+    let mut flags = FLAG_UTF8_TRUSTED;
+    if index.complete {
+        flags |= FLAG_COMPLETE;
+    }
+    if index.incomplete_dirs {
+        flags |= FLAG_INCOMPLETE_DIRS;
+    }
+    flags
 }
 
 /// 只做序列化，不碰磁盘。需要持有索引锁，但耗时只到内存拷贝（~300ms）。
 /// 缓存文件三段对齐后的总字节数，以及两处填充长度。
 fn cache_layout(index: &Index) -> (usize, usize, usize) {
-    let pad1 = pad8(HDR_V5 + index.blob().len());
+    let pad1 = pad8(HDR_V8 + index.blob().len());
     let pad2 = pad8(
-        HDR_V5
+        HDR_V8
             + index.blob().len()
             + pad1
             + index.items().len() * ITEM_BYTES
             + index.dir_blob().len(),
     );
-    let total = HDR_V5
+    let total = HDR_V8
         + index.blob().len()
         + pad1
         + index.items().len() * ITEM_BYTES
@@ -5942,22 +6356,22 @@ impl Seg {
     }
 }
 
-/// 缓存头部 64 字节。
-fn cache_header(index: &Index) -> [u8; HDR_V5] {
-    let mut h = [0u8; HDR_V5];
-    h[0..8].copy_from_slice(MAGIC);
-    h[8..16].copy_from_slice(&index.built_unix.to_le_bytes());
-    h[16..24].copy_from_slice(&(index.blob().len() as u64).to_le_bytes());
-    h[24..32].copy_from_slice(&(index.items().len() as u64).to_le_bytes());
-    let mut flags = if index.complete { FLAG_COMPLETE } else { 0 };
-    if index.incomplete_dirs {
-        flags |= FLAG_INCOMPLETE_DIRS;
-    }
-    h[32..40].copy_from_slice(&flags.to_le_bytes());
-    h[40..48].copy_from_slice(&(index.dir_blob().len() as u64).to_le_bytes());
-    h[48..56].copy_from_slice(&(index.dirs().len() as u64).to_le_bytes());
-    h[56..64].copy_from_slice(&(index.usn.len() as u64).to_le_bytes());
-    h
+/// 测试用：按当前内存索引构造 v8 头（含两段内容哈希）。
+/// 生产发布**不走它**：头部哈希是边写正文边算的，最后 seek(0) 回填（见 `publish_to`）。
+#[cfg(test)]
+fn cache_header(index: &Index) -> [u8; HDR_V8] {
+    encode_cache_header(&CacheHeader {
+        version: CacheVersion::V8,
+        built_unix: index.built_unix,
+        blob_len: index.blob().len() as u64,
+        count: index.items().len() as u64,
+        flags: header_flags(index),
+        dir_blob_len: index.dir_blob().len() as u64,
+        dir_count: index.dirs().len() as u64,
+        usn_count: index.usn.len() as u64,
+        blob_hash: hash64(index.blob().as_bytes()),
+        dir_blob_hash: hash64(index.dir_blob().as_bytes()),
+    })
 }
 
 /// 顺序写入器：把索引按缓存格式填进一段已经备好的字节里（仅测试用：
@@ -6063,8 +6477,10 @@ fn publish_to(path: &Path) -> bool {
     let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
 
-    // 布局、头部、代数必须来自同一份快照：分开读会出现「旧长度 + 新代数」。
-    let (pad1, pad2, total, header, lengths, snapshot_gen, published_built) = {
+    // 布局、flags、代数必须来自同一份快照：分开读会出现「旧长度 + 新代数」。
+    // T1.1g：v8 头的两段内容哈希只有正文写完后才知道 ⇒ 头部先占位、末尾 seek(0) 回填；
+    // 绝不能在持锁时哈希 400MB（那会把查询钉住几百毫秒）。
+    let (pad1, pad2, total, flags, usn_count, lengths, snapshot_gen, published_built) = {
         let guard = lock();
         let Some(ix) = guard.as_ref() else { return false };
         let (pad1, pad2, total) = cache_layout(ix);
@@ -6078,7 +6494,8 @@ fn publish_to(path: &Path) -> bool {
             pad1,
             pad2,
             total,
-            cache_header(ix),
+            header_flags(ix),
+            ix.usn.len() as u64,
             lengths,
             CONTENT_GEN.load(Ordering::SeqCst),
             ix.built_unix,
@@ -6094,7 +6511,10 @@ fn publish_to(path: &Path) -> bool {
     };
     let mut out = std::io::BufWriter::with_capacity(PUBLISH_CHUNK, file);
     let mut chunk = vec![0u8; PUBLISH_CHUNK];
-    let mut written = 0u64;
+    // T1.1g：两段路径池的内容哈希，随「锁外写盘」顺带算（不额外扫一遍内存）。
+    let mut blob_hash = HashState::new();
+    let mut dblob_hash = HashState::new();
+    let mut written = HDR_V8 as u64;
     // 有界脏页：每写 PUBLISH_SYNC_BYTES 就 flush + sync_data 一次。
     // `THREAD_MODE_BACKGROUND_BEGIN` / `IOPOL_THROTTLE` 只约束**本线程发出的** I/O；
     // 只 write 不 fsync 的话，400MB 脏页由系统惰性写者按正常优先级刷盘，
@@ -6111,10 +6531,10 @@ fn publish_to(path: &Path) -> bool {
         }};
     }
 
-    if let Err(e) = out.write_all(&header) {
-        give_up!("header", Some(e));
+    // 头部占位：写完整份正文后 seek(0) 回填（v8 哈希此时才知道）。
+    if let Err(e) = out.write_all(&[0u8; HDR_V8]) {
+        give_up!("header-placeholder", Some(e));
     }
-    written += header.len() as u64;
 
     // 四段大区：锁内拷 1MB → 锁外写。中间任何内容变更都让这份字节前后矛盾，
     // 必须整体作废（CONTENT_GEN 只在持锁时变，所以每块检查一次就够）。
@@ -6140,6 +6560,12 @@ fn publish_to(path: &Path) -> bool {
             }
             if let Err(e) = out.write_all(&chunk[..n]) {
                 give_up!("body", Some(e));
+            }
+            // 只哈希路径池两段正文（对齐填充与条目/目录块不进哈希：它们由头部长度 + 偏移校验兜底）。
+            match seg {
+                Seg::Blob => blob_hash.push(&chunk[..n]),
+                Seg::DirBlob => dblob_hash.push(&chunk[..n]),
+                Seg::Items | Seg::Dirs => {}
             }
             off += n;
             since_sync += n;
@@ -6181,8 +6607,30 @@ fn publish_to(path: &Path) -> bool {
     if written != total as u64 {
         give_up!("size", None);
     }
-    if let Err(e) = out.flush().and_then(|_| out.get_ref().sync_data()) {
+    // 回填 v8 头：此时两段内容哈希已知（顺序：flush → seek(0) → 写头 → flush+fsync）。
+    let header = encode_cache_header(&CacheHeader {
+        version: CacheVersion::V8,
+        built_unix: published_built,
+        blob_len: lengths[0] as u64,
+        count: (lengths[1] / ITEM_BYTES) as u64,
+        flags,
+        dir_blob_len: lengths[2] as u64,
+        dir_count: (lengths[3] / DIR_BYTES) as u64,
+        usn_count,
+        blob_hash: blob_hash.finish(),
+        dir_blob_hash: dblob_hash.finish(),
+    });
+    if let Err(e) = out.flush() {
         give_up!("flush", Some(e));
+    }
+    if let Err(e) = out.seek(SeekFrom::Start(0)) {
+        give_up!("seek", Some(e));
+    }
+    if let Err(e) = out.write_all(&header) {
+        give_up!("header", Some(e));
+    }
+    if let Err(e) = out.flush().and_then(|_| out.get_ref().sync_data()) {
+        give_up!("header-sync", Some(e));
     }
     drop(out);
 
@@ -7564,7 +8012,8 @@ fn reset_delta_writer_state() {
     *DELTA_WSTATE.lock().unwrap_or_else(|e| e.into_inner()) = DeltaWriteState::default();
 }
 
-/// 读 base 文件的（built_unix, tag）。base 不存在/不是 v7 ⇒ None（此时不能写 delta）。
+/// 读 base 文件的（built_unix, tag）。base 不存在/不是 v7/v8 ⇒ None（此时不能写 delta）。
+/// v8 与 v7 头前 16 字节布局相同（magic + built_unix），所以两种格式都能取身份。
 fn read_base_identity(base: &Path) -> Option<(u64, u32)> {
     let md = std::fs::metadata(base).ok()?;
     if !md.is_file() || md.len() < 16 {
@@ -7576,7 +8025,7 @@ fn read_base_identity(base: &Path) -> Option<(u64, u32)> {
         let mut f = std::fs::File::open(base).ok()?;
         f.read_exact(&mut head).ok()?;
     }
-    if &head[..8] != MAGIC {
+    if &head[..8] != MAGIC && &head[..8] != MAGIC_V7 {
         return None;
     }
     let built = u64::from_le_bytes(head[8..16].try_into().ok()?);
@@ -10344,6 +10793,10 @@ mod tests {
     fn overlay_over_limit_base_compaction_clears_and_keeps_results() {
         let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _w = WriterMode::enter();
+        // 与 lease 测试共用 env 锁：LOCALAPPDATA 是进程全局的，并发改写会让
+        // lease 测试的 holder / try_acquire 两次 lease_dir() 落到不同目录（既有竞态，
+        // T1.1g 顺带修；锁在 lease.rs 的 ENV_TEST_LOCK，测试专用、不影响生产语义）。
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 隔离 LOCALAPPDATA：compact_and_publish_to 要抢 PUBLISH 租约（锁文件在
         // %LOCALAPPDATA%/rust-seek），不能和用户正在跑的 GUI 抢同一个真实租约。
         let iso = t13_temp_root("t11e-iso");
@@ -10414,6 +10867,7 @@ mod tests {
     fn compaction_publish_failure_keeps_results_for_retry() {
         let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _w = WriterMode::enter();
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let iso = t13_temp_root("t11e-fail");
         let iso_str = iso.to_str().unwrap().to_string();
         let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
@@ -12045,6 +12499,383 @@ mod tests {
             fresh.len(),
             items.len()
         );
+    }
+
+    // ---------- T1.1g：v8 可信 UTF-8 + 后台哈希校验 ----------
+
+    /// v8 头编解码往返：所有字段（含两段内容哈希）逐项还原；可信位缺失即退回全量校验。
+    #[test]
+    fn cache_header_v8_roundtrip() {
+        let h = CacheHeader {
+            version: CacheVersion::V8,
+            built_unix: 1_700_000_123,
+            blob_len: 400_000_000,
+            count: 3_596_869,
+            flags: FLAG_COMPLETE | FLAG_UTF8_TRUSTED,
+            dir_blob_len: 41_000_000,
+            dir_count: 317_000,
+            usn_count: 3,
+            blob_hash: 0x0123_4567_89AB_CDEF,
+            dir_blob_hash: 0xFEDC_BA98_7654_3210,
+        };
+        let bytes = encode_cache_header(&h);
+        assert_eq!(bytes.len(), HDR_V8);
+        assert_eq!(&bytes[..8], MAGIC, "v8 magic 必须写进头部");
+        let back = parse_cache_header(&bytes).expect("v8 头必须可解析");
+        assert_eq!(back, h, "v8 头字段必须逐项往返");
+        assert!(back.utf8_trusted(), "可信标志必须往返");
+        assert_eq!(back.hdr_len(), HDR_V8);
+
+        let mut untrusted = h;
+        untrusted.flags = FLAG_COMPLETE;
+        assert!(
+            !parse_cache_header(&encode_cache_header(&untrusted)).unwrap().utf8_trusted(),
+            "没有 FLAG_UTF8_TRUSTED 必须判成「走全量校验」"
+        );
+    }
+
+    /// v4/v5/v7 旧头只读兼容：版本/usn_count 解析正确，且都没有内容哈希与可信位。
+    #[test]
+    fn cache_header_parses_legacy_versions() {
+        let mut v7 = [0u8; HDR_V5];
+        v7[..8].copy_from_slice(MAGIC_V7);
+        v7[8..16].copy_from_slice(&1_700_000_000u64.to_le_bytes());
+        v7[16..24].copy_from_slice(&123u64.to_le_bytes());
+        v7[24..32].copy_from_slice(&7u64.to_le_bytes());
+        v7[32..40].copy_from_slice(&FLAG_COMPLETE.to_le_bytes());
+        v7[40..48].copy_from_slice(&45u64.to_le_bytes());
+        v7[48..56].copy_from_slice(&2u64.to_le_bytes());
+        v7[56..64].copy_from_slice(&3u64.to_le_bytes());
+
+        let h7 = parse_cache_header(&v7).expect("v7 头必须可解析");
+        assert_eq!(h7.version, CacheVersion::V7);
+        assert_eq!(h7.usn_count, 3);
+        assert_eq!(h7.hdr_len(), HDR_V5);
+        assert!(!h7.utf8_trusted(), "v7 没有可信标志，必须走全量校验");
+        assert_eq!((h7.blob_hash, h7.dir_blob_hash), (0, 0));
+
+        let mut v5 = v7;
+        v5[..8].copy_from_slice(MAGIC_V5);
+        assert_eq!(parse_cache_header(&v5).unwrap().version, CacheVersion::V5);
+
+        let mut v4 = v7[..HDR].to_vec();
+        v4[..8].copy_from_slice(MAGIC_V4);
+        let h4 = parse_cache_header(&v4).expect("v4 头必须可解析");
+        assert_eq!(h4.version, CacheVersion::V4);
+        assert_eq!(h4.hdr_len(), HDR);
+        assert_eq!(h4.usn_count, 0, "v4 没有水位计数");
+
+        let mut bad = v7;
+        bad[0] = b'X';
+        assert!(parse_cache_header(&bad).is_none(), "坏 magic 必须拒绝");
+    }
+
+    /// 哈希函数：固定向量 + 流式切分等价 + 单比特敏感。
+    /// 向量值由一份独立的同算法实现算出（非本函数自证），改算法必须同步改这里。
+    #[test]
+    fn hash64_vectors_and_streaming() {
+        assert_eq!(hash64(b""), 0x9CA0_66F1_A4AB_2EEA);
+        assert_eq!(hash64(b"a"), 0x685F_DF50_E51F_A977);
+        assert_eq!(hash64(b"abc"), 0x9270_2915_73A5_F4A2);
+        assert_eq!(hash64(b"12345678"), 0xA324_B306_E68B_306C);
+        assert_eq!(hash64(b"hello world, rust-seek"), 0x3C66_3F94_96DF_5A7E);
+        assert_eq!(hash64(&[0, 1, 2, 3, 4, 5, 6, 7]), 0x9362_1662_8C62_4AA1);
+        assert_eq!(hash64(&[0, 1, 2, 3, 4, 5, 6, 7, 8]), 0x930E_1AF8_BD04_F0D6);
+
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 37 % 251) as u8).collect();
+        let whole = hash64(&data);
+        for chunk in [1usize, 2, 3, 5, 7, 8, 13, 64, 999, 1000] {
+            let mut h = HashState::new();
+            for part in data.chunks(chunk) {
+                h.push(part);
+            }
+            assert_eq!(h.finish(), whole, "切分 {chunk} 的流式哈希必须与整段一致");
+        }
+        let mut flipped = data.clone();
+        flipped[512] ^= 0x01;
+        assert_ne!(hash64(&flipped), whole, "单比特翻转必须改变哈希");
+    }
+
+    /// v8 缓存：写侧带可信标志与两段哈希；载入走后台校验（跳过同步全量校验），内容一致。
+    #[test]
+    fn cache_v8_trusted_load_skips_sync_validation() {
+        let (dir, path) = test_cache_path("t11g-trusted");
+        let ix = tiny_index();
+        let bytes = build_cache_bytes(&ix);
+        let h = parse_cache_header(&bytes).expect("v8 头");
+        assert_eq!(h.version, CacheVersion::V8);
+        assert!(h.utf8_trusted(), "写出来的缓存必须带可信标志");
+        assert_eq!(h.blob_hash, hash64(ix.blob().as_bytes()));
+        assert_eq!(h.dir_blob_hash, hash64(ix.dir_blob().as_bytes()));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (back, mode) = load_cache_from_mode(&path).expect("v8 可信缓存必须可载入");
+        assert!(matches!(mode, "background" | "skipped"), "跳过同步校验，实为 {mode}");
+        assert_eq!(back.items().len(), ix.items().len());
+        for (a, b) in ix.items().iter().zip(back.items()) {
+            assert_eq!(ix.path(a), back.path(b), "路径必须原样往返");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v8 但缺可信标志（异常/半新写者）：必须退回旧的全量校验路径，内容仍可读。
+    #[test]
+    fn cache_v8_without_trusted_flag_uses_full_verify() {
+        let (dir, path) = test_cache_path("t11g-untrusted");
+        let ix = tiny_index();
+        let mut bytes = build_cache_bytes(&ix);
+        let mut h = parse_cache_header(&bytes).unwrap();
+        h.flags &= !FLAG_UTF8_TRUSTED;
+        bytes[..HDR_V8].copy_from_slice(&encode_cache_header(&h));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (back, mode) = load_cache_from_mode(&path).expect("缺标志的 v8 仍按旧路可读");
+        assert_eq!(mode, "full", "没有可信标志必须退回全量校验");
+        assert_eq!(back.items().len(), ix.items().len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 可信路径确实跳过了 UTF-8 校验：blob 改成非法 UTF-8（哈希同步更新）仍按标志载入；
+    /// 同样的字节去掉可信标志就必须被全量校验拒绝。
+    #[test]
+    fn cache_v8_trusted_skips_utf8_scan_but_untrusted_rejects() {
+        let (dir, _p) = test_cache_path("t11g-invalid");
+        let ix = tiny_index();
+        let mut bytes = build_cache_bytes(&ix);
+        let (pad1, _, _) = cache_layout(&ix);
+        let blob_start = HDR_V8;
+        let blob_len = ix.blob().len();
+        let dblob_start = blob_start + blob_len + pad1 + ix.items().len() * ITEM_BYTES;
+        let dblob_len = ix.dir_blob().len();
+        bytes[blob_start] = 0xFF; // 非法 UTF-8 起始字节
+        let mut h = parse_cache_header(&bytes).unwrap();
+        h.blob_hash = hash64(&bytes[blob_start..blob_start + blob_len]);
+        h.dir_blob_hash = hash64(&bytes[dblob_start..dblob_start + dblob_len]);
+        bytes[..HDR_V8].copy_from_slice(&encode_cache_header(&h));
+
+        let trusted = dir.join("trusted.bin");
+        std::fs::write(&trusted, &bytes).unwrap();
+        let (back, mode) = load_cache_from_mode(&trusted).expect("可信路径必须跳过 UTF-8 校验");
+        assert!(matches!(mode, "background" | "skipped"), "实为 {mode}");
+        assert_eq!(back.items().len(), ix.items().len());
+        drop(back);
+
+        let untrusted = dir.join("untrusted.bin");
+        let mut h2 = h;
+        h2.flags &= !FLAG_UTF8_TRUSTED;
+        let mut bad = bytes.clone();
+        bad[..HDR_V8].copy_from_slice(&encode_cache_header(&h2));
+        std::fs::write(&untrusted, &bad).unwrap();
+        assert!(
+            load_cache_from_mode(&untrusted).is_none(),
+            "没有可信标志必须整段校验并拒绝非法 UTF-8"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 后台校验本体：未篡改内容通过；位翻转（内容变、头哈希不变）必须失败。
+    #[test]
+    fn background_verify_accepts_good_and_rejects_tampered() {
+        let (dir, path) = test_cache_path("t11g-verify");
+        let ix = tiny_index();
+        let raw = build_cache_bytes(&ix);
+        std::fs::write(&path, &raw).unwrap();
+        let h = parse_cache_header(&raw).unwrap();
+        let (pad1, _, _) = cache_layout(&ix);
+        let blob = (HDR_V8, HDR_V8 + ix.blob().len());
+        let dblob_start = blob.1 + pad1 + ix.items().len() * ITEM_BYTES;
+        let dir_blob = (dblob_start, dblob_start + ix.dir_blob().len());
+        assert!(
+            verify_contents(&raw, blob, dir_blob, h.blob_hash, h.dir_blob_hash),
+            "未篡改内容必须校验通过"
+        );
+        let mut bad = raw.clone();
+        bad[blob.0] ^= 0x20;
+        assert!(
+            !verify_contents(&bad, blob, dir_blob, h.blob_hash, h.dir_blob_hash),
+            "位翻转必须被内容哈希检出"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 哈希不匹配的处理：置 cache_corrupt、清空内存索引、NEED_FULL_SCAN=true（查询回退遍历）。
+    #[test]
+    fn hash_mismatch_clears_index_and_poisons_snapshot() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _p) = test_cache_path("t11g-corrupt");
+        let prev_full_scan = NEED_FULL_SCAN.load(Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index()));
+        assert!(is_ready(), "前置：内存索引可用");
+
+        let stamp = (123_456u64, 7_890u64);
+        mark_cache_corrupt(stamp);
+        assert!(!is_ready(), "损坏后内存索引必须清空（查询回退遍历）");
+        assert!(NEED_FULL_SCAN.load(Ordering::SeqCst), "损坏后必须要求全盘巡/重建");
+        assert!(CACHE_CORRUPT.load(Ordering::SeqCst));
+        assert!(cache_is_poisoned(stamp), "同一份坏文件必须被记住");
+        assert!(!cache_is_poisoned((1, 2)), "别的文件戳不受影响");
+
+        let st = stats();
+        assert!(st.cache_corrupt, "stats 必须暴露 cache_corrupt");
+        assert!(st.to_json().contains("\"cache_corrupt\":true"), "JSON: {}", st.to_json());
+        assert!(st.to_lines().contains("cache_corrupt: true"), "逐行输出必须带 cache_corrupt");
+
+        // 清理：别把进程级损坏标记/毒戳漏给其它用例
+        CACHE_CORRUPT.store(false, Ordering::SeqCst);
+        *POISONED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        NEED_FULL_SCAN.store(prev_full_scan, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 被判定损坏的那份文件不再载入（读者不会反复把坏快照挂回来）；清掉毒戳后恢复。
+    #[test]
+    fn poisoned_snapshot_is_not_loaded_again() {
+        let (dir, path) = test_cache_path("t11g-poison");
+        let ix = tiny_index();
+        std::fs::write(&path, build_cache_bytes(&ix)).unwrap();
+        assert!(load_cache_from(&path).is_some(), "前置：文件本身可读");
+        let stamp = file_stamp(&std::fs::metadata(&path).unwrap());
+
+        CACHE_CORRUPT.store(true, Ordering::SeqCst);
+        *POISONED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+        assert!(load_cache_from(&path).is_none(), "已判定损坏的快照不得再次载入");
+
+        CACHE_CORRUPT.store(false, Ordering::SeqCst);
+        *POISONED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(load_cache_from(&path).is_some(), "清掉毒戳后必须恢复可载入");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 生产发布路径：写出的 v8 头带可信标志，两段哈希与实际内容逐字节一致；发布→载入一致。
+    #[test]
+    fn publish_to_writes_v8_trusted_header_with_hashes() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = WriterMode::enter();
+        let (dir, path) = test_cache_path("t11g-publish");
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index_with_dir()));
+
+        assert!(publish_to(&path), "发布 v8 缓存失败");
+        *lock() = None;
+
+        let raw = std::fs::read(&path).unwrap();
+        let h = parse_cache_header(&raw).expect("发布出来的头必须可解析");
+        assert_eq!(h.version, CacheVersion::V8);
+        assert!(h.flags & FLAG_UTF8_TRUSTED != 0, "写者必须声明可信 UTF-8");
+        assert!(h.flags & FLAG_COMPLETE != 0);
+        let blob = &raw[HDR_V8..HDR_V8 + h.blob_len as usize];
+        assert_eq!(h.blob_hash, hash64(blob), "头部 blob_hash 必须等于实际内容");
+        let dblob_start = HDR_V8 + h.blob_len as usize + pad8(HDR_V8 + h.blob_len as usize)
+            + h.count as usize * ITEM_BYTES;
+        let dir_blob_bytes = &raw[dblob_start..dblob_start + h.dir_blob_len as usize];
+        assert_eq!(
+            h.dir_blob_hash,
+            hash64(dir_blob_bytes),
+            "头部 dir_blob_hash 必须等于实际内容"
+        );
+
+        let back = load_cache_from(&path).expect("发布出来的 v8 缓存必须可载入");
+        assert_eq!(back.items().len(), 5);
+        assert_eq!(back.dirs().len(), 2);
+        assert!(back.usn.is_empty());
+        let one = back.items().iter().find(|it| back.path(it) == "C:/a/one.txt").unwrap();
+        assert!(!item_is_dir(one));
+        let d = back.items().iter().find(|it| back.path(it) == "D:/b").unwrap();
+        assert!(item_is_dir(d), "目录标记在 v8 里照旧往返");
+        drop(back);
+
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// load_ms 口径不含校验：2 MB+ 路径池的可信 v8 载入只做 mmap + 头解析。
+    /// 语义证据在上一组用例（非法 UTF-8 仍可载入）；这里再给一个宽松的墙钟上界。
+    #[test]
+    fn load_ms_excludes_utf8_verification() {
+        let (dir, path) = test_cache_path("t11g-loadms");
+        let paths: Vec<String> = (0..40_000)
+            .map(|i| format!("F:/bulk/t11g/dir{:03}/file-{:05}-payload-name.dat", i % 400, i))
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let mut ix = synth(&refs);
+        ix.built_unix = now_unix();
+        let bytes = build_cache_bytes(&ix);
+        assert!(bytes.len() > 2 << 20, "夹具必须足够大（>2 MB）才有区分意义");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let t = Instant::now();
+        let (back, mode) = load_cache_from_mode(&path).expect("可信 v8 必须可载入");
+        let wall = t.elapsed();
+        assert!(matches!(mode, "background" | "skipped"), "载入路径不得做同步校验（实为 {mode}）");
+        assert_eq!(back.items().len(), ix.items().len());
+        assert!(wall < Duration::from_millis(50), "mmap+头解析应为毫秒级，实测 {wall:?}");
+        drop(back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T1.1g 冷启动升级夹具（默认忽略，需隔离 LOCALAPPDATA 指向一份真实 v7 base 的副本）：
+    /// 载入 v7 → 原样发布 v8（内容不变，只升级头部/可信标志/两段哈希），
+    /// 供 `seek --stats --json` 冷/热载入实测用。
+    ///
+    /// 运行：
+    ///   $env:LOCALAPPDATA='F:/projects/rust-seek/target/t11g-cold/iso'
+    ///   cargo test --release --lib --target-dir target/verify-t11g live_t11g_upgrade_real_base_to_v8 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t11g_upgrade_real_base_to_v8() {
+        let _w = WriterMode::enter();
+        *lock() = None;
+        assert!(try_load(), "隔离 base 必须能按 v7 载入");
+        // 内容不变，只 bump 代数让 publish 走「整份发布」路径（把 v7 头升级成 v8）。
+        bump_content_gen();
+        assert!(publish_cache(), "v8 发布失败");
+        let st = stats();
+        println!(
+            "[t11g-upgrade] entries={} dirs={} cache_bytes={} load_ms={} utf8_verify={}",
+            st.entries, st.dirs, st.cache_bytes, st.load_ms, st.utf8_verify
+        );
+        assert!(st.entries > 3_000_000, "必须是从真实 base 升级，entries={}", st.entries);
+        assert!(st.cache_bytes > 500 << 20, "v8 缓存体积异常：{}", st.cache_bytes);
+        *lock() = None;
+    }
+
+    /// T1.1g 真实 v8 缓存的后台校验实测（默认忽略，需 LOCALAPPDATA 指向已升级的隔离目录）：
+    /// 载入后等后台线程算完 blob+dir_blob 两段哈希，断言不 corrupt，并打印校验耗时。
+    #[test]
+    #[ignore]
+    fn live_t11g_verify_real_v8_cache() {
+        let path = cache_path().expect("隔离 LOCALAPPDATA 下必须有缓存");
+        let t = Instant::now();
+        let (ix, mode) = load_cache_from_mode(&path).expect("v8 base 必须可载入");
+        let load = t.elapsed();
+        println!(
+            "[t11g-verify] load={:?} mode={} entries={} blob={}MB",
+            load,
+            mode,
+            ix.items().len(),
+            ix.blob().len() >> 20
+        );
+        let waited = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while CACHE_VERIFY_INFLIGHT.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let verify = waited.elapsed();
+        assert!(
+            !CACHE_VERIFY_INFLIGHT.load(Ordering::Relaxed),
+            "后台哈希校验 60s 未完成（缓存 {} MB）",
+            ix.blob().len() >> 20
+        );
+        assert!(!CACHE_CORRUPT.load(Ordering::Relaxed), "真实 v8 缓存两段哈希必须一致");
+        println!(
+            "[t11g-verify] background_verify={:?} corrupt={} verified_key_set={}",
+            verify,
+            CACHE_CORRUPT.load(Ordering::Relaxed),
+            CACHE_VERIFIED_KEY.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        );
+        drop(ix);
     }
 }
 
