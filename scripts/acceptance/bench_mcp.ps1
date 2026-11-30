@@ -21,7 +21,10 @@ param(
     [string]$Exe        = 'F:\projects\rust-seek\target\verify\release\rust-seek.exe',
     [string]$OutFile    = 'F:\projects\rust-seek\target\acceptance\baseline-mcp.json',
     [int]$Iterations    = 20,
-    [int]$Warmup        = 2,
+    # 预热次数：默认 5。实测（2026-12-01）进程内连发 60 次查询时，唯一 >30 ms 的就是第 1 次
+    # （v8 缓存 mmap 冷页 + 后台哈希校验启动），warmup=2 不足以把这些一次性成本吃掉，
+    # 会让 p95 被冷启动污染。要复现旧口径可显式传 -Warmup 2。
+    [int]$Warmup        = 5,
     [string]$Label      = 'baseline',
     [int]$CallTimeoutMs = 180000,
     [string]$WorkDir    = 'F:\projects\rust-seek'
