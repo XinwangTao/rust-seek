@@ -24,6 +24,8 @@
 隔离实例启动参数：`RUST_SEEK_INSTANCE_SUFFIX=lead-t41 RUST_SEEK_TEST_ISOLATED=1 RUST_SEEK_READONLY=1 RUST_SEEK_NO_UPDATE=1 RUST_SEEK_FRAME_LOG=<json>` + `--hidden`。
 复跑脚本：`target/acceptance/run-t41-isolated.ps1`（结束后按 PID 杀掉自身实例，不碰用户实例）。
 
+**独立复测（实施 agent 自测，与 Lead 数字一致）**：隔离实例隐藏 30 s，进程 CPU 增量 250 ms / 30 s = **0.83%**；同法对照部署中的旧构建 PID 15936 = 30,984 ms / 30 s = **103.3%**（WS 594 MB）；帧数 3 → 3（30 s 内零新增），Win32 唤出后 3 → 5，再隐藏 25 s 零新增。`cargo test --lib` 当时 121 passed / 0 failed / 15 ignored。
+
 ### 2.2 唤醒链路未被打断（回归）
 
 | 步骤 | 观测 |
