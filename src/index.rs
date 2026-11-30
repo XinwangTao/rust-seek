@@ -1930,18 +1930,54 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
             index.built_unix = now_unix();
             return (true, false);
         }
-        // 盘根直接增删（`D:/`）：递归枚举盘根 = 一次全盘巡。绝不能在增量路径上跑
+        // 盘根直接增删（`D:/`）：递归枚举盘根 = 一次全盘巡，绝不能在增量路径上跑
         // ——「往盘根拖一个文件」就会把整盘每个目录重扫一遍，这正是后台磁盘打满
-        // 的一类来源。改为标记需要全盘对账，由限速的 300s 全盘巡处理（backlog 里
-        // 再优化成「只对账盘根直接子项」）。
-        if dirty.iter().any(|d| is_drive_root_key(d)) {
+        // 的一类来源。T1.3 起改为「只对账盘根的直接子项」：列一次盘根（几十条）
+        // + 定点更新条目/子树，毫秒级；展开失败才回退旧行为（置 NEED_FULL_SCAN）。
+        let has_root_key = dirty.iter().any(|d| is_drive_root_key(d));
+        if has_root_key {
+            let mut roots: Vec<String> = Vec::new();
+            let mut rest: Vec<String> = Vec::new();
             for d in dirty {
-                if !is_drive_root_key(&d) {
-                    note_dirty(&d);
+                if is_drive_root_key(&d) {
+                    roots.push(d);
+                } else {
+                    rest.push(d);
                 }
             }
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-            return (false, false);
+            let mut changed = false;
+            for root in &roots {
+                let Some(diff) = expand_drive_root_change(index, root, background) else {
+                    // 盘没就绪 / 权限 / reparse 目录变了：旧行为（放回脏键 + 全盘巡兜底）
+                    for d in roots.iter().chain(rest.iter()) {
+                        note_dirty(d);
+                    }
+                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                    return (false, false);
+                };
+                if !apply_drive_root_diff(index, &diff, background) {
+                    for d in roots.iter().chain(rest.iter()) {
+                        note_dirty(d);
+                    }
+                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                    return (false, false);
+                }
+                changed |= diff.is_changed();
+            }
+            if !rest.is_empty() {
+                if !refresh_in_place(index, Some(rest.clone()), background) {
+                    for d in rest {
+                        note_dirty(&d);
+                    }
+                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                    return (false, false);
+                }
+                changed = true;
+            }
+            if changed {
+                bump_content_gen();
+            }
+            return (true, changed);
         }
         let had_changes = !dirty.is_empty();
         let ok = refresh_in_place(index, Some(dirty.clone()), background);
@@ -3099,6 +3135,475 @@ mod mac_watch {
     }
 }
 
+// ---------- 盘根直接子项对账（T1.3） ----------
+
+/// 一次「盘根变了」的对账结果：把它展开成具体脏项，而不是递归整盘。
+///
+/// 背景：build() 把每个盘根当独立工作根（直接子项进条目表、子目录入队），所以
+/// 「盘根下直接建/删一个文件」在监听里只会得到一个 D:/ 键。旧实现见到盘根键就置
+/// NEED_FULL_SCAN，代价是最多等 300s 的整盘 stat 巡，期间新建文件搜不到。
+#[derive(Default, Debug)]
+struct DriveRootDiff {
+    /// 对账的盘根（形如 D:/；单测也允许传临时目录）
+    root: String,
+    /// 索引里没有、磁盘上新出现的直接子目录：整棵子树要枚举
+    new_dirs: Vec<String>,
+    /// mtime 变了 / 索引缺条目记录的直接子目录：交给 refresh_in_place 重枚举
+    dirty_dirs: Vec<String>,
+    /// 磁盘上已不存在的直接子目录：整棵子树要丢弃
+    removed_dirs: Vec<String>,
+    /// 盘根下新增文件：(路径, 大小, mtime 秒)
+    file_adds: Vec<(Box<str>, u64, u64)>,
+    /// 大小或 mtime 变了的文件
+    file_updates: Vec<(Box<str>, u64, u64)>,
+    /// 磁盘上已不存在的文件
+    file_removals: Vec<Box<str>>,
+    /// 没变的直接子项个数（单测/观测量）
+    unchanged: usize,
+}
+
+impl DriveRootDiff {
+    /// 需要重新枚举子树的脏目录键（新增目录与 mtime 变化的目录走同一条路径：
+    /// refresh_in_place 对「索引里没有的目录」会连同子树一起枚举）。
+    fn enum_keys(&self) -> Vec<String> {
+        let mut v = Vec::with_capacity(self.new_dirs.len() + self.dirty_dirs.len());
+        v.extend(self.new_dirs.iter().cloned());
+        v.extend(self.dirty_dirs.iter().cloned());
+        v
+    }
+
+    fn is_changed(&self) -> bool {
+        !self.new_dirs.is_empty()
+            || !self.dirty_dirs.is_empty()
+            || !self.removed_dirs.is_empty()
+            || !self.file_adds.is_empty()
+            || !self.file_updates.is_empty()
+            || !self.file_removals.is_empty()
+    }
+}
+
+/// 条目表里精确路径的下标（条目按完整路径升序）。
+fn item_index_of(blob: &str, items: &[Item], path: &str) -> Option<usize> {
+    let pos = items.partition_point(|it| path_of(blob, it) < path);
+    (pos < items.len() && path_of(blob, &items[pos]) == path).then_some(pos)
+}
+
+/// 目录表里精确路径的下标（目录表按路径升序）。
+fn dir_index_of(dir_blob: &str, dirs: &[DirRec], key: &str) -> Option<usize> {
+    let pos = dirs.partition_point(|rec| dir_path_of(dir_blob, rec) < key);
+    (pos < dirs.len() && dir_path_of(dir_blob, &dirs[pos]) == key).then_some(pos)
+}
+
+#[cfg(test)] // 只给盘根对账单测用（生产路径就地走 item_index_of）
+fn index_item_at(index: &Index, path: &str) -> Option<usize> {
+    item_index_of(index.blob(), index.items(), path)
+}
+
+#[cfg(test)] // 只给盘根对账单测用（生产路径就地走 dir_index_of）
+fn index_dir_at(index: &Index, path: &str) -> Option<usize> {
+    dir_index_of(index.dir_blob(), index.dirs(), path)
+}
+
+/// 这个路径是不是 reparse point（Windows 的 junction / mount point / 符号链接）。
+/// build() 只把它记成一条目录、不往里走；对账时若把「变了」的它当脏目录交给
+/// refresh_in_place，就会枚举到链接目标（语义与 build 不一致，还可能极慢）。
+fn is_reparse_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(path)
+            .map_or(false, |m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path).map_or(false, |m| m.file_type().is_symlink())
+    }
+}
+
+/// 枚举 root 的**直接子项**（不递归），和索引里该根的直接子项做差。
+///
+/// 返回 None 表示「这次对账不可信」（盘没就绪 / 枚举失败 / reparse 目录变了），
+/// 调用方必须回退旧行为（置 NEED_FULL_SCAN 走全盘巡）——宁可慢，也不能给假阴性。
+///
+/// 代价：一次单目录枚举（直接子项数十条）+ O(直接子项数 × log N) 的二分跳块，
+/// 与整盘条目数无关；绝不递归、不扫整盘。
+fn expand_drive_root_change(
+    index: &Index,
+    root: &str,
+    background: bool,
+) -> Option<DriveRootDiff> {
+    // 盘符根保留尾部 /；普通目录在这里补一个，后面按「根前缀长度」切分直接子项。
+    let root = subtree_prefix(&normalize_dir_key(root));
+
+    // 盘没就绪时 FindFirstFileExW 只会返回「空目录」，和真空盘分不开：
+    // 先 stat 根自身，失败就明确判为不可信（旧行为是直接置 NEED_FULL_SCAN）。
+    if dir_mtime_secs(&root).is_err() {
+        return None;
+    }
+
+    /// 索引侧的一个直接子项（条目表 / 目录表两路合并后的视图）。
+    struct IdxChild {
+        path: String,
+        is_dir: bool,
+        item: Option<usize>,
+        dir_rec: Option<usize>,
+    }
+
+    // 登记索引侧直接子项：同一目录会被「它自己的条目」和「子树首项」各看到一次，
+    // 这里按小写路径去重（Windows 路径大小写不敏感，索引里存的是枚举时的真实大小写）。
+    fn push_child(
+        list: &mut Vec<IdxChild>,
+        map: &mut std::collections::HashMap<String, usize>,
+        path: String,
+        is_dir: bool,
+        item: Option<usize>,
+        dir_rec: Option<usize>,
+    ) {
+        let k = path.to_ascii_lowercase();
+        if let Some(&i) = map.get(&k) {
+            let e = &mut list[i];
+            e.is_dir |= is_dir;
+            if e.item.is_none() {
+                e.item = item;
+            }
+            if e.dir_rec.is_none() {
+                e.dir_rec = dir_rec;
+            }
+            return;
+        }
+        map.insert(k, list.len());
+        list.push(IdxChild { path, is_dir, item, dir_rec });
+    }
+
+    // ---- 索引侧「直接子项」 ----
+    // 按子树块整段跳过，只取每块首路径：D: 有 600 万条，整段扫太贵；
+    // 每个直接子项对应一段连续子树，用 prefix_bounds 跳到下一段即可，
+    // 代价只与直接子项数有关。
+    let mut idx: Vec<IdxChild> = Vec::new();
+    let mut idx_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    {
+        let blob = index.blob();
+        let items = index.items();
+        let (mut pos, hi) = prefix_bounds_raw(blob, items, &root);
+        while pos < hi {
+            let path = path_of(blob, &items[pos]);
+            let Some(rest) = path.strip_prefix(root.as_str()) else {
+                pos += 1;
+                continue;
+            };
+            match rest.find('/') {
+                Some(slash) => {
+                    let child = format!("{}{}", root, &rest[..slash]);
+                    let (_, end) = prefix_bounds_raw(blob, items, &subtree_prefix(&child));
+                    push_child(&mut idx, &mut idx_map, child, true, None, None);
+                    pos = end.max(pos + 1);
+                }
+                None => {
+                    push_child(
+                        &mut idx,
+                        &mut idx_map,
+                        path.to_string(),
+                        item_is_dir(&items[pos]),
+                        Some(pos),
+                        None,
+                    );
+                    pos += 1;
+                }
+            }
+        }
+    }
+    {
+        let dblob = index.dir_blob();
+        let dirs = index.dirs();
+        let (mut pos, hi) = dir_prefix_bounds_raw(dblob, dirs, &root);
+        while pos < hi {
+            let key = dir_path_of(dblob, &dirs[pos]);
+            // 根自身（D:/）也在目录表里，跳过。
+            if key.len() <= root.len() {
+                pos += 1;
+                continue;
+            }
+            let Some(rest) = key.strip_prefix(root.as_str()) else {
+                pos += 1;
+                continue;
+            };
+            match rest.find('/') {
+                Some(slash) => {
+                    let child = format!("{}{}", root, &rest[..slash]);
+                    let (_, end) = dir_prefix_bounds_raw(dblob, dirs, &subtree_prefix(&child));
+                    push_child(&mut idx, &mut idx_map, child, true, None, None);
+                    pos = end.max(pos + 1);
+                }
+                None => {
+                    push_child(&mut idx, &mut idx_map, key.to_string(), true, None, Some(pos));
+                    pos += 1;
+                }
+            }
+        }
+    }
+
+    // ---- 磁盘侧直接子项（只列一层） ----
+    // visit 是 Fn + Sync（多线程遍历共享）：单线程收集也要用 Mutex 包一层。
+    let disk: Mutex<Vec<(String, bool, u64, u64)>> = Mutex::new(Vec::new());
+    let cancel = AtomicBool::new(false);
+    let opts = fastwalk::Options {
+        // 隐藏项也要列出来：否则「索引里有一条、磁盘上只是被设成隐藏」会被误判成删除。
+        include_hidden: true,
+        // 只有一个目录要列，单线程足够。
+        threads: 1,
+        background,
+    };
+    fastwalk::walk_limited(&[PathBuf::from(&root)], &opts, Some(1), &cancel, |path, info| {
+        // 非 Windows 的遍历实现会把根自身也回调一次（depth 0）。
+        if info.depth == 0 {
+            return Step::Continue;
+        }
+        disk.lock().unwrap().push((
+            path.to_string_lossy().replace('\\', "/"),
+            info.is_dir,
+            info.size,
+            unix_secs(info.modified),
+        ));
+        Step::Continue
+    });
+    let disk = disk.into_inner().unwrap_or_default();
+
+    let mut diff = DriveRootDiff { root: root.clone(), ..Default::default() };
+    let mut seen: HashSet<String> = HashSet::with_capacity(disk.len());
+    for (path, is_dir, size, mtime) in disk {
+        // 大小写不敏感：Windows 上同名不同大小写不算增删（索引存的是真实大小写）。
+        let key = path.to_ascii_lowercase();
+        seen.insert(key.clone());
+        let p = Path::new(&path);
+        // 与 build 同口径：剪枝目录 / 隐藏项本来就不进索引，也不参与对账。
+        if is_pruned(p) || is_hidden_path(p) {
+            continue;
+        }
+        let known = idx_map.get(&key).map(|&i| &idx[i]);
+        if is_dir {
+            if let Some(kc) = known {
+                if kc.is_dir {
+                    // 索引里有这个目录：mtime 未变且目录条目还在 ⇒ 整棵子树复用（不枚举）。
+                    // 这里不用全盘巡那条「同一秒余量」：盘根直接子项的变化由本次枚举
+                    // 兜住，更深处的变化是别的脏目录键的职责。
+                    if let Some(rec) = kc.dir_rec {
+                        let item_ok = kc.item.map_or(false, |i| item_is_dir(&index.items()[i]));
+                        if index.dirs()[rec].mtime == mtime && item_ok {
+                            diff.unchanged += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // reparse point（junction/symlink）不能当遍历根：build 只记它、不往里走，
+            // 这里若把它当脏目录交给 refresh_in_place 会枚举到链接目标 → 判为不可信。
+            if is_reparse_dir(p) {
+                return None;
+            }
+            match known {
+                Some(kc) if kc.is_dir => diff.dirty_dirs.push(path),
+                // 索引里同名是文件（或目录记录缺失）→ 按新增目录整棵枚举
+                _ => diff.new_dirs.push(path),
+            }
+            continue;
+        }
+        // 文件：索引里同名若是目录（删目录改放同名文件），旧子树整体作废。
+        if let Some(kc) = known {
+            if kc.is_dir {
+                diff.removed_dirs.push(kc.path.clone());
+                diff.file_adds.push((path.into_boxed_str(), size, mtime));
+                continue;
+            }
+            if let Some(i) = kc.item {
+                let it = index.items()[i];
+                if !item_is_dir(&it) && item_size(&it) == size && it.mtime == mtime {
+                    diff.unchanged += 1;
+                } else {
+                    // 用索引里的路径登记更新：apply 时按它精确丢弃旧条目
+                    diff.file_updates.push((kc.path.as_str().into(), size, mtime));
+                }
+                continue;
+            }
+        }
+        diff.file_adds.push((path.into_boxed_str(), size, mtime));
+    }
+
+    // 索引里有、磁盘上已经没有的直接子项 ⇒ 删除（条目标记是目录就整棵丢弃）。
+    let mut removed_keys: HashSet<String> = HashSet::new();
+    for c in &idx {
+        let key = c.path.to_ascii_lowercase();
+        if seen.contains(&key) || !removed_keys.insert(key) {
+            continue;
+        }
+        if c.is_dir {
+            diff.removed_dirs.push(c.path.clone());
+        } else {
+            diff.file_removals.push(c.path.as_str().into());
+        }
+    }
+
+    diff.new_dirs.sort_unstable();
+    diff.dirty_dirs.sort_unstable();
+    diff.removed_dirs.sort_unstable();
+    diff.file_adds.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    diff.file_updates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    diff.file_removals.sort_unstable();
+    Some(diff)
+}
+
+/// 定点更新盘根直接子项：文件级增删改 + 「子目录已消失」的整棵丢弃。
+///
+/// 新增/mtime 变化的子目录由 refresh_in_place 负责枚举子树（调用方先做掉）；
+/// 这里只做它在 hint 路径上做不到的两件事——文件条目、子目录删除。
+/// 返回 false 表示这次应用不完整（路径池溢出），调用方必须回退全盘巡。
+fn apply_direct_child_ops(index: &mut Index, diff: &DriveRootDiff) -> bool {
+    // ---- 1. 条目表要丢掉的区间 ----
+    let mut drops: Vec<(usize, usize)> = Vec::new();
+    {
+        let blob = index.blob();
+        let items = index.items();
+        for path in &diff.file_removals {
+            if let Some(i) = item_index_of(blob, items, path) {
+                drops.push((i, i + 1));
+            }
+        }
+        for (path, _, _) in &diff.file_updates {
+            if let Some(i) = item_index_of(blob, items, path) {
+                drops.push((i, i + 1));
+            }
+        }
+        for dir in &diff.removed_dirs {
+            if let Some(i) = item_index_of(blob, items, dir) {
+                drops.push((i, i + 1));
+            }
+            let (lo, hi) = prefix_bounds_raw(blob, items, &subtree_prefix(dir));
+            if hi > lo {
+                drops.push((lo, hi));
+            }
+        }
+    }
+    let drops = merge_ranges(drops);
+
+    // 新增/更新：路径追加到 blob 尾部，条目按路径序归并（与 refresh_in_place 同法）。
+    let mut adds: Vec<(Box<str>, u64, u64)> =
+        Vec::with_capacity(diff.file_adds.len() + diff.file_updates.len());
+    adds.extend(diff.file_adds.iter().cloned());
+    adds.extend(diff.file_updates.iter().cloned());
+    adds.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    adds.dedup_by(|a, b| a.0 == b.0);
+    // 先校验路径池容量：避免「旧表已经 take 出来才发现加不进去」的中间态。
+    let add_bytes: usize = adds.iter().map(|(p, _, _)| p.len()).sum();
+    if index.blob().len() + add_bytes > u32::MAX as usize {
+        return false;
+    }
+
+    if !drops.is_empty() || !adds.is_empty() {
+        let old_items = std::mem::take(index.items_mut());
+        let kept_len = old_items.len().saturating_sub(covered(&drops));
+        let mut kept: Vec<Item> = Vec::with_capacity(kept_len);
+        copy_gaps(&old_items, &drops, &mut kept);
+        drop(old_items);
+        if !adds.is_empty() {
+            let mut appended: Vec<Item> = Vec::with_capacity(adds.len());
+            for (path, size, mtime) in &adds {
+                let path_off = index.blob().len() as u32;
+                index.blob_mut().push_str(path);
+                let path_len = path.len() as u32;
+                let rel = path.rfind('/').map_or(0, |i| i + 1) as u32;
+                appended.push(Item {
+                    path_off,
+                    path_len,
+                    name_off: path_off + rel,
+                    name_len: path_len - rel,
+                    size: *size,
+                    mtime: *mtime,
+                });
+            }
+            let blob = index.blob();
+            let mut merges: Vec<(usize, usize)> = Vec::with_capacity(appended.len());
+            for (i, item) in appended.iter().enumerate() {
+                let target = path_of(blob, item);
+                let mut pos = kept.partition_point(|it| path_of(blob, it) < target);
+                if pos < kept.len() && path_of(blob, &kept[pos]) == target {
+                    kept.remove(pos);
+                    pos = kept.partition_point(|it| path_of(blob, it) < target);
+                }
+                merges.push((pos, i));
+            }
+            let mut merged: Vec<Item> = Vec::with_capacity(kept.len() + appended.len());
+            let mut prev = 0usize;
+            for (pos, idx) in merges {
+                let pos = pos.max(prev);
+                merged.extend_from_slice(&kept[prev..pos]);
+                merged.push(appended[idx]);
+                prev = pos;
+            }
+            merged.extend_from_slice(&kept[prev..]);
+            *index.items_mut() = merged;
+        } else {
+            *index.items_mut() = kept;
+        }
+    }
+
+    // ---- 2. 目录表：被删子目录的记录 + 它整棵子树的记录 ----
+    if !diff.removed_dirs.is_empty() {
+        let mut ddrops: Vec<(usize, usize)> = Vec::new();
+        {
+            let dblob = index.dir_blob();
+            let dirs = index.dirs();
+            for dir in &diff.removed_dirs {
+                if let Some(i) = dir_index_of(dblob, dirs, dir) {
+                    ddrops.push((i, i + 1));
+                }
+                let (lo, hi) = dir_prefix_bounds_raw(dblob, dirs, &subtree_prefix(dir));
+                if hi > lo {
+                    ddrops.push((lo, hi));
+                }
+            }
+        }
+        let ddrops = merge_ranges(ddrops);
+        if !ddrops.is_empty() {
+            let old_dirs = std::mem::take(index.dirs_mut());
+            let mut kept = Vec::with_capacity(old_dirs.len().saturating_sub(covered(&ddrops)));
+            copy_gaps(&old_dirs, &ddrops, &mut kept);
+            *index.dirs_mut() = kept;
+        }
+    }
+
+    // ---- 3. 变更日志：只读进程回放它就知道该重列哪些目录的直接子项 ----
+    // 文件级增删改的「脏目录」就是盘根本身：回放只列它的直接子项，很便宜。
+    let mut keys: Vec<String> = diff.removed_dirs.clone();
+    if !diff.file_adds.is_empty()
+        || !diff.file_updates.is_empty()
+        || !diff.file_removals.is_empty()
+    {
+        keys.push(diff.root.clone());
+    }
+    if !keys.is_empty() {
+        journal_append_dirty(&keys);
+    }
+    true
+}
+
+/// 应用一次盘根对账：目录级交给既有的 refresh_in_place（只枚举这些直接子目录），
+/// 文件级与子目录删除走定点更新。返回 false 表示不可信，调用方必须回退全盘巡。
+fn apply_drive_root_diff(
+    index: &mut Index,
+    diff: &DriveRootDiff,
+    background: bool,
+) -> bool {
+    let enum_keys = diff.enum_keys();
+    if !enum_keys.is_empty() && !refresh_in_place(index, Some(enum_keys), background) {
+        return false;
+    }
+    if !apply_direct_child_ops(index, diff) {
+        return false;
+    }
+    index.built_unix = now_unix();
+    true
+}
+
 /// 目录级增量刷新（原地、不拷整份 blob）。
 ///
 /// 核心假设：目录自身的 LastWriteTime 变了，才可能有增删改名；没变就能把整棵子树
@@ -3122,6 +3627,37 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
         return false;
     }
 
+    // T1.3：盘根键（D:/）先展开成「具体直接子项」。盘根下直接建/删一个文件时，
+    // 监听 / USN 只给出盘根键；把它当工作根会递归整盘（= 一次全盘巡）。
+    // 展开失败（盘没就绪 / 权限 / reparse 目录变了）→ 丢弃这些键并置 NEED_FULL_SCAN，
+    // 让退避的全盘巡兜底（绝不静默丢变更）；其余脏目录照旧处理。
+    let mut root_diffs: Vec<DriveRootDiff> = Vec::new();
+    let hint = match hint {
+        Some(dirs) => {
+            let mut keys: Vec<String> = Vec::with_capacity(dirs.len());
+            let mut expand_failed = false;
+            for d in dirs {
+                let key = normalize_dir_key(&d);
+                if !is_drive_root_key(&key) {
+                    keys.push(key);
+                    continue;
+                }
+                match expand_drive_root_change(index, &key, background) {
+                    Some(diff) => {
+                        keys.extend(diff.enum_keys());
+                        root_diffs.push(diff);
+                    }
+                    None => expand_failed = true,
+                }
+            }
+            if expand_failed {
+                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            }
+            Some(keys)
+        }
+        None => None,
+    };
+
     let old_items = std::mem::take(index.items_mut());
     let old_dirs = std::mem::take(index.dirs_mut());
     let was_complete = index.complete;
@@ -3142,22 +3678,18 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
     let (mut dirty, stat_failed) = match hint {
         Some(dirs) => {
             let mut out: Vec<(String, u64)> = Vec::new();
-            let mut root_hit = false;
             for d in dirs {
                 let key = normalize_dir_key(&d);
-                // 盘根键不能在增量路径上递归枚举（= 一次全盘巡）：标记全盘对账，
-                // 由 300s 退避的后台全盘巡处理。
+                // 盘根键已在函数开头展开成具体直接子项；万一还有漏网的（展开失败时
+                // 已被丢弃），绝不能当工作根递归枚举整盘 —— 只标记全盘巡兜底。
                 if is_drive_root_key(&key) {
-                    root_hit = true;
+                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
                     continue;
                 }
                 if is_pruned(Path::new(&key)) || is_hidden_path(Path::new(&key)) {
                     continue;
                 }
                 out.push((key, 0u64));
-            }
-            if root_hit {
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
             }
             (out, false)
         }
@@ -3187,6 +3719,14 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
         *index.dirs_mut() = old_dirs;
         index.built_unix = started;
         index.incomplete_dirs = stat_failed;
+        // 盘根对账只发现「直接文件增删改」时没有脏目录要枚举，定点更新在这里做。
+        for diff in &root_diffs {
+            if !apply_direct_child_ops(index, diff) {
+                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                return false;
+            }
+        }
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         return true;
     }
@@ -3408,6 +3948,10 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
         );
         *index.items_mut() = old_items;
         *index.dirs_mut() = old_dirs;
+        if !root_diffs.is_empty() {
+            // 盘根对账结果这次没应用上：必须让退避的全盘巡兜底，不能静默丢。
+            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        }
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         return false;
     }
@@ -3581,6 +4125,14 @@ fn refresh_in_place(index: &mut Index, hint: Option<Vec<String>>, background: bo
             t_start.elapsed().as_millis(),
             stat_failed
         );
+    }
+    // T1.3：盘根对账里的文件级增删改 / 被删子目录整棵丢弃（目录级已在上面枚举）。
+    for diff in &root_diffs {
+        if !apply_direct_child_ops(index, diff) {
+            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return false;
+        }
     }
     index.built_unix = started;
     index.complete = was_complete && !overflow.load(Ordering::Relaxed);
@@ -5885,5 +6437,415 @@ mod tests {
 
         *lock() = None;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- T1.3 盘根直接子项对账 ----------
+
+    fn t13_temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-t13-{}-{}-{}",
+            tag,
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key_of_path(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    /// 与 build 同构的最小索引：根不产生条目，目录/文件都进条目表，目录表含根自身。
+    /// 盘根对账只关心「根的直接子项」，用它做单测不需要真实整盘。
+    fn tree_index(root: &Path) -> Index {
+        fn walk_dir(dir: &Path, items: &mut Vec<(String, u64, u64)>, dirs: &mut Vec<(String, u64)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let path = e.path();
+                let Ok(meta) = e.metadata() else { continue };
+                let key = key_of_path(&path);
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if meta.is_dir() {
+                    dirs.push((key.clone(), mtime));
+                    items.push((key.clone(), dir_item_size(), mtime));
+                    walk_dir(&path, items, dirs);
+                } else {
+                    items.push((key, meta.len(), mtime));
+                }
+            }
+        }
+        let root_key = normalize_dir_key(&key_of_path(root));
+        let mut dirs = vec![(root_key.clone(), dir_mtime_secs(&root_key).unwrap_or(0))];
+        let mut items: Vec<(String, u64, u64)> = Vec::new();
+        walk_dir(root, &mut items, &mut dirs);
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        dirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut blob = String::new();
+        let mut out_items = Vec::with_capacity(items.len());
+        for (path, size, mtime) in items {
+            let path_off = blob.len() as u32;
+            blob.push_str(&path);
+            let rel = path.rfind('/').map_or(0, |i| i + 1) as u32;
+            out_items.push(Item {
+                path_off,
+                path_len: path.len() as u32,
+                name_off: path_off + rel,
+                name_len: path.len() as u32 - rel,
+                size,
+                mtime,
+            });
+        }
+        let mut dir_blob = String::new();
+        let mut out_dirs = Vec::with_capacity(dirs.len());
+        for (path, mtime) in dirs {
+            let path_off = dir_blob.len() as u32;
+            dir_blob.push_str(&path);
+            out_dirs.push(DirRec { path_off, path_len: path.len() as u32, mtime });
+        }
+        Index {
+            payload: Index::new_owned(blob, out_items, dir_blob, out_dirs),
+            usn: Vec::new(),
+            built_unix: now_unix(),
+            complete: true,
+            incomplete_dirs: false,
+        }
+    }
+
+    /// 临时把索引放进全局槽跑一次 query_with，再取回来（query_with 只认全局索引）。
+    fn query_installed(slot: &mut Option<Index>, roots: &[String], pattern: &str) -> Vec<String> {
+        let index = slot.take().expect("索引槽为空");
+        *lock() = Some(Box::new(index));
+        let re = Regex::new(pattern).unwrap();
+        let matcher = RegexMatcher { re: &re, match_path: false };
+        let (hits, ..) = query_with(&matcher, roots, &HashSet::new(), 50, None)
+            .expect("有索引时 query_with 必须返回 Some");
+        *slot = lock().take().map(|b| *b);
+        hits.into_iter().map(|h| h.path).collect()
+    }
+
+    /// 1/6：全部未变 —— 不产生任何脏项，也不置 NEED_FULL_SCAN、不触发全盘巡。
+    #[test]
+    fn drive_root_expand_all_unchanged() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("same");
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/inner.txt"), "y").unwrap();
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        let full_before = STATS_FULL_SCANS.load(Ordering::Relaxed);
+
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert!(diff.new_dirs.is_empty(), "意外新增目录: {:?}", diff.new_dirs);
+        assert!(diff.dirty_dirs.is_empty(), "意外脏目录: {:?}", diff.dirty_dirs);
+        assert!(diff.removed_dirs.is_empty(), "意外删除目录: {:?}", diff.removed_dirs);
+        assert!(diff.file_adds.is_empty() && diff.file_updates.is_empty() && diff.file_removals.is_empty());
+        assert_eq!(diff.unchanged, 3, "直接子项 = a.txt + sub + keep");
+
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+        assert!(!NEED_FULL_SCAN.load(Ordering::Relaxed), "盘根对账不得置 NEED_FULL_SCAN");
+        assert_eq!(STATS_FULL_SCANS.load(Ordering::Relaxed), full_before, "不得触发全盘巡");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 2/6 + 5/6 之外的可见性验收：新增文件可被 query_with 命中、删除后不再命中。
+    #[test]
+    fn drive_root_expand_file_add_remove_visible_in_query() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("files");
+        std::fs::write(root.join("gone.txt"), "x").unwrap();
+        std::fs::write(root.join("stays.txt"), "y").unwrap();
+        let index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let roots = vec![format!("{root_key}/")];
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        let full_before = STATS_FULL_SCANS.load(Ordering::Relaxed);
+
+        // 变更前先确认索引路径可用
+        let mut slot = Some(index);
+        assert_eq!(query_installed(&mut slot, &roots, "^stays\\.txt$").len(), 1);
+
+        std::fs::write(root.join("fresh_probe.txt"), "z").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        let mut index = slot.take().unwrap();
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert_eq!(diff.file_adds.len(), 1, "应只看到 1 个新增文件: {:?}", diff.file_adds);
+        assert!(diff.file_adds[0].0.ends_with("/fresh_probe.txt"));
+        assert_eq!(diff.file_removals.len(), 1, "应只看到 1 个删除文件: {:?}", diff.file_removals);
+        assert!(diff.file_removals[0].ends_with("/gone.txt"));
+        assert!(diff.file_updates.is_empty() && diff.new_dirs.is_empty() && diff.dirty_dirs.is_empty());
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+
+        let mut slot = Some(index);
+        assert_eq!(
+            query_installed(&mut slot, &roots, "^fresh_probe\\.txt$").len(),
+            1,
+            "展开后盘根新增文件必须立即被 query_with 命中"
+        );
+        assert!(
+            query_installed(&mut slot, &roots, "^gone\\.txt$").is_empty(),
+            "删除的文件不得再被命中"
+        );
+        assert!(!NEED_FULL_SCAN.load(Ordering::Relaxed), "盘根对账不得置 NEED_FULL_SCAN");
+        assert_eq!(STATS_FULL_SCANS.load(Ordering::Relaxed), full_before, "不得触发全盘巡");
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 3/6：新增目录 —— 要连同整棵子树一起枚举进索引（目录条目 + 后代）。
+    #[test]
+    fn drive_root_expand_new_dir_enumerates_subtree() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("newdir");
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+
+        std::fs::create_dir_all(root.join("newdir/inner")).unwrap();
+        std::fs::write(root.join("newdir/inner/deep.txt"), "d").unwrap();
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert_eq!(diff.new_dirs.len(), 1, "应识别 1 个新增目录: {:?}", diff.new_dirs);
+        assert!(diff.new_dirs[0].ends_with("/newdir"));
+        assert!(diff.file_adds.is_empty(), "新增目录内部的文件不属直接子项: {:?}", diff.file_adds);
+
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+        for suffix in ["/newdir", "/newdir/inner", "/newdir/inner/deep.txt"] {
+            let path = format!("{root_key}{suffix}");
+            assert!(
+                index_item_at(&index, &path).is_some(),
+                "新增目录子树里的条目没有进索引: {path}"
+            );
+        }
+        assert!(index_item_at(&index, &format!("{root_key}/newdir"))
+            .map_or(false, |i| item_is_dir(&index.items()[i])));
+        for suffix in ["/newdir", "/newdir/inner"] {
+            let path = format!("{root_key}{suffix}");
+            assert!(index_dir_at(&index, &path).is_some(), "目录表缺记录: {path}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 4/6：删除目录 —— 整棵子树的条目与目录记录都要丢弃。
+    #[test]
+    fn drive_root_expand_removed_dir_drops_subtree() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("rmdir");
+        std::fs::create_dir_all(root.join("olddir/nested")).unwrap();
+        std::fs::write(root.join("olddir/old.txt"), "o").unwrap();
+        std::fs::write(root.join("olddir/nested/n.txt"), "n").unwrap();
+        std::fs::write(root.join("keep.txt"), "k").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        // 确认删除前这些条目都在
+        for suffix in ["/olddir", "/olddir/old.txt", "/olddir/nested", "/olddir/nested/n.txt"] {
+            assert!(index_item_at(&index, &format!("{root_key}{suffix}")).is_some());
+        }
+
+        std::fs::remove_dir_all(root.join("olddir")).unwrap();
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert_eq!(diff.removed_dirs.len(), 1, "应识别 1 个被删目录: {:?}", diff.removed_dirs);
+        assert!(diff.removed_dirs[0].ends_with("/olddir"));
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+
+        for suffix in ["/olddir", "/olddir/old.txt", "/olddir/nested", "/olddir/nested/n.txt"] {
+            let path = format!("{root_key}{suffix}");
+            assert!(index_item_at(&index, &path).is_none(), "被删子树的条目还在: {path}");
+            assert!(index_dir_at(&index, &path).is_none(), "被删子树的目录记录还在: {path}");
+        }
+        assert!(index_item_at(&index, &format!("{root_key}/keep.txt")).is_some(), "无关条目被误删");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 5/6：目录 mtime 变 —— 该子树重枚举，里面的新文件要进索引。
+    #[test]
+    fn drive_root_expand_dir_mtime_change_reenumerates() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("dirmtime");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), "a").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+
+        // 先造出「目录里多了个文件」的事实，再把索引里该目录记录的 mtime 改旧 5 秒。
+        // 不依赖 OS 刷新时机：NTFS 的目录 LastWriteTime 是惰性刷新的（实测偶发
+        // 「刚往子目录写入，枚举出来的 mtime 还是旧值」），靠 sleep 等它会让用例偶发失败。
+        std::fs::write(root.join("sub/new_inner.txt"), "n").unwrap();
+        let sub_key = format!("{root_key}/sub");
+        let rec = index_dir_at(&index, &sub_key).expect("索引里缺 sub 的目录记录");
+        index.dirs_mut()[rec].mtime = index.dirs()[rec].mtime.saturating_sub(5);
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert_eq!(diff.dirty_dirs.len(), 1, "应识别 1 个 mtime 变化的目录: {:?}", diff.dirty_dirs);
+        assert!(diff.dirty_dirs[0].ends_with("/sub"));
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+
+        let inner = format!("{root_key}/sub/new_inner.txt");
+        assert!(index_item_at(&index, &inner).is_some(), "目录变化后的新文件没进索引");
+        assert!(index_item_at(&index, &format!("{root_key}/sub/a.txt")).is_some(), "旧文件被误删");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 6/6：剪枝目录（node_modules 等）不进索引，也不参与对账。
+    #[test]
+    fn drive_root_expand_skips_pruned_children() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("pruned");
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "j").unwrap();
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert!(diff.new_dirs.is_empty(), "剪枝目录不该被当成新增目录: {:?}", diff.new_dirs);
+        assert!(diff.file_adds.is_empty());
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+        assert!(
+            index_item_at(&index, &format!("{root_key}/node_modules")).is_none(),
+            "剪枝目录不得进索引"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 批量：盘根一次拖入 1000 个文件，对账 + 应用必须远低于 200 ms（验收口径）。
+    #[test]
+    fn drive_root_expand_bulk_files_under_budget() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("bulk");
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        for i in 0..1000 {
+            std::fs::write(root.join(format!("bulk_{i:04}.txt")), b"").unwrap();
+        }
+        let t = Instant::now();
+        let diff = expand_drive_root_change(&index, &root_key, false).expect("盘根对账失败");
+        assert_eq!(diff.file_adds.len(), 1000, "1000 个新文件必须全部识别");
+        assert!(apply_drive_root_diff(&mut index, &diff, false));
+        let elapsed = t.elapsed();
+        eprintln!("1000 个盘根直接文件：对账+应用 {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "1000 个文件的对账耗时 {elapsed:?} 超过 200 ms 验收线"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 实机探针（默认忽略）：真实 F:/ 盘根只做「直接子项」对账 —— 不递归整盘、不写缓存、
+    /// 不读生产索引。仅在 F:\\ 根创建/删除一个唯一名字的空文件。
+    /// 运行：cargo test --lib live_drive_root_reconcile -- --ignored --nocapture
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_drive_root_reconcile() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = "F:/";
+        let probe = format!("F:/_t13_probe_{}.txt", std::process::id());
+        let probe_key = probe.clone();
+        // 用盘根的真实直接子项造一份最小索引（不读/不写生产缓存，不扫整盘）
+        let mut disk: Vec<(String, bool, u64, u64)> = Vec::new();
+        for e in std::fs::read_dir("F:/").expect("列 F:/ 失败").flatten() {
+            let p = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            let key = key_of_path(&p);
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            disk.push((key, meta.is_dir(), meta.len(), mtime));
+        }
+        let mut blob = String::new();
+        let mut items: Vec<Item> = Vec::new();
+        let mut dir_blob = String::new();
+        let mut dirs = vec![DirRec {
+            path_off: 0,
+            path_len: 3,
+            mtime: dir_mtime_secs(root).unwrap_or(0),
+        }];
+        dir_blob.push_str(root);
+        for (path, is_dir, size, mtime) in &disk {
+            let path_off = blob.len() as u32;
+            blob.push_str(path);
+            let rel = path.rfind('/').map_or(0, |i| i + 1) as u32;
+            items.push(Item {
+                path_off,
+                path_len: path.len() as u32,
+                name_off: path_off + rel,
+                name_len: path.len() as u32 - rel,
+                size: if *is_dir { dir_item_size() } else { *size },
+                mtime: *mtime,
+            });
+            if *is_dir {
+                let doff = dir_blob.len() as u32;
+                dir_blob.push_str(path);
+                dirs.push(DirRec { path_off: doff, path_len: path.len() as u32, mtime: *mtime });
+            }
+        }
+        items.sort_unstable_by(|a, b| path_of(&blob, a).cmp(path_of(&blob, b)));
+        dirs.sort_unstable_by(|a, b| dir_path_of(&dir_blob, a).cmp(dir_path_of(&dir_blob, b)));
+        let mut index = Index {
+            payload: Index::new_owned(blob, items, dir_blob, dirs),
+            usn: Vec::new(),
+            built_unix: now_unix(),
+            complete: true,
+            incomplete_dirs: false,
+        };
+        eprintln!("F:/ 直接子项 {} 个", disk.len());
+
+        // 端到端：把盘根键原样交给 refresh_in_place，验证它「只对账直接子项」，
+        // 不置 NEED_FULL_SCAN、不触发全盘 stat 巡（full_scans 不增）。
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        let full_before = STATS_FULL_SCANS.load(Ordering::Relaxed);
+        let roots = vec!["F:/".to_string()];
+        let pattern = format!("^{}$", probe_key.rsplit('/').next().unwrap());
+
+        let t = Instant::now();
+        std::fs::write(&probe, b"").expect("写探针文件失败");
+        let t_created = t.elapsed();
+        assert!(
+            refresh_in_place(&mut index, Some(roots.clone()), false),
+            "盘根对账刷新失败"
+        );
+        let visible = t.elapsed();
+        assert!(index_item_at(&index, &probe_key).is_some(), "探针文件没进条目表");
+        assert!(!NEED_FULL_SCAN.load(Ordering::Relaxed), "盘根信号不得置 NEED_FULL_SCAN");
+        assert_eq!(
+            STATS_FULL_SCANS.load(Ordering::Relaxed),
+            full_before,
+            "盘根信号不得触发全盘 stat 巡"
+        );
+        let mut slot = Some(index);
+        let hits = query_installed(&mut slot, &roots, &pattern);
+        assert!(hits.iter().any(|h| h == &probe_key), "探针文件不可被 query_with 命中: {hits:?}");
+        eprintln!("创建→索引可见（走 refresh_in_place）：{visible:?}（建文件 {t_created:?}）");
+
+        std::fs::remove_file(&probe).expect("删除探针文件失败");
+        let t2 = Instant::now();
+        let mut index = slot.take().unwrap();
+        assert!(
+            refresh_in_place(&mut index, Some(roots.clone()), false),
+            "删除后的盘根对账失败"
+        );
+        let gone = t2.elapsed();
+        assert!(index_item_at(&index, &probe_key).is_none(), "删除后条目还在");
+        let mut slot = Some(index);
+        let hits2 = query_installed(&mut slot, &roots, &pattern);
+        assert!(hits2.is_empty(), "删除后仍能命中: {hits2:?}");
+        assert!(!NEED_FULL_SCAN.load(Ordering::Relaxed), "盘根信号不得置 NEED_FULL_SCAN");
+        assert_eq!(STATS_FULL_SCANS.load(Ordering::Relaxed), full_before, "不得触发全盘巡");
+        eprintln!("删除→索引不可见（走 refresh_in_place）：{gone:?}");
+        drop(slot);
     }
 }

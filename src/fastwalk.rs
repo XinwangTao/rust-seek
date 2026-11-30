@@ -44,7 +44,27 @@ pub fn walk<F>(roots: &[PathBuf], opts: &Options, cancel: &AtomicBool, visit: F)
 where
     F: Fn(&Path, &Info) -> Step + Sync,
 {
-    imp::walk(roots, opts, cancel, visit)
+    walk_limited(roots, opts, None, cancel, visit)
+}
+
+/// 同 [`walk`]，但限制枚举深度：`Some(1)` 只报根的直接子项、不递归（`None` = 不限）。
+///
+/// 盘根变更对账（`index::expand_drive_root_change`）用它只列盘根的**直接子项**：
+/// 盘根下建/删一个文件不该递归整盘（那等于一次全盘巡）。
+///
+/// 深度上限做成独立参数、而不是 [`Options`] 字段：`Options` 的构造点分布在 GUI / MCP /
+/// 索引三处，加字段会让「只改索引层」的切片被迫越界改 GUI 与 MCP。
+pub fn walk_limited<F>(
+    roots: &[PathBuf],
+    opts: &Options,
+    max_depth: Option<usize>,
+    cancel: &AtomicBool,
+    visit: F,
+) -> u64
+where
+    F: Fn(&Path, &Info) -> Step + Sync,
+{
+    imp::walk(roots, opts, max_depth, cancel, visit)
 }
 
 // ---------- Windows ----------
@@ -71,7 +91,13 @@ mod imp {
         pending: usize,
     }
 
-    pub fn walk<F>(roots: &[PathBuf], opts: &Options, cancel: &AtomicBool, visit: F) -> u64
+    pub fn walk<F>(
+        roots: &[PathBuf],
+        opts: &Options,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+        visit: F,
+    ) -> u64
     where
         F: Fn(&Path, &Info) -> Step + Sync,
     {
@@ -124,6 +150,7 @@ mod imp {
                         &dir,
                         depth,
                         opts,
+                        max_depth,
                         &mut path,
                         &mut pattern,
                         &mut children,
@@ -157,6 +184,7 @@ mod imp {
         dir: &Path,
         depth: usize,
         opts: &Options,
+        max_depth: Option<usize>,
         path: &mut PathBuf,
         pattern: &mut Vec<u16>,
         children: &mut Vec<(PathBuf, usize)>,
@@ -211,9 +239,12 @@ mod imp {
                     };
                     count.fetch_add(1, Ordering::Relaxed);
                     let step = visit(path, &info);
+                    // 深度上限：达到上限的目录只报出来、不再入队（max_depth=Some(1)
+                    // 就是「只列根的直接子项」，盘根对账靠它避开递归整盘）。
                     let recurse = is_dir
                         && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                        && step == Step::Continue;
+                        && step == Step::Continue
+                        && max_depth.map_or(true, |m| depth + 1 < m);
                     if recurse {
                         children.push((path.clone(), depth + 1));
                     }
@@ -329,7 +360,13 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
-    pub fn walk<F>(roots: &[PathBuf], opts: &Options, cancel: &AtomicBool, visit: F) -> u64
+    pub fn walk<F>(
+        roots: &[PathBuf],
+        opts: &Options,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+        visit: F,
+    ) -> u64
     where
         F: Fn(&Path, &Info) -> Step + Sync,
     {
@@ -342,7 +379,8 @@ mod imp {
             .git_ignore(false)
             .ignore(false)
             .follow_links(false)
-            .threads(opts.threads);
+            .threads(opts.threads)
+            .max_depth(max_depth);
 
         let count = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -415,6 +453,39 @@ mod tests {
         };
         let n = walk(&[root], &opts, &cancel, |_, _| Step::Continue);
         assert!(n > 0);
+    }
+
+    /// 深度上限：`walk_limited(Some(1))` 只回调根的直接子项（depth 恒为 1），不递归。
+    /// 盘根变更对账（T1.3）就靠这条语义：只列盘根的直接子项，绝不整盘递归。
+    #[test]
+    fn walk_limited_stops_at_given_depth() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let cancel = AtomicBool::new(false);
+        let opts = Options {
+            include_hidden: true,
+            threads: 2,
+            background: false,
+        };
+        // visit 是 Fn + Sync（多线程共用一个闭包）：计数用原子量。
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let max_depth_seen = std::sync::atomic::AtomicUsize::new(0);
+        let n = walk_limited(&[root.clone()], &opts, Some(1), &cancel, |_, info| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            max_depth_seen.fetch_max(info.depth, Ordering::Relaxed);
+            Step::Continue
+        });
+        assert!(n > 0, "根的直接子项一个都没看到");
+        assert_eq!(n as usize, seen.load(Ordering::Relaxed));
+        assert_eq!(max_depth_seen.load(Ordering::Relaxed), 1, "max_depth=Some(1) 只能报 depth=1");
+        // 对照：不限深度时必须能看到更深层（src/bin 下的条目）
+        let deep = std::sync::atomic::AtomicUsize::new(0);
+        walk(&[root], &opts, &cancel, |_, info| {
+            if info.depth > 1 {
+                deep.fetch_add(1, Ordering::Relaxed);
+            }
+            Step::Continue
+        });
+        assert!(deep.load(Ordering::Relaxed) > 0, "不限深度时应该能看到深于 1 层的条目");
     }
 
     /// 实机标定：C 盘整盘遍历在「后台档」下仍能在可接受时间内走完。
