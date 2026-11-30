@@ -3,6 +3,44 @@
 
 use rust_seek::{app, cli, icon, index, integration, mcp, qos, updater};
 
+/// 写者侧状态旁路的输出目录（M2 · T2.2）。
+///
+/// 默认 %LOCALAPPDATA%\rust-seek；RUST_SEEK_STATE_DIR 可整体覆盖（隔离验收用）。
+/// 取不到 LOCALAPPDATA 时退回系统本地数据目录；都取不到就放弃写状态（静默）。
+fn state_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("RUST_SEEK_STATE_DIR") {
+        let p = std::path::PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::data_local_dir)?;
+    Some(base.join("rust-seek"))
+}
+
+/// 原子写一个小 JSON：先写同目录临时文件，再 rename 覆盖。
+/// 读侧永远看到完整内容，不会被「写了一半」的 JSON 骗到（验收脚本可能随时在读）。
+fn write_state_file(dir: &std::path::Path, name: &str, body: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let tmp = dir.join(format!("{name}.tmp{}", std::process::id()));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// 把写者侧状态落盘：qos.json（状态机 + 最近遥测 + 最近 8 条切换）与
+/// stats.json（IndexStats，含 last_refresh_us / publish_count / publish_bytes /
+/// full_scans / delta_* 等只有写者进程才非零的计数器）。
+///
+/// CLI 是只读进程，读不到写者的计数器；这份旁路就是给验收脚本/排障读的。
+/// 任何失败都静默跳过：状态旁路绝不能反过来把维护拖死。
+fn publish_state_snapshot() {
+    let Some(dir) = state_dir() else { return };
+    let _ = write_state_file(&dir, "qos.json", &qos::snapshot_json());
+    let _ = write_state_file(&dir, "stats.json", &index::stats().to_json());
+}
 
 fn main() -> eframe::Result {
     // CLI 搜索入口（--search / --grep / --drives / --help / --version）：不启动 GUI，
@@ -56,6 +94,10 @@ fn main() -> eframe::Result {
             }
             loop {
                 integration::touch_gui_alive();
+                // T2.2：每轮「收工后」采一次整机状态（约 0.3 ms），把档位与写者侧
+                // 统计落盘，供验收脚本/GUI 诊断读取。采样不建线程、不阻塞维护。
+                qos::tick();
+                publish_state_snapshot();
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag = done.clone();

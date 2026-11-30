@@ -196,3 +196,136 @@ GetCounter_cpu_pct=42.4 / 41.1 / 47.9 / 40.8
 - `Cargo.toml`：windows-sys 追加 4 个 feature（无新依赖）
 - 新增 `docs/optimization/M2-progress.md`（本文）
 - 未改：`src/qos.rs`、`src/index.rs`、`src/mcp.rs`、`src/app.rs`（T2.2 再接）
+---
+
+# T2.2 · 闭环自适应 QoS 状态机 + 写者状态旁路 — 进度
+
+> 切片：T2.2（`src/qos.rs` 四档状态机 + `src/main.rs` 写者侧状态旁路）。上游依赖 T2.1 遥测采样器（本文 §1–§8）。
+> 结论：**T2.2 完成**。状态机带滞回、QUNS_BUSY 逃生阀、30 分钟硬护栏与强制档；本切片唯一的真实行为接线是 `qos::pace()` 按档位乘限速倍数。GUI（写者）每轮维护循环采样一次并原子写 `qos.json` / `stats.json`，验收脚本由此读到**写者侧**计数器（只读 CLI 恒为 0）。
+
+## 9. 切片状态
+
+| 项 | 状态 |
+|---|---|
+| 四档状态机 + 滞回（往省电切立即、往激进切需 5 s） | 完成，`src/qos.rs` |
+| QUNS_BUSY 逃生阀（2 与 3/4 区分） | 完成；`telemetry::notification_state()` 新增 |
+| 30 min Freeze 硬护栏 + 5 min 冷却 | 完成 |
+| 强制档 `force()` / `RUST_SEEK_QOS_FORCE` | 完成（单测覆盖） |
+| 切换记录环形 32 条（`last_switch` / `recent_switches` / JSON 出口） | 完成 |
+| 档位 → `pace()` 限速倍数 0/1/10/100 | 完成（本切片唯一真实接线） |
+| `qos.json` / `stats.json` 原子旁路（失败静默） | 完成，`src/main.rs` |
+| 单测 | 新增 12 条 qos + 1 条 telemetry；qos 子集 16 passed、telemetry 子集 13 passed、整库 128 passed / 0 failed / 15 ignored |
+| 索引 / CLI / GUI 大改 | 不做（按切片边界，索引侧留给 T2.3/T2.4） |
+
+## 10. 设计要点
+
+档位按保守度排序：`Turbo(0) < Balanced(1) < Eco(2) < Freeze(3)`（数字越大越省电/越安静）。
+
+- **往大（更省电/更安静）切立即生效**（安全优先）：原因串 `conservative_immediate` / `freeze_enter`。
+- **往小（恢复激进）切需连续 5 s**（`HYSTERESIS_SECS`）：`eager_upgrade_5s`；Freeze 退出同理（`freeze_exit`）。避免阈值附近抖动。
+- **QUNS_BUSY 逃生阀**：`fullscreen` 若来自 `QUNS_BUSY(2)`，还必须「`idle_secs < 30` 或 `cpu_pct > 50`」才判 Freeze，否则降 Eco；来自 `QUNS_RUNNING_D3D_FULL_SCREEN(3)` / `QUNS_PRESENTATION_MODE(4)` 才无条件 Freeze。这是本机（QUNS 恒 2）不永久冻结索引维护的关键。
+- **30 分钟硬护栏**：连续 Freeze ≥ 30 min 强制转 Eco 并记 `freeze_escape_30min`；随后 5 min（`FREEZE_HOLDOFF_SECS`）禁止再进 Freeze——否则冷却一过又冻回去，护栏等于没写。
+- **强制档**：`force(Some(level))` / `force(None)`；`RUST_SEEK_QOS_FORCE=turbo|balanced|eco|freeze` 在首次 `tick()` / `force()` 时生效。被强制时仍采样（供 qos.json 诊断），但不跑自动转换。
+- **线程安全**：档位镜像 `AtomicU8`（`pace_factor()` 无锁热路径）+ `Mutex<Machine>`；锁中毒取回内部值继续用，不 panic。采样不建线程，节奏由调用方驱动。
+- **可测性**：`Machine` 是纯结构，`step(sample, quns, now_ms, now_unix)` 注入样本与时间，单测不真等 5 s / 30 min。
+
+## 11. 接线（最小化）
+
+- `qos::pace(dirs)`：原限速目标（默认 30k dirs/s）再乘档位倍数——Turbo 0（直接返回，不限速）/ Balanced 1（与 T2.1 前完全一致）/ Eco 10 / Freeze 100。只有后台扫盘路径调用它（fastwalk 与 index 全盘 stat 巡），前台搜索/查询不受影响。
+- `src/main.rs` index-keeper 循环每轮「收工后」：`qos::tick()` → `publish_state_snapshot()`：
+  - `%LOCALAPPDATA%/rust-seek/qos.json`：`level, cpu_pct, mem_avail_pct, on_ac_power, battery_pct, idle_secs, fullscreen, quns_state, sampled_unix, switches`（最近 8 条，旧→新；`sampled_unix == 0` 表示本进程还没采样）；
+  - 同目录 `stats.json`：`IndexStats::to_json()` 原文（含 `last_refresh_us / publish_count / publish_bytes / full_scans / delta_segments / delta_bytes / compactions` 等只有写者进程非零的计数器）；
+  - 两者都走「同目录 `.tmp<pid>` + rename」原子写；建目录/写盘任何失败静默跳过，不影响维护；
+  - 输出目录默认 `%LOCALAPPDATA%/rust-seek`，`RUST_SEEK_STATE_DIR` 可整体覆盖（隔离验收用）。
+
+## 12. 验证
+
+### 12.1 单测
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t22-dev
+test result: ok. 128 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 0.88s
+
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t22-dev qos::
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 127 filtered out; finished in 0.00s
+
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t22-dev telemetry::
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 130 filtered out; finished in 0.80s
+```
+
+新增 qos 用例（12 条）：`conservative_switch_is_immediate`（Balanced→Eco 立即）、`eager_upgrade_needs_5s_continuous`（Eco→Balanced 需连续 5 s，中途打断重新计时）、`freeze_exit_needs_5s`、`quns_busy_escape_valve`（QUNS_BUSY + 空闲长 → Eco，不是 Freeze；idle<30 或 cpu>50 → Freeze；D3D/演示 → Freeze）、`quns_busy_valve_only_downgrades_freeze`、`freeze_escape_after_30_minutes`（注入时间轴，差 1 ms 仍 Freeze、满 30 min 转 Eco、冷却后允许再 Freeze）、`switch_ring_keeps_last_32`、`force_overrides_and_clears`、`pace_factor_is_monotonic`、`level_rank_roundtrip`、`snapshot_json_contract`、`switch_record_json_is_parseable`。
+
+新增 telemetry 用例（1 条）：`notification_state_matches_fullscreen_and_is_stable`（原始 QUNS 值与 `fullscreen` 折叠一致；连续三次采样不跳变）。
+
+### 12.2 构建
+
+```
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t22
+    Finished `release` profile [optimized] target(s) in 2m 16s
+```
+
+产物：`target/verify-t22/release/rust-seek.exe`、`target/verify-t22/release/seek.exe`（下文实机验收用的就是这份二进制）。
+
+### 12.3 实机隔离验收（写者旁路 + 状态机）
+
+隔离手法（不碰用户实例与真实缓存）：
+
+- `RUST_SEEK_INSTANCE_SUFFIX=lead-t22` + `RUST_SEEK_TEST_ISOLATED=1`：互斥体/呼出事件加后缀，不注册热键、不起托盘、不起剪贴板监听；
+- `LOCALAPPDATA=<test>/localappdata`：索引缓存、租约、gui-alive、journal 全落测试目录，**不写真实的 459 MB 缓存**（用户实例 PID 27588 全程在跑，未被影响）；
+- `RUST_SEEK_STATE_DIR=<test>`：`qos.json` / `stats.json` 输出到测试目录；
+- `RUST_SEEK_NO_UPDATE=1`：不检查更新；`RUST_SEEK_QOS_FORCE=eco`（确定性档位，并顺带验证 `switches` 落盘）；
+- 结束按 PID `Stop-Process -Force`，三次运行的 `EXITED=True`（不做优雅退出，避免写真实 prefs）。
+
+**运行 D（最终树二进制、全量索引）**：不加 `RUST_SEEK_MAX_ENTRIES`，加 `RUST_SEEK_DELTA_SEGMENTS=1`（T1.1a 的验收旋钮，把 compaction 提前到第二段，生产默认 64 段/32 MB）。
+
+| 采样时刻 | stats.json 关键字段 |
+|---|---|
+| t=+40 s（建索引中） | `publish_count=0, entries=0`，进程 CPU 51 s / WS 274 MB |
+| t=+130 s | `entries=2,878,145, publish_count=5, publish_bytes=2,212,285,512, compactions=4, last_refresh_us=487,924` |
+| t=+220 s | `entries=2,878,970, publish_count=20, publish_bytes=9,068,806,592, compactions=19` |
+| t=+280 s | `entries=2,909,985, cache_bytes=456,459,408, publish_count=25, publish_bytes=11,314,646,248, compactions=24, last_refresh_us=686,378` |
+
+→ **`publish_count` 5→20→25、`publish_bytes` 2.21 GB→9.07 GB→11.31 GB 递增**，写者侧计数器可机读，满足验收断言。
+
+`qos.json`（t=+280 s，字节数 336，原样）：
+
+```json
+{"level":"eco","cpu_pct":94.9,"mem_avail_pct":56.9,"on_ac_power":true,"battery_pct":96,"idle_secs":293,"fullscreen":true,"quns_state":2,"sampled_unix":1796020959,"switches":[{"unix":1796020718,"mono_ms":0,"from":"balanced","to":"eco","reason":"force","cpu_pct":0.0,"mem_avail_pct":58.1,"idle_secs":52,"fullscreen":true,"quns_state":2}]}
+```
+
+同一时刻用只读 CLI 读同一份缓存（`seek --stats --json`，exit 0）：
+
+```json
+{"entries":2910980,"dirs":472040,"cache_bytes":451374568,"built_unix":1796020995,"mode":"reader","delta_len":0,"tombstone_len":0,"last_refresh_us":0,"last_query_us":0,"last_scanned":0,"full_scans":0,"publish_count":0,"publish_bytes":0,"load_ms":33,"delta_segments":0,"delta_bytes":0,"delta_degraded":false,"compactions":0}
+```
+
+→ 只读进程的 `publish_count/publish_bytes/last_refresh_us/delta_*` 恒 0；`stats.json` 旁路正是把这些写者侧计数器暴露给验收脚本。
+
+**运行 B（cap 到 10 万条、不加 compaction 旋钮，最终树二进制）**：用来观察 T1.1a 增量发布常态。`publish_count` 在 215 s 窗口内保持 1，但增量发布计数在推进：`delta_segments` 0→1、`delta_bytes` 0→9,122、`last_refresh_us` 5,652,532→16、`entries` 100,000→100,070。写者 `stats.json` 为 `{"entries":100070,...,"publish_count":1,"publish_bytes":7516344,...,"delta_segments":1,"delta_bytes":9122,...}`，同一缓存用 CLI 读是 `{"mode":"reader",...,"publish_count":0,"publish_bytes":0,...}`。
+
+**运行 A（HEAD index.rs + 本切片的沙箱二进制，T1.1a 之前）**：同一脚本 `publish_count` 1→2、`publish_bytes` 7,462,448→14,927,504，证明该字段本身随整份发布递增。对照运行 C（cap + compaction 旋钮）里 `publish_count` 停在 1，stderr 给出 `incremental refresh would drop 75750 of 100000 entries; keeping previous index`——cap 索引的增量刷新被 fail-safe 拒绝，属预期，不是 T2.2 的问题。
+
+**自动档（不带 QOS_FORCE）实机探针**：3 次 `qos.json` 采样均为 `level=freeze`、`quns_state=2`、`fullscreen=true`，切换记录 `reason=freeze_enter`（采样快照里 `idle_secs` 29→69→109、`cpu_pct` 0→50.8→70.4）。机器上同时有 3 个 rust-seek 实例（用户实例 + 两个并行切片实例）在跑，整机 CPU 高，命中逃生阀的「cpu>50 或 idle<30 → Freeze」分支；「idle≥30 且 cpu≤50 → Eco」分支由 `quns_busy_escape_valve` 单测钉住。
+
+### 12.4 断言结果
+
+- `qos.json` 存在且 `level` 字段存在、取值是四档稳定字符串 ✓（运行 D 为 `eco`，探针为 `freeze`）；
+- `quns_state` 多次采样一致 = 2（与 T2.1「本机恒 QUNS_BUSY」结论一致）✓；
+- `switches` 至少 1 条且字段完整（`unix/from/to/reason/采样快照/quns_state`）✓；
+- `stats.json` 的写者侧计数器非零且跨采样递增（运行 D：`publish_count` 5→20→25、`publish_bytes` 递增）✓；同一数据 CLI 读到 0，证明旁路的必要性；
+- 采样开销：`qos::tick()` 每次 ≈0.3 ms（6 次系统调用），每 30 s 一次 ≈0.001% CPU；运行 D 的 280 s 内进程 CPU 199 s 全部来自 290 万条索引首建，与采样无关。
+
+## 13. 改动文件
+- `src/qos.rs`：新增四档状态机（`level/tick/force/effective_level/snapshot_json/last_switch/recent_switches/pace_factor`）+ 环形切换记录 + `pace()` 档位倍数；线程级优先级枚举改名 `Priority`（`set_background/set_polite/is_background` 对外 API 不变）；
+- `src/telemetry.rs`：新增 `notification_state() -> Option<i32>`（原始 QUNS 值，Windows 调 `SHQueryUserNotificationState`，失败/非 Windows 返回 None）+ 1 条一致性单测；**未改** `sample/level_for/CPU 差分/CLI`；
+- `src/main.rs`：index-keeper 每轮 `qos::tick()` + `qos.json` / `stats.json` 原子旁路（新增 `state_dir/write_state_file/publish_state_snapshot`）；
+- `docs/optimization/M2-progress.md`：本文件追加 T2.2 小节（§9–§14）；
+- 未改：`src/index.rs`、`src/app.rs`、`src/cli.rs`、`src/lib.rs`、`Cargo.toml`。
+
+## 14. 已知限制 / 交接
+1. **行为接线只到 pace 倍数**：Freeze 只把后台扫盘降到 1/100 速率，不暂停发布/监听（发布节奏由 T1.1a 增量发布 + 120 s 闸控制）。若要做「Freeze 暂停发布 / Eco 降线程数」需改 `index.rs`（T2.3/T2.4 范围）。
+2. **`qos.json` 只代表最近一次采样**：`sampled_unix` 是采样时刻；维护线程被长任务卡住时该文件会滞留（与 gui-alive 心跳语义一致）。
+3. **写者计数器需要进程常驻**：CLI/读者读不到（恒 0），这是旁路存在的原因，不是缺陷。
+4. **QUNS_BUSY 是会话级信号**：远程/VM/演示环境可能恒 2；逃生阀已按「idle/CPU 双条件 + 30 min 护栏 + 5 min 冷却」兜底，阈值如需按机型调，改 `src/qos.rs` 顶部常量即可。
+5. **验收索引口径**：`RUST_SEEK_MAX_ENTRIES` 在代码里有 `< 100_000 忽略` 的下限；运行 B/C 刻意 cap 到 10 万条只为让隔离实例快速建完、少占内存。cap 索引会让「增量刷新将丢 7 万条」守卫拒绝刷新（fail-safe，预期）；真实全量索引路径由运行 D（290 万条 / 456 MB）覆盖。
+6. **并行切片影响**：本切片是与 T1.1a（delta 发布）、T2.1（遥测）并行落地的；T1.1a 让「定时刷新=整份重写」不再常态，故 `publish_count` 的递增需要用 `RUST_SEEK_DELTA_SEGMENTS` 旋钮加速 compaction 才能在短窗口内看到（运行 D 做法）；生产默认下它只随 compaction/整份发布增长。

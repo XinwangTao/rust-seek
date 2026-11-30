@@ -227,6 +227,16 @@ pub fn sample_over(window_ms: u64) -> SystemSample {
     sample()
 }
 
+/// 原始 `SHQueryUserNotificationState` 值（QUNS_* 数值）；非 Windows 或调用失败返回 None。
+///
+/// `sample()` 的 `fullscreen` 已经把 2/3/4 折叠成一个 bool。T2.2 的状态机需要区分
+/// `QUNS_BUSY(2)`（本机环境恒返回它，不一定代表真全屏）与
+/// `QUNS_RUNNING_D3D_FULL_SCREEN(3)` / `QUNS_PRESENTATION_MODE(4)`，
+/// 因此这里单独暴露原始值；它与 `sample()` 里的 `fullscreen` 判定同源同语义。
+pub fn notification_state() -> Option<i32> {
+    win::notification_state()
+}
+
 /// 更新进程内 CPU 基准并返回本次利用率。锁中毒不 panic：取回内部值继续用
 /// （遥测不该因为别的线程 panic 一次就永久失效）。
 fn update_cpu(cur: CpuTimes) -> f32 {
@@ -342,6 +352,20 @@ mod win {
         Some((idle_ms / 1000) as u64)
     }
 
+    /// 原始 QUNS 值；API 失败返回 None（调用方按「非全屏」处理）。
+    ///
+    /// 与 fullscreen() 同源：后者就是把这个值折叠成 2/3/4 → true。
+    pub(super) fn notification_state() -> Option<i32> {
+        let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+        // SAFETY: 出参指向本地 i32（该类型就是 i32）。
+        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+        if hr < 0 {
+            None
+        } else {
+            Some(state)
+        }
+    }
+
     /// 是否处于全屏 D3D / 演示模式 / 系统忙。API 失败一律 false（不误降档）。
     pub(super) fn fullscreen() -> bool {
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
@@ -378,6 +402,9 @@ mod win {
     }
     pub(super) fn fullscreen() -> bool {
         false
+    }
+    pub(super) fn notification_state() -> Option<i32> {
+        None
     }
 }
 
@@ -625,6 +652,24 @@ mod tests {
             "telemetry warmup: first_cpu_pct={:.1} second_cpu_pct={:.1} (second covers ~800ms)",
             first.cpu_pct, second.cpu_pct
         );
+    }
+
+    /// 原始 QUNS 值与 fullscreen 折叠结果必须一致，且短窗口内重复采样稳定
+    /// （T2.2 状态机据 QUNS_BUSY 区分「真全屏」与「本机恒返回 2 的假全屏」）。
+    #[test]
+    fn notification_state_matches_fullscreen_and_is_stable() {
+        let q = notification_state();
+        // 会话级状态，连续三次调用不该跳变
+        assert_eq!(q, notification_state(), "三次连续 QUNS 采样不一致");
+        assert_eq!(q, notification_state(), "三次连续 QUNS 采样不一致");
+        let s = sample();
+        match q {
+            // 2 = QUNS_BUSY, 3 = RUNNING_D3D_FULL_SCREEN, 4 = PRESENTATION_MODE
+            Some(2) | Some(3) | Some(4) => {
+                assert!(s.fullscreen, "QUNS={q:?} 时 fullscreen 必须为 true")
+            }
+            _ => assert!(!s.fullscreen, "QUNS={q:?} 时 fullscreen 必须为 false"),
+        }
     }
 
     /// 采样成本冒烟：单次采样必须极便宜（设计目标 < 50 µs）。阈值放宽到
