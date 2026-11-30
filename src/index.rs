@@ -1099,6 +1099,12 @@ pub fn set_gui_mode() {
 /// 只读读者：GUI 在世（心跳新鲜）时，索引维护与落盘都由它负责，
 /// 本进程只映射快照、按文件变化重映射——不监听、不刷新、不写盘。
 pub fn reader_mode() -> bool {
+    // CLI（seek.exe）显式只读：短命进程绝不能变成写者去后台建库/落盘，
+    // 否则进程退出会把半成品临时文件留在缓存目录里。
+    if std::env::var_os("RUST_SEEK_READONLY").is_some() {
+        READER_MODE.store(true, Ordering::Relaxed);
+        return true;
+    }
     if IS_GUI.load(Ordering::Relaxed) {
         return false;
     }
@@ -1410,6 +1416,9 @@ pub fn incomplete_dirs() -> bool {
 
 /// 强制重建；重建期间旧索引仍可查询。已在建则忽略。
 pub fn rebuild() {
+    if reader_mode() {
+        return;
+    }
     if let Some(slot) = BuildSlot::acquire() {
         spawn_build(slot);
     }

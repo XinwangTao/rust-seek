@@ -69,6 +69,7 @@ jobs:
           $ver = "${{ github.ref_name }}".TrimStart('v')
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/rust-seek.exe" out/
+          Copy-Item "target/${{ matrix.target }}/release/seek.exe" out/
           Copy-Item README.md out/ -ErrorAction SilentlyContinue
           Copy-Item LICENSE* out/ -ErrorAction SilentlyContinue
           Compress-Archive -Path out/* -DestinationPath "rust-seek_${ver}_windows_${{ matrix.arch }}.zip"

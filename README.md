@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.13.0-brightgreen)
+![Version](https://img.shields.io/badge/version-5.14.0-brightgreen)
 
 ---
 
@@ -360,6 +360,29 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   其余组合走通用匹配器，索引扫描 / 日志回放 / 遍历三处共用同一份判定。
 - 单测 18 项（引号、未闭合引号、通配符锚定/不跨分隔符、OR、否定、路径词、大小写、
   字段宏、as_simple_literal 降级规则、孤立算子容错等）。
+
+### 命令行搜索 `seek.exe`（v5.14.0，ES.exe 风格）
+
+发布包里除 `rust-seek.exe`（GUI/托盘）外还有 **`seek.exe`**：**console 子系统**，
+PowerShell / cmd 会正常等待、能捕获 stdout、退出码可判断，适合脚本与 Agent。
+
+```powershell
+seek --search "Cargo.toml" --roots F:/projects --json
+seek --search "*.rs !test" --syntax --machine --max 20
+seek --search "ext:log" --syntax --count
+seek --grep "fn main" --roots F:/projects/rust-seek --exts rs
+seek --machine --search "*.mp4" --syntax --json
+```
+
+- 与 GUI / MCP **同一套索引与搜索实现**：语法、`exts`、预算、`source` /
+  `index_stale` / `index_complete` 等可信度字段完全一致。
+- 默认按**正则**解释 pattern；通配符请加 `--syntax`（Everything 语法）或 `--literal`。
+- 退出码：**0 = 有结果 / 成功，1 = 无结果，2 = 用法或搜索错误**。
+- 默认输出一行一个路径（可管道）；`--json` 输出完整 payload；`--count` 只输出数量。
+- CLI 进程**只读**（`RUST_SEEK_READONLY`）：绝不会变成索引写者、不会在退出时留下
+  半成品缓存文件；GUI 在跑时直接 mmap 共享索引，整盘查询约 1 秒。
+- `rust-seek.exe` 也接受同样参数，但它是 `/SUBSYSTEM:WINDOWS`：PowerShell 直接调用
+  不会等待、拿不到退出码（脚本请用 `seek.exe`）。
 
 
 ### 变更日志（v5.0.0）

@@ -1124,3 +1124,18 @@ mod tests {
         assert!(roots_are_drives(&roots));
     }
 }
+
+// ---------- CLI 入口（src/cli.rs 用：不启动 GUI 的一次性搜索） ----------
+// 直接复用 MCP 的同一套实现，保证 CLI / MCP / GUI 结果口径一致。
+
+pub(crate) fn cli_search_files(args: &Value) -> Result<String, String> {
+    run_search_files(args)
+}
+
+pub(crate) fn cli_search_text(args: &Value) -> Result<String, String> {
+    run_search_text(args)
+}
+
+pub(crate) fn cli_list_drives() -> Result<String, String> {
+    Ok(list_drives())
+}

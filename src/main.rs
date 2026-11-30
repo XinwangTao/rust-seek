@@ -1,19 +1,16 @@
-mod app;
-mod clipboard;
-mod fastwalk;
-mod icon;
-mod index;
-mod integration;
-mod lease;
-mod mcp;
-mod ql;
-mod qos;
-mod searcher;
-mod updater;
-#[allow(dead_code)]
-mod usn;
+//! Rust Seek GUI 入口（Windows 子系统：双击不弹黑框，托盘常驻）。
+//! MCP server 走 --mcp；命令行搜索请用同一程序目录下的 seek.exe。
+
+use rust_seek::{app, cli, icon, index, integration, mcp, qos, updater};
+
 
 fn main() -> eframe::Result {
+    // CLI 搜索入口（--search / --grep / --drives / --help / --version）：不启动 GUI，
+    // 必须在 --mcp、单实例判断与任何后台线程之前处理。
+    if let Some(code) = cli::run_if_requested() {
+        std::process::exit(code);
+    }
+
     // `--mcp`：作为 MCP server 跑在 stdio 上，供 AI Agent 调用。
     // 必须放在单实例判断之前——Agent 会按需拉起多个进程，不能被互斥体挡住。
     if std::env::args().any(|a| a == "--mcp") {

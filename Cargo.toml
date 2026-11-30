@@ -1,8 +1,20 @@
 [package]
 name = "rust-seek"
-version = "5.13.0"
+version = "5.14.0"
 edition = "2021"
 description = "A high-performance file and text search tool"
+
+[lib]
+name = "rust_seek"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-seek"
+path = "src/main.rs"
+
+[[bin]]
+name = "seek"
+path = "src/bin/seek.rs"
 
 [dependencies]
 eframe = "0.31"

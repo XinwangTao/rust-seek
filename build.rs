@@ -4,8 +4,8 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/rust-seek.ico");
 
         if std::env::var("PROFILE").unwrap_or_default() == "release" {
-            println!("cargo:rustc-link-arg=/SUBSYSTEM:WINDOWS");
-            println!("cargo:rustc-link-arg=/ENTRY:mainCRTStartup");
+            println!("cargo:rustc-link-arg-bin=rust-seek=/SUBSYSTEM:WINDOWS");
+            println!("cargo:rustc-link-arg-bin=rust-seek=/ENTRY:mainCRTStartup");
 
             // 嵌入 exe 图标与版本信息（资源管理器 / 任务栏 / 属性页）。
             // 版本号由 winresource 默认 feature "toml" 从 CARGO_PKG_VERSION 自动填充。
