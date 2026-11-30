@@ -360,6 +360,37 @@ cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t2
 > 备注：中途曾部署过一版 delta 只写但 `persist_if_dirty` 仍整份重写的构建（实测 CPU 23.85%、每 2 分钟 450 MB），已回滚并在 `8ffc399` 修复后重新部署。
 
 
+
+## 17. 【重要】T1.1b 部署回归：零命中查询劣化到 7.7 s，已回滚
+
+### 现象（Lead 实测，部署 DA137F6B 构建后）
+
+| 指标 | T1.1a 构建（上一版） | T1.1b 构建 |
+|---|---:|---:|
+| 命中查询 P95 | 15.23 ms | 16.69 ms |
+| **零命中查询 P95** | **4.78 ms** | **7,691 ms** |
+| 空闲 CPU（稳态） | 11.1% | 4.78%（NEW，已改善） |
+| 写盘 / 5 min | ~0.1 MB | 1.3 MB（仍优秀） |
+
+### 根因（从代码与数据推断，需 t11b 复核）
+
+`delta_segments` 在 5 分钟内涨到 55–90 段、delta 文件 805 KB–1.13 MB；每次刷新只 append 小段，**但读者的 `attach_delta_overlay` / `load_delta_overlay` 每次都要全量重放整个 delta 文件**（T1.1a 实现是「顺序扫全部段」）。零命中查询本来就要扫全表 + 再叠 overlay，叠加 delta 重放后变成数百毫秒到数秒。命中查询能早停，所以没暴露。
+
+另外可能叠加的因素：`journal-v1.txt` 在本次部署后涨到 526 KB–1 MB（写者 journal 追加没被发布复位，因为 base 不再重写 → journal 只增不减），读者零命中时会回放 journal 脏目录 → 也算在零命中路径里。
+
+### 处置
+1. **已回滚**到 `rust-seek.exe.bak-20261130-162724`（T1.1a 构建），并清理 `index-v1.delta` / `journal-v1.txt` / `qos.json` / `stats.json`。
+2. 回滚后实测：零命中 47 ms、命中 20 ms、稳态 CPU 18.2%（启动后第一轮，还在降）。**服务已恢复正常**。
+3. 代码保留在 `3308920`（T1.1b 提交），**不部署**，直到修复下列三项。
+
+### T1.1b 复修要求（必须全部满足才允许再次部署）
+1. **overlay 增量维护**：读者不要每次重放全部历史段。要么（a）内存里保留上次已应用的段序号，只应用新增段；要么（b）delta 段本身只保留「当前有效覆盖」（compaction 时重写 delta 而非 base）。
+2. **journal 必须随 delta 一并收敛**：base 不再重写 ⇒ `publish_to` 里「删 journal + 复位 JOURNAL_READY」的逻辑永远不触发；必须改为「delta append 成功后，按已应用段的覆盖范围裁剪 journal」，否则 journal 无限增长、读者回放越来越慢。
+3. **零命中路径的硬时限**：零命中查询必须 P95 ≤ 30 ms（当前门槛）。在 overlay 未优化前，零命中路径**不得**触发全量 delta 重放：若 delta 段数超过阈值（如 64）直接回退到「只用 base 作答 + 标记 index_maybe_stale」，把正确性交给 journal/兜底遍历，而不是在查询路径上重放。
+4. 验收：部署后 10 分钟内，零命中 P95 ≤ 30 ms、命中 P95 ≤ 30 ms、`delta_segments` 增速 ≤ 12/分钟、稳态 CPU ≤ 5%、journal 不单调增长。
+
+> 教训：性能优化必须在**部署后的真实写者**上验收，隔离实例（干净缓存、无 ambient 变更）测不出 delta 累积导致的重放成本。这一条已写入 acceptance.md 的回归红线。
+
 ## 14. 已知限制 / 交接
 1. **行为接线只到 pace 倍数**：Freeze 只把后台扫盘降到 1/100 速率，不暂停发布/监听（发布节奏由 T1.1a 增量发布 + 120 s 闸控制）。若要做「Freeze 暂停发布 / Eco 降线程数」需改 `index.rs`（T2.3/T2.4 范围）。
 2. **`qos.json` 只代表最近一次采样**：`sampled_unix` 是采样时刻；维护线程被长任务卡住时该文件会滞留（与 gui-alive 心跳语义一致）。
