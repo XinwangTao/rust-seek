@@ -150,6 +150,20 @@ Get-Process -Name 'rust-seek','seek' -ErrorAction SilentlyContinue | Select-Obje
 
 产物：`scripts/acceptance/{bench_mcp,bench_cli,verify}.ps1`、`target/acceptance/{baseline-mcp,baseline-mcp.run2,baseline-cli,baseline-cli.run2}.json`、`target/acceptance/verify.txt`（另有 smoke-*.json 为脚本联调残留，可删）。
 
+## 10.5 部署后复测（2026-11-30 15:40，部署构建 sha256 D9C537C5…30E0）
+
+同脚本、同机、真实索引（约 294.6 万条目、缓存 449 MB）：
+
+| 指标 | 基线（部署前） | 部署后（T1.3+T1.1a+T2.2+T2.3+T4.1） |
+|---|---:|---:|
+| MCP 命中查询 P95 | 13.36 ms | **15.23 ms** |
+| MCP 零命中 P95 | 8.94 ms | **4.78 ms**（delta overlay 后更快，零命中不再回放 journal） |
+| 官方 `load_ms` | 29–34 ms | **30 ms** |
+| CLI 冷启动 P50 | 163.20 ms | 163.20 ms（未变，同一基线文件） |
+| 门禁结果 | hot/zero/load PASS，cli PASS | **4 PASS / 0 FAIL（exit 0）** |
+
+原始数据：`target/acceptance/round4-mcp.json`。命中查询 P95 从 13.36 → 15.23 ms 的 +14% 属正常波动范围（同口径绝对值余量仍有 2×），但属于「需要盯住」的回归信号：delta overlay 会给每次查询增加一次过滤，T1.1b 实现时必须复用同一脚本对照。
+
 ## 11. 追加实测（Lead，2026-11-30 10:34–10:36）：写者常驻开销
 
 基线测量时 GUI 写者全程存活，但它的**常驻开销**本身是一个独立指标，本次补测（GetProcessTimes 差分 30 s）：
