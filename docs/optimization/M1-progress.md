@@ -228,10 +228,99 @@
 - 真实 2.9M 写者的 `last_refresh_us` / delta 段数 / 空闲 CPU / ≤3 s 命中尚未在本切片实测（需部署新写者；本机唯一写者是用户实例，不能 kill）。
 - 重启/接管恢复成本：写者从一个很旧的 base（隔离预演里是 47 min 前）+ journal 回放恢复时，一次要枚举积压的约 1.8 万个脏目录（预演 8.7 s）。这是恢复路径而非稳态；旧整表重建路径同场景只会更差。若要压恢复时间，可把 journal 回放拆成多批（每批 ≤ 几千个目录）分批刷新，给查询/维护留出间隙。
 
+## T1.1c 零命中硬时限：delta 增量维护 + journal 随 delta 收敛（2026-11-30）
+
+- 状态：**已实现并隔离实测**（工作树；未提交、未部署）。只改 `src/index.rs` / `src/mcp.rs` / 本文档。
+- 前置事实：T1.1a+T1.1b 部署后出现**零命中回归**——命中查询 P95 16.7 ms 正常，零命中 P95 **7,691 ms**（上一版 4.78 ms），同期 delta 0.8–9.2 MB / 55–552 段、journal 0.5–1 MB；已回滚。
+
+### 1. 根因（三条，全部按代码复核）
+
+1. **delta 每进程每次（重）挂载都全量重放**：`attach_delta_overlay` → `load_delta_overlay` 每次 `fs::read` 整个 delta、扫全部段、`DeltaOverlay::from_ops` 重建覆盖层；delta 越大越慢。
+2. **journal 只增不减**：`publish_to` 成功时才「删 journal + 复位头部」，而 delta 模式下 base 不再重写 ⇒ 该分支永不触发，`journal-v1.txt` 随运行时间单调增长。
+3. **零命中路径被脏目录数顶穿**：`journal_overlay_with` 在 `dirs.len() > OVERLAY_MAX_DIRS(2000)` 时返回 `None` → 调用方退回整盘遍历（mcp 零命中即 20 s 预算的真实遍历）。
+
+### 2. 修复 A：delta 覆盖层增量维护（`Index::delta_applied_bytes`）
+
+- `Index` 新增字段：`delta_applied_bytes: u64`（默认 0，永远停在**段边界**）、`delta_segments`、`delta_state`、`delta_mtime_nanos`、`delta_last_seq`。
+- `attach_delta_overlay` 现在的决策：
+  1. 读 delta `metadata(len, mtime)` + 头 32 B（`delta_head_identity`）校验第一段 `base_unix/tag`；
+  2. 同一文件、`0 < applied <= len`、mtime 未倒退 ⇒ `seek(applied)` 后**只 read `[applied..len]`**，`parse_delta_tail` 逐段解析**完整段**（末尾半截段视为「写者正在追加」：不应用、不推进），逐段 `DeltaOverlay::apply_ops`；要求段 `seq` 从上次 `+1` 连续递增（delta 被删后重建会从 1 重来 ⇒ 拒绝增量）；
+  3. 首次 / base 换代 / 文件变短 / 结构损坏 / seq 不连续 ⇒ 退回原全量路径；解析失败置 `Degraded` 并严格按 base 作答。
+- 不变量（单测钉住）：同一进程连续 N 次追加 + 每次增量 attach 后的 `added/removed` 必须与「一次全量解析」**逐元素相等**；破容器（同 base 重写 delta、文件截断、末尾半截段）必须安全退化。
+- 查询语义零变化：覆盖层仍是同一套 `added/removed` 结构，`apply_overlay_to_query/candidates` 未改。
+
+### 3. 修复 B：journal 随 delta 收敛
+
+- 抽出 `reset_journal_for(base_unix)`（publish_to 与新路径共用）：把日志原子重写成「头部 + **尚未进 delta 的 pending 脏目录**（`DIRTY_DIRS` 去重排序）」。
+  - 不能简单删文件：delta 追加与 reset 之间新到的事件只在内存里，删文件会让读者 `journal_replay` 拿到 `None` 而退回整盘遍历。
+- `persist_if_dirty` 与 `flush_after_refresh` 的 `DeltaAppend::Ok` 分支都调用 `reset_journal_after_delta()`：delta 权威记录的变化不再重复写进 journal。
+- `dirty_after_snapshot()` 改为纯判定 `dirty_marker_needs_replay(marker, built, delta_mtime)`：**delta mtime ≥ marker 时刻 ⇒ 返回 false**（未发布变更已进 delta，不再驱动零命中回放/整盘遍历）。
+- 单测：reset 后只剩头部且可回放为空；pending 目录保留；连续 50 轮「追加→reset」体积恒定；dirty 判定四组合。
+
+### 4. 修复 C：零命中硬时限（绝不 7.7 s）
+
+- `journal_overlay_with` 拆出 `journal_overlay_bounded`：返回 `JournalOverlay{hits, complete, dirty_dirs, replayed}`。
+  - `None` 只表示日志不可用（缺失/头部不匹配/盘符根行）；
+  - **脏目录 > 2000 时返回 `Some(replayed=false, complete=false)`，O(1) 判定**，不再让调用方整盘遍历（`journal_overlay_with` 保留旧语义供 app.rs 实时输入路径使用）。
+- 新增 `pub fn delta_fresh(max_age_secs)` + `DELTA_FRESH_MAX_AGE_SECS = 120`：`delta_state == Loaded` 且 mtime 在阈值内。
+- mcp 零命中兜底（`run_search_files`）：
+  - `trust_index_result(complete, stale, delta_fresh) = complete && (!stale || delta_fresh)`：索引完整 + delta 新鲜 ⇒ **零命中直接采信索引（`index_stale:false`），不遍历**；
+  - journal 回放返回 `replayed=false` 且索引完整 ⇒ 返回索引结果并如实标 `index_stale/index_maybe_stale`，同样不遍历；只有索引不完整才继续遍历补齐。
+- `suspicious_miss` 读者分支：**写者心跳新鲜 + delta 已加载 + 无未进 delta 的变更 ⇒ 不判陈旧**（delta 模式 base 冻结，不能再用 age）。必须同时要求 `integration::gui_alive()`：`RUST_SEEK_READONLY` 的读者在 GUI 退出后仍自认 reader，若无此保护，写者死后的旧 delta 会被当成当前视图（静默假阴性）；写者死后自然回落到 age>180 s ⇒ 遍历。
+
+### 5. 单测与构建
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11c-dev
+test result: ok. 263 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out
+
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11c
+Finished `release` profile [optimized] target(s) in 1m 48s
+```
+
+新增 13 条单测（A/B/C 全覆盖）：
+
+- A：`delta_incremental_attach_equals_full_replay`、`delta_incremental_falls_back_on_rewrite_and_truncation`、`delta_incremental_waits_for_partial_tail`、`corrupt_delta_clears_overlay_and_marks_degraded`
+- B：`reset_journal_after_delta_keeps_only_header`、`reset_journal_keeps_pending_dirs`、`journal_size_stays_bounded_across_delta_rounds`、`dirty_marker_suppressed_when_delta_covers_it`
+- C：`journal_overlay_over_cap_reports_not_replayed_fast`（2,001 个脏目录时 O(1) 判定 < 50 ms）、`journal_overlay_no_dirty_dirs_is_complete`、`delta_fresh_requires_loaded_and_recent`、`trust_zero_hit_requires_complete_and_fresh_delta`
+
+### 6. 隔离累积实测（10+ 分钟、delta 持续追加）
+
+做法（不碰用户实例/真实缓存）：
+
+- 把真实 base（约 450–480 MB）+ journal **只读复制**到 `target/t11c-isolated`，`LOCALAPPDATA` 指向隔离目录；
+- 隔离写者：`rust-seek.exe --hidden`，`RUST_SEEK_INSTANCE_SUFFIX=t11c` + `RUST_SEEK_TEST_ISOLATED=1` + `RUST_SEEK_FAST_REFRESH_SECS=1`（把事件刷新去抖调到 1 s，复现 T1.1b 实测的 ~1.25 次刷新/秒、10 分钟累积 ≥500 段）；
+- 隔离读者：`rust-seek.exe --mcp` + `RUST_SEEK_READONLY=1`，每 60 s 用同一零命中模式（不存在的唯一文件名，roots=全部本地盘）连测 20 次，记 RTT 与响应内 `elapsed_ms/source/index_stale`；
+- 变更制造：F:/t11c-churn 下每 1 s 在 4 个目录轮流创建 10 个文件、删除上一批；脚本 `target/t11c-bench.py`，原始结果 `target/t11c-results/t11c-accumulation-run*.json`。
+
+典型一轮（run2，13 分钟，**最终二进制同源**；全程 `writer_alive=true`、`gui_alive_age_s ≤ 26`）：
+
+| 分钟 | delta 段 | delta 字节 | journal 字节 | 零命中 P50 | 零命中 P95 | source |
+|---:|---:|---:|---:|---:|---:|:--|
+| 1 | 55 | 0.23 MB | 1.9 KB | 10.6 ms | 11.9 ms | index |
+| 3 | 160 | 0.90 MB | 1.2 KB | 12.7 ms | 14.9 ms | index |
+| 5 | 266 | 1.36 MB | 2.0 KB | 18.2 ms | 23.5 ms | index |
+| 7 | 365 | 1.92 MB | 3.6 KB | 11.8 ms | 16.1 ms | index |
+| 9 | 468 | 3.02 MB | 47.8 KB | 11.0 ms | 12.5 ms | index |
+| **10（≥500 段）** | **523** | **3.62 MB** | 0.3 KB | 11.0 ms | **16.4 ms** | index |
+| **11（≥500 段）** | **576** | **3.83 MB** | 2.6 KB | 13.2 ms | **18.5 ms** | index |
+| **12（≥500 段）** | **629** | **4.09 MB** | 1.0 KB | 11.9 ms | **14.2 ms** | index |
+| 结束 | 679 | 4.37 MB | — | — | — | index |
+
+- **验收对照：delta ≥500 段时零命中 P95 = 14.2 / 16.4 / 18.5 ms ≤ 30 ms（余量 ≥1.6×），且不随 delta 段数增长而恶化。**
+- 全程 `sources=["index"]`、`index_stale_true=0`、`delta_degraded=false`、`full_scans=0`、`publish_count=0`、`compactions=0`：**没有一次整盘遍历，也没有一次整份 base 重写**。
+- journal 曲线：除早期 catch-up 的瞬时 47.8 KB 外全程 0.3–5 KB（改前同场景 0.5–1 MB 且单调增长）；换 run1 佐证「journal 顶到 815 KB 时」零命中 P95 仍只有 24.4 ms（delta 440 段，加固前的第一版脚本）。
+- 环境噪声（诚实记录）：run3 的第 11–13 分钟与本机另一 Agent 的 `cargo build`（cargo/rustc PID 18:11:45 起）重叠，该两轮 P50 也从 11 ms 抬到 33–39 ms、P95 41.8/53.0 ms——是整机 CPU/IO 争用，不是查询路径随 delta 变慢（同一 run 下一轮回落到 18.6 ms）。run2 为无构建干扰窗口，数据用于验收口径。
+
+### 7. 遗留 / 部署后待复核
+
+- 本机隔离预演只能证明「读者侧零命中不再遍历、P95 达标」；部署版真实写者（用户机器、单写者）建议按 T1.1b §5 的 6 分钟采样再确认一次 `delta_segments`/CPU。
+- 增量 attach 依赖「段 seq 连续 + 文件只追加」：若未来引入段内压缩/重排，必须同时推进 `delta_last_seq` 或强制全量重载（当前实现里任何 seq/头部不匹配都会安全退回全量）。
+- journal reset 会在每次 delta 追加后重写头部（几百字节 IO）；若后续段率升到每秒多段，可把它挪到 `persist_if_dirty` 的节流路径（当前 ~1 段/s 可忽略）。
 
 ## T1.1 Delta + 墓碑（O(变更量)）
 
-- 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；T1.1c（compaction 策略 / v8 格式只读兼容）待实施。
+- 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。
 - 与规划稿的差异（以实测为准）：T1.1b 没有引入「独立有序段 / 归并视图」，而是在 T1.1a 的 `index-v1.delta` + 查询侧 overlay 之上把刷新改成「只产生 overlay 变更、base 冻结」，查询语义与区间定位完全不变，改动面更小。
 - **关键事实**：`refresh_in_place`（index.rs:2965）不是简单「整体重拼」——它已按区间复用旧表（`copy_gaps` + 路径追加到 blob 尾部），成本主要在：区间计算、`enumer_sub`/`keep_sub` 的 `prefix_bounds` 二分、以及**发布时整份缓存重写**（`publish_to`，1 MB 分块 + 有界 fsync）。
 - 因此本任务实际要解决两件事，不能混为一谈：

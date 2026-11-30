@@ -2,12 +2,14 @@ use crate::clipboard::{self, ClipKind, ClipSummary};
 use crate::fastwalk::{self, Step};
 use crate::index;
 use crate::integration;
+use crate::qos;
 use crate::searcher::{
     clean_pattern, looks_like_path, path_in_noise_dir, path_is_system_root, search_file,
     search_filename_meta_path, search_filename_with, SearchResult,
 };
 use eframe::egui;
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui};
+use crate::telemetry::Level;
 use regex::{Regex, RegexBuilder};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -352,6 +354,10 @@ struct Prefs {
     /// 拼音首字母 / 全拼 / 路径段缩写容错（仅文件名模式 + 纯文本 F 勾选时生效）
     #[serde(default = "default_true")]
     fuzzy_enabled: bool,
+    /// T4.6 三档性能预设：None = 平衡（自动）；"powersave" = 省电优先；
+    /// "performance" = 性能优先。只改进程内 QoS 档位，不改变索引/搜索语义。
+    #[serde(default)]
+    perf_preset: Option<String>,
 }
 
 impl Prefs {
@@ -383,6 +389,358 @@ fn write_prefs_file(p: &std::path::Path, s: &str) {
     let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, p).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+// ============================================================================
+// T4.6：状态胶囊（qos.json / stats.json 只读视图）+ 三档性能预设
+// ============================================================================
+//
+// 设计约束（docs/optimization/M4-ux.md §2.5 + 任务卡）：
+// - 胶囊显示的是**写者进程落盘**的 qos.json / stats.json，不直接读索引与 QoS 全局状态；
+//   两个小文件每 2 s 读一次，放在独立线程里——UI 线程零文件 I/O。
+// - 文件缺失 / 半截 / 非法 JSON 一律静默降级成「索引就绪」，绝不把解析错误显示给用户。
+// - 三档预设只调 qos::force（进程内档位，不需要跨进程），不改变任何索引/搜索语义；
+//   默认 None = 平衡（自动），与既有行为完全一致。
+
+/// 胶囊刷新节奏（任务卡要求每 2 s 一次）。
+const CAPSULE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// qos.json 的 UI 侧只读视图（只取胶囊要显示的字段）。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct QosView {
+    level: Option<Level>,
+    /// switches 最后一条的 reason（稳定短串，见 qos::SwitchRecord）
+    last_reason: Option<String>,
+}
+
+/// stats.json 的 UI 侧只读视图（只取 tooltip 要显示的字段）。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StatsView {
+    entries: Option<u64>,
+    last_refresh_us: Option<u64>,
+    delta_segments: Option<u32>,
+    delta_bytes: Option<u64>,
+    publish_count: Option<u64>,
+}
+
+/// 胶囊数据：两个文件各自解析、各自容错（任一失败只缺那一半）。
+#[derive(Clone, Debug, Default)]
+struct CapsuleData {
+    qos: Option<QosView>,
+    stats: Option<StatsView>,
+}
+
+/// 解析 qos.json。缺失/半截/非法 JSON/不是对象 → None（调用方显示「索引就绪」）。
+fn parse_qos_view(bytes: &[u8]) -> Option<QosView> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = value.as_object()?;
+    let level = obj
+        .get("level")
+        .and_then(|v| v.as_str())
+        .and_then(qos::parse_level);
+    // switches 是「旧 → 新」数组：最后一条就是最近一次切换。
+    let last_reason = obj
+        .get("switches")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .and_then(|v| v.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Some(QosView { level, last_reason })
+}
+
+/// 解析 stats.json。缺失/半截/非法 JSON/不是对象 → None（tooltip 显示「暂不可读」）。
+fn parse_stats_view(bytes: &[u8]) -> Option<StatsView> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = value.as_object()?;
+    let u64_of = |key: &str| obj.get(key).and_then(|v| v.as_u64());
+    Some(StatsView {
+        entries: u64_of("entries"),
+        last_refresh_us: u64_of("last_refresh_us"),
+        delta_segments: u64_of("delta_segments").map(|v| v.min(u32::MAX as u64) as u32),
+        delta_bytes: u64_of("delta_bytes"),
+        publish_count: u64_of("publish_count"),
+    })
+}
+
+/// 从状态目录读一次：两个文件各自容错，读不到就是 None，不报错、不 panic。
+fn read_capsule_data(dir: &std::path::Path) -> CapsuleData {
+    let qos = std::fs::read(dir.join("qos.json"))
+        .ok()
+        .and_then(|bytes| parse_qos_view(&bytes));
+    let stats = std::fs::read(dir.join("stats.json"))
+        .ok()
+        .and_then(|bytes| parse_stats_view(&bytes));
+    CapsuleData { qos, stats }
+}
+
+/// 读侧状态目录，必须与 main.rs 的写者侧一致：
+/// RUST_SEEK_STATE_DIR > %LOCALAPPDATA%\rust-seek > 系统本地数据目录。
+fn capsule_state_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("RUST_SEEK_STATE_DIR") {
+        let p = std::path::PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::data_local_dir)?;
+    Some(base.join("rust-seek"))
+}
+
+/// 后台读线程：每 2 s 读一次状态文件；UI 线程只取 Arc 快照（无分配、无文件 I/O）。
+struct CapsuleReader {
+    shared: Arc<Mutex<Arc<CapsuleData>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl CapsuleReader {
+    fn spawn(dir: Option<std::path::PathBuf>) -> Self {
+        let shared = Arc::new(Mutex::new(Arc::new(CapsuleData::default())));
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(dir) = dir {
+            let slot = shared.clone();
+            let stop_flag = stop.clone();
+            let _ = thread::Builder::new()
+                .name("capsule-reader".into())
+                .spawn(move || {
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let data = Arc::new(read_capsule_data(&dir));
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = data;
+                        }
+                        // 分两段睡：Drop 后最多 1 s 就退出，不拖住进程收尾。
+                        for _ in 0..2 {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            thread::sleep(CAPSULE_INTERVAL / 2);
+                        }
+                    }
+                });
+        }
+        Self { shared, stop }
+    }
+
+    /// 最近一次读取结果（首次读取完成前是空快照）。
+    fn snapshot(&self) -> Arc<CapsuleData> {
+        self.shared
+            .lock()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for CapsuleReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 档位 → 通俗中文（任务卡的文案映射；None = 数据不可读）。
+fn capsule_level_text(level: Option<Level>) -> &'static str {
+    match level {
+        Some(Level::Turbo) => "空闲加速中",
+        Some(Level::Balanced) => "常规运行",
+        Some(Level::Eco) => "省电模式",
+        Some(Level::Freeze) => "已让出资源",
+        None => "索引就绪",
+    }
+}
+
+/// 档位圆点颜色（None = 读不到 qos.json，灰）。
+fn capsule_level_color(level: Option<Level>) -> Color32 {
+    match level {
+        Some(Level::Turbo) => Color32::from_rgb(110, 200, 120),
+        Some(Level::Balanced) => Color32::from_rgb(110, 165, 220),
+        Some(Level::Eco) => Color32::from_rgb(230, 170, 60),
+        Some(Level::Freeze) => Color32::from_rgb(140, 140, 150),
+        None => Color32::GRAY,
+    }
+}
+
+/// 条目数 → 「292 万文件」这类短文案。
+fn format_entries(n: u64) -> String {
+    if n >= 10_000 {
+        let wan = n as f64 / 10_000.0;
+        if wan >= 100.0 {
+            format!("{wan:.0} 万文件")
+        } else {
+            format!("{wan:.1} 万文件")
+        }
+    } else {
+        format!("{n} 文件")
+    }
+}
+
+/// 胶囊短文案：条目数 + 档位；qos.json 读不到时只显示「索引就绪」，不显示错误。
+fn capsule_label(data: &CapsuleData) -> String {
+    let Some(level) = data.qos.as_ref().and_then(|q| q.level) else {
+        return capsule_level_text(None).to_string();
+    };
+    let level_text = capsule_level_text(Some(level));
+    match data.stats.as_ref().and_then(|s| s.entries) {
+        Some(entries) => format!("{} · {}", format_entries(entries), level_text),
+        None => level_text.to_string(),
+    }
+}
+
+/// 档位原因（switches 最后一条 reason）→ 中文说明。
+fn capsule_reason_text(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("force") => "手动指定档位",
+        Some("freeze_enter") => "检测到全屏/高负载，主动让出资源",
+        Some("freeze_exit") => "回到前台，恢复正常运行",
+        Some("conservative_immediate") => "检测到 CPU/内存压力，主动降档",
+        Some("eager_upgrade_5s") => "连续 5 秒空闲，自动提速",
+        Some("freeze_escape_30min") => "让出资源过久，自动恢复",
+        Some(_) => "自动调整",
+        None => "自动（暂无切换记录）",
+    }
+}
+
+/// 耗时（µs → 人读）。stats.json 的 last_refresh_us 单位是微秒。
+fn format_refresh_us(us: u64) -> String {
+    if us >= 1_000_000 {
+        format!("{:.1} s", us as f64 / 1_000_000.0)
+    } else if us >= 1_000 {
+        format!("{:.1} ms", us as f64 / 1_000.0)
+    } else {
+        format!("{us} µs")
+    }
+}
+
+/// 字节数（B/KB/MB）。
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// delta 大小文案：优先「N 段 / 大小」，缺字段时退化成单值。
+fn format_delta(stats: &StatsView) -> String {
+    match (stats.delta_segments, stats.delta_bytes) {
+        (Some(segments), Some(bytes)) => format!("{segments} 段 / {}", format_bytes(bytes)),
+        (Some(segments), None) => format!("{segments} 段"),
+        (None, Some(bytes)) => format_bytes(bytes),
+        (None, None) => "—".to_string(),
+    }
+}
+
+/// tooltip 内容（每行一条；缺失项显示「—」，避免悬停时布局跳动）。
+fn capsule_tooltip_lines(data: &CapsuleData) -> Vec<String> {
+    let level = data.qos.as_ref().and_then(|q| q.level);
+    let reason = data.qos.as_ref().and_then(|q| q.last_reason.as_deref());
+    let mut lines = Vec::with_capacity(6);
+    lines.push(format!(
+        "档位：{}（{}）",
+        capsule_level_text(level),
+        level.map(Level::as_str).unwrap_or("未知")
+    ));
+    lines.push(format!("原因：{}", capsule_reason_text(reason)));
+    match data.stats.as_ref() {
+        Some(stats) => {
+            lines.push(format!(
+                "索引条目：{}",
+                stats.entries.map(format_entries).unwrap_or_else(|| "—".into())
+            ));
+            lines.push(format!(
+                "最近刷新：{}",
+                stats.last_refresh_us.map(format_refresh_us).unwrap_or_else(|| "—".into())
+            ));
+            lines.push(format!("delta：{}", format_delta(stats)));
+            lines.push(format!(
+                "发布次数：{}",
+                stats.publish_count.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
+            ));
+        }
+        None => lines.push("索引统计：暂不可读".to_string()),
+    }
+    lines
+}
+
+/// 状态栏右侧的胶囊：小圆点 + 短文案，悬停显示详情。
+fn render_capsule(ui: &mut Ui, data: &CapsuleData) {
+    let level = data.qos.as_ref().and_then(|q| q.level);
+    let color = capsule_level_color(level);
+    // 右对齐布局（right_to_left）里「先加的文字在右、后加的圆点在左」，
+    // 所以先放文字再画圆点，视觉上才是「● 文案」。
+    ui.label(RichText::new(capsule_label(data)).color(color).small())
+        .on_hover_ui(|ui| {
+            for line in capsule_tooltip_lines(data) {
+                ui.label(RichText::new(line).small());
+            }
+        });
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+    response.on_hover_ui(|ui| {
+        for line in capsule_tooltip_lines(data) {
+            ui.label(RichText::new(line).small());
+        }
+    });
+}
+
+/// T4.6 三档性能预设（Prefs 里存字符串，容忍手改/旧值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfPreset {
+    /// 平衡（自动）：交给 QoS 状态机（默认值）
+    Balanced,
+    /// 省电优先 → qos::force(Eco)
+    Powersave,
+    /// 性能优先 → qos::force(Turbo)
+    Performance,
+}
+
+impl PerfPreset {
+    /// 从 Prefs.perf_preset 解析；缺省 / 未知值一律回到「平衡（自动）」。
+    fn from_pref(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("powersave" | "power_save" | "eco") => Self::Powersave,
+            Some("performance" | "perf" | "turbo") => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+
+    /// 写回 Prefs 的值（平衡 = None = 自动，保持「默认不强制」）。
+    fn as_pref(self) -> Option<&'static str> {
+        match self {
+            Self::Balanced => None,
+            Self::Powersave => Some("powersave"),
+            Self::Performance => Some("performance"),
+        }
+    }
+
+    /// 映射到 qos::force 的入参（平衡 = None = 自动）。
+    fn forced_level(self) -> Option<Level> {
+        match self {
+            Self::Balanced => None,
+            Self::Powersave => Some(Level::Eco),
+            Self::Performance => Some(Level::Turbo),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "平衡（自动）",
+            Self::Powersave => "省电优先",
+            Self::Performance => "性能优先",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Balanced => "跟随整机状态自动升降档（默认）",
+            Self::Powersave => "索引维护降到省电档：最安静、最省电，建库更慢",
+            Self::Performance => "索引维护不限速：建库/刷新最快，占用更多 CPU 与磁盘",
+        }
     }
 }
 
@@ -531,6 +889,9 @@ pub struct App {
     fuzzy_enabled: bool,
     /// 当前查询的容错模式（None = 本轮不启用；Some(pattern) = 按它算容错分数参与排序）
     fuzzy_pattern: Option<String>,
+    // —— T4.6 状态胶囊 ——
+    /// 后台读 qos.json / stats.json 的只读快照（每 2 s 一次，UI 线程零文件 I/O）
+    capsule: CapsuleReader,
 }
 
 impl App {
@@ -540,6 +901,8 @@ impl App {
         let prefs_sort_asc = prefs.sort_asc;
         let frecency_enabled = prefs.frecency_enabled;
         let fuzzy_enabled = prefs.fuzzy_enabled;
+        // T4.6：性能预设（None = 平衡/自动）在构造 App 前解析好，启动时立刻生效
+        let perf_preset = PerfPreset::from_pref(prefs.perf_preset.as_deref());
         let prefs_syntax = prefs.syntax;
         let prefs_ext = prefs.ext_filter.clone();
         let cwd = if prefs.last_path.is_empty() {
@@ -635,6 +998,13 @@ impl App {
             frecency::Store::default()
         };
 
+        // T4.6：按 prefs 恢复三档性能预设（qos::force 是进程内状态，不需要跨进程）。
+        // 默认 None = 自动：与既有「平衡（自动）」行为完全一致。
+        qos::force(perf_preset.forced_level());
+        // 状态胶囊的数据源是写者进程落盘的 qos.json / stats.json：独立线程每 2 s 读一次，
+        // UI 线程只取 Arc 快照（零文件 I/O、读取失败静默降级）。
+        let capsule = CapsuleReader::spawn(capsule_state_dir());
+
         Self {
             pattern: String::new(),
             search_path: cwd,
@@ -701,6 +1071,7 @@ impl App {
             frecency_save_at: None,
             fuzzy_enabled,
             fuzzy_pattern: None,
+            capsule,
         }
         .with_active_preset()
     }
@@ -2421,6 +2792,10 @@ impl App {
                     if let Some(ref hk) = self.hotkey {
                         ui.label(RichText::new(format!("热键: {}", hk.label)).color(Color32::DARK_GRAY).small());
                     }
+                    // T4.6：状态胶囊（圆点 + 通俗档位/条目数；悬停看原因与索引刷新指标）。
+                    // 数据来自后台读线程的快照，这一行不碰磁盘。
+                    let capsule_data = self.capsule.snapshot();
+                    render_capsule(ui, &capsule_data);
                 });
             });
         });
@@ -3044,6 +3419,11 @@ impl App {
         egui::Window::new("⚙ 系统集成")
             .open(&mut settings_open)
             .show(ctx, |ui| {
+                // T4.6：设置项变多后整页高度超过 600 px 的面板，不滚动的话最底部的
+                // 「性能模式」会被裁掉、用户点不到；统一放进竖向滚动区。
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 100.0).max(240.0))
+                    .show(ui, |ui| {
                 ui.label(RichText::new(
                     "把系统底栏（任务栏）搜索替换为 Rust Seek：热键随时呼出，窗口停靠在任务栏上方。")
                     .weak());
@@ -3266,10 +3646,59 @@ impl App {
                         .small(),
                 );
 
+                ui.separator();
+                // T4.6：三档性能预设（省电优先 / 平衡（自动） / 性能优先）
+                ui.label(RichText::new("性能模式").strong().small());
+                let current = PerfPreset::from_pref(self.prefs.perf_preset.as_deref());
+                let mut selected = current;
+                ui.horizontal(|ui| {
+                    for preset in [
+                        PerfPreset::Powersave,
+                        PerfPreset::Balanced,
+                        PerfPreset::Performance,
+                    ] {
+                        if ui
+                            .selectable_label(selected == preset, preset.label())
+                            .on_hover_text(preset.hint())
+                            .clicked()
+                        {
+                            selected = preset;
+                        }
+                    }
+                });
+                if selected != current {
+                    // 只改进程内档位；持久化后重启时 App::new 会再调一次 qos::force。
+                    self.prefs.perf_preset = selected.as_pref().map(str::to_string);
+                    qos::force(selected.forced_level());
+                    self.save_prefs();
+                    self.status = format!(
+                        "已切换性能模式：{}（当前生效：{}）",
+                        selected.label(),
+                        capsule_level_text(Some(qos::level()))
+                    );
+                }
+                let live_level = qos::level();
+                ui.label(
+                    RichText::new(format!(
+                        "当前生效档位：{}（{}）{}",
+                        capsule_level_text(Some(live_level)),
+                        live_level.as_str(),
+                        if current == PerfPreset::Balanced { " · 自动" } else { " · 手动锁定" }
+                    ))
+                    .weak()
+                    .small(),
+                );
+                ui.label(
+                    RichText::new("只影响后台建库/刷新节奏（线程数、限速、维护间隔），不改变搜索与排序语义；选择重启后保持。")
+                        .weak()
+                        .small(),
+                );
+
                 ui.add_space(4.0);
                 ui.label(RichText::new(
                     "关闭窗口 = 隐藏到托盘；完全退出请用托盘图标右键 → 退出。")
                     .weak().small());
+                    });
             });
         self.show_settings = settings_open;
     }
@@ -3714,3 +4143,188 @@ fn push_history(history: &mut Vec<String>, value: String) {
     history.insert(0, value);
     history.truncate(MAX_HISTORY);
 }
+
+/// T4.6 状态胶囊 + 三档性能预设的单测。
+///
+/// 全部不驱动窗口、不读真实用户状态目录：解析函数直接喂字节，读目录的用例只用
+/// 进程级临时目录（文件名带 PID），覆盖任务卡要求的四档文案、qos/stats 解析容错、
+/// 预设 → 档位映射、prefs 往返。
+#[cfg(test)]
+mod capsule_preset_tests {
+    use super::*;
+    use crate::telemetry::Level;
+
+    /// 与 qos::snapshot_json 同形的合法 qos.json（一条切换记录）。
+    fn qos_bytes(level: &str, reason: &str) -> Vec<u8> {
+        format!(
+            concat!(
+                "{{\"level\":\"{}\",\"cpu_pct\":3.0,\"mem_avail_pct\":52.0,",
+                "\"on_ac_power\":true,\"battery_pct\":null,\"idle_secs\":120,",
+                "\"fullscreen\":false,\"quns_state\":null,\"sampled_unix\":1730000000,",
+                "\"switches\":[{{\"unix\":1,\"mono_ms\":2,\"from\":\"balanced\",",
+                "\"to\":\"{}\",\"reason\":\"{}\",\"cpu_pct\":3.0,",
+                "\"mem_avail_pct\":52.0,\"idle_secs\":120,\"fullscreen\":false,",
+                "\"quns_state\":null}}]}}"
+            ),
+            level, level, reason
+        )
+        .into_bytes()
+    }
+
+    /// 与 index::IndexStats::to_json 同形的合法 stats.json。
+    fn stats_bytes() -> Vec<u8> {
+        br#"{"entries":2920000,"dirs":180000,"cache_bytes":450000000,"built_unix":1730000000,"mode":"writer","delta_len":0,"tombstone_len":0,"last_refresh_us":12345,"last_query_us":900,"last_scanned":42,"full_scans":3,"publish_count":7,"publish_bytes":123456789,"load_ms":880,"delta_segments":4,"delta_bytes":1048576,"delta_degraded":false,"compactions":1}"#
+            .to_vec()
+    }
+
+    fn capsule_with(level: &str, reason: &str) -> CapsuleData {
+        CapsuleData {
+            qos: parse_qos_view(&qos_bytes(level, reason)),
+            stats: parse_stats_view(&stats_bytes()),
+        }
+    }
+
+    // --- 胶囊文案映射 ---
+
+    #[test]
+    fn capsule_label_maps_all_four_levels() {
+        assert_eq!(capsule_label(&capsule_with("turbo", "eager_upgrade_5s")), "292 万文件 · 空闲加速中");
+        assert_eq!(capsule_label(&capsule_with("balanced", "force")), "292 万文件 · 常规运行");
+        assert_eq!(capsule_label(&capsule_with("eco", "conservative_immediate")), "292 万文件 · 省电模式");
+        assert_eq!(capsule_label(&capsule_with("freeze", "freeze_enter")), "292 万文件 · 已让出资源");
+    }
+
+    #[test]
+    fn capsule_label_falls_back_to_ready_without_qos_json() {
+        let only_stats = CapsuleData {
+            qos: None,
+            stats: parse_stats_view(&stats_bytes()),
+        };
+        assert_eq!(capsule_label(&only_stats), "索引就绪");
+        assert_eq!(capsule_label(&CapsuleData::default()), "索引就绪");
+        // qos.json 存在但 level 不合法：同样降级，不显示错误
+        let bad_level = CapsuleData {
+            qos: parse_qos_view(br#"{"level":"warp-speed"}"#),
+            stats: None,
+        };
+        assert_eq!(capsule_label(&bad_level), "索引就绪");
+    }
+
+    // --- qos.json / stats.json 解析容错 ---
+
+    #[test]
+    fn qos_view_tolerates_missing_half_and_invalid_json() {
+        assert!(parse_qos_view(b"").is_none(), "空文件");
+        assert!(parse_qos_view(br#"{"level":"eco""#).is_none(), "半截 JSON");
+        assert!(parse_qos_view(b"not json").is_none(), "非法 JSON");
+        assert!(parse_qos_view(b"[1,2,3]").is_none(), "不是对象");
+        // 合法 JSON：档位与最后一条 reason 都要读到
+        let view = parse_qos_view(&qos_bytes("eco", "conservative_immediate")).expect("合法 qos.json");
+        assert_eq!(view.level, Some(Level::Eco));
+        assert_eq!(view.last_reason.as_deref(), Some("conservative_immediate"));
+        // 状态目录不存在：读不到就是空快照，不 panic 不报错
+        let missing = std::env::temp_dir().join(format!(
+            "rust-seek-capsule-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let data = read_capsule_data(&missing);
+        assert!(data.qos.is_none() && data.stats.is_none());
+    }
+
+    #[test]
+    fn stats_view_tolerates_half_and_invalid_json() {
+        assert!(parse_stats_view(b"{").is_none(), "半截 JSON");
+        assert!(parse_stats_view(b"{} trailing").is_none(), "尾部垃圾");
+        assert!(parse_stats_view(b"42").is_none(), "不是对象");
+        let view = parse_stats_view(&stats_bytes()).expect("合法 stats.json");
+        assert_eq!(view.entries, Some(2_920_000));
+        assert_eq!(view.last_refresh_us, Some(12_345));
+        assert_eq!(view.delta_segments, Some(4));
+        assert_eq!(view.delta_bytes, Some(1_048_576));
+        assert_eq!(view.publish_count, Some(7));
+    }
+
+    /// 半截文件是真实存在过的形态（进程被强杀时只剩写了一半的临时/半截 JSON），
+    /// 要求「只缺那一半」而不是整块胶囊失效。
+    #[test]
+    fn capsule_reads_half_written_state_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-capsule-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        std::fs::write(dir.join("qos.json"), qos_bytes("eco", "force")).expect("写 qos.json");
+        let full = stats_bytes();
+        std::fs::write(dir.join("stats.json"), &full[..full.len() / 2]).expect("写半截 stats.json");
+        let data = read_capsule_data(&dir);
+        assert_eq!(data.qos.as_ref().and_then(|q| q.level), Some(Level::Eco));
+        assert!(data.stats.is_none(), "半截 stats.json 必须静默降级");
+        assert_eq!(capsule_label(&data), "省电模式", "缺 stats 只少条目数，档位照常显示");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 测试辅助函数 / tooltip 文案 ---
+
+    #[test]
+    fn capsule_reason_and_format_helpers_stay_chinese() {
+        assert_eq!(capsule_reason_text(Some("force")), "手动指定档位");
+        assert_eq!(capsule_reason_text(Some("freeze_enter")), "检测到全屏/高负载，主动让出资源");
+        assert_eq!(capsule_reason_text(None), "自动（暂无切换记录）");
+        assert_eq!(format_entries(2_920_000), "292 万文件");
+        assert_eq!(format_entries(9_999), "9999 文件");
+        assert_eq!(format_bytes(1_048_576), "1.0 MB");
+        assert_eq!(format_refresh_us(12_345), "12.3 ms");
+        // tooltip 六行：档位 / 原因 / 条目 / 最近刷新 / delta / 发布次数
+        let lines = capsule_tooltip_lines(&capsule_with("eco", "freeze_exit"));
+        assert_eq!(lines.len(), 6);
+        assert!(lines[1].contains("回到前台"));
+        assert!(lines[2].contains("292 万文件"));
+    }
+
+    // --- 三档性能预设 ---
+
+    #[test]
+    fn preset_maps_to_forced_level_and_pref_value() {
+        assert_eq!(PerfPreset::from_pref(None), PerfPreset::Balanced);
+        assert_eq!(PerfPreset::from_pref(Some("balanced")), PerfPreset::Balanced);
+        assert_eq!(PerfPreset::from_pref(Some("  POWERSave ")), PerfPreset::Powersave);
+        assert_eq!(PerfPreset::from_pref(Some("eco")), PerfPreset::Powersave);
+        assert_eq!(PerfPreset::from_pref(Some("performance")), PerfPreset::Performance);
+        assert_eq!(PerfPreset::from_pref(Some("weird-value")), PerfPreset::Balanced);
+        assert_eq!(PerfPreset::Balanced.forced_level(), None);
+        assert_eq!(PerfPreset::Powersave.forced_level(), Some(Level::Eco));
+        assert_eq!(PerfPreset::Performance.forced_level(), Some(Level::Turbo));
+        assert_eq!(PerfPreset::Balanced.as_pref(), None);
+        assert_eq!(PerfPreset::Powersave.as_pref(), Some("powersave"));
+        assert_eq!(PerfPreset::Performance.as_pref(), Some("performance"));
+        // as_pref → from_pref 往返稳定
+        for preset in [PerfPreset::Balanced, PerfPreset::Powersave, PerfPreset::Performance] {
+            assert_eq!(PerfPreset::from_pref(preset.as_pref()), preset);
+        }
+    }
+
+    #[test]
+    fn prefs_roundtrip_keeps_perf_preset() {
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.perf_preset, None, "默认必须是自动（平衡）");
+        prefs.perf_preset = Some("powersave".to_string());
+        let text = serde_json::to_string(&prefs).expect("序列化 prefs");
+        assert!(text.contains("\"perf_preset\":\"powersave\""));
+        let back: Prefs = serde_json::from_str(&text).expect("反序列化 prefs");
+        assert_eq!(back.perf_preset.as_deref(), Some("powersave"));
+        assert_eq!(PerfPreset::from_pref(back.perf_preset.as_deref()), PerfPreset::Powersave);
+        // 旧版 prefs（没有 perf_preset 字段）必须落到默认 None = 自动
+        let legacy: Prefs = serde_json::from_str(
+            r#"{"path_history":[],"pattern_history":[],"last_path":""}"#,
+        )
+        .expect("旧 prefs 兼容");
+        assert_eq!(legacy.perf_preset, None);
+    }
+}
+
