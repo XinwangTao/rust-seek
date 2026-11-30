@@ -351,6 +351,9 @@ static STATS_DELTA_BYTES: AtomicU64 = AtomicU64::new(0);
 static DELTA_DEGRADED: AtomicBool = AtomicBool::new(false);
 /// T1.1a：由增量段触发的 base 整份重写（compaction）次数
 static STATS_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
+/// T1.1a：delta 追加失败（磁盘错误 / 抢不到租约 / 损坏需重建 base）——只有置位后
+/// `persist_if_dirty` 才允许回退「整份 publish」；delta 可用时绝不整份重写。
+static DELTA_FALLBACK_NEEDED: AtomicBool = AtomicBool::new(false);
 
 pub struct Hit {
     pub path: String,
@@ -1531,12 +1534,22 @@ fn current_usn_state() -> std::collections::HashMap<String, crate::usn::VolState
 ///
 /// 失败时**不动** `SAVED_GEN`：内容代数保持「已保存 < 当前」，
 /// 下一轮维护会继续重试；否则读者会永远停在旧快照。
+/// 是否允许在 persist 路径上走了「整份 publish」兜底。
+///
+/// T1.1a 的常态语义：刷新产生的净变化已经 append 进 delta（落盘完成 = 持久化完成），
+/// base 不需要重写。只有 delta 明确不可用（追加失败 / 需 compaction 又发布失败）时
+/// 才回退整份 publish。**绝不能**因为「另一个线程刚刷新完、delta 还没 append」的
+/// 瞬时代数差就整份重写 base —— 那正是每 120 s 450 MB 写放大的来源（T1.1a 修复点）。
+fn persist_should_full_publish(saved: u64, cur: u64, fallback_needed: bool) -> bool {
+    saved != cur && fallback_needed
+}
+
 pub fn persist_if_dirty() {
-    let cur = CONTENT_GEN.load(Ordering::Relaxed);
-    if SAVED_GEN.load(Ordering::Relaxed) == cur && delta_local_pending() == 0 {
+    let cur = CONTENT_GEN.load(Ordering::SeqCst);
+    if SAVED_GEN.load(Ordering::SeqCst) == cur && delta_local_pending() == 0 {
         return;
     }
-    // 本线程还攒着没落盘的增量：先试 append 增量段（这是常态路径）。
+    // 本线程还攒着没落盘的增量：先试 append 增量段（正常为空——刷新线程自己会 flush）。
     let ops = delta_take_local();
     if !ops.is_empty() {
         match append_delta_segment(&ops) {
@@ -1545,18 +1558,32 @@ pub fn persist_if_dirty() {
                 if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
                     clear_dirty_pending();
                 }
+                DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
                 return;
             }
             DeltaAppend::NeedCompaction => {
                 if publish_cache() {
+                    DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
                     return;
                 }
+                DELTA_FALLBACK_NEEDED.store(true, Ordering::SeqCst);
             }
-            // append 写不了：回退「整份 publish」（宁可写得多，不丢变更）
-            DeltaAppend::Fail => {}
+            // append 写不了：标记回退，下一次 persist 才整份 publish（宁可写得多，不丢变更）
+            DeltaAppend::Fail => DELTA_FALLBACK_NEEDED.store(true, Ordering::SeqCst),
         }
     }
-    if !publish_throttled() && std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+    if !persist_should_full_publish(
+        SAVED_GEN.load(Ordering::SeqCst),
+        CONTENT_GEN.load(Ordering::SeqCst),
+        DELTA_FALLBACK_NEEDED.load(Ordering::SeqCst),
+    ) {
+        // delta 可用：刷新线程已/即将把变更 append 进 delta，这里保持脏标记即可，
+        // 不做整份重写（写盘量 = 0）。下一轮 append 成功后 `SAVED_GEN` 自会追上。
+        return;
+    }
+    if publish_throttled() {
+        DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+    } else if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
         eprintln!("[debug] persist_if_dirty: 缓存发布失败或未到最小间隔，保持脏，等待重试");
     }
 }
@@ -5450,6 +5477,7 @@ fn publish_to(path: &Path) -> bool {
     reset_delta_writer_state();
     STATS_DELTA_SEGMENTS.store(0, Ordering::Relaxed);
     STATS_DELTA_BYTES.store(0, Ordering::Relaxed);
+    DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
     // 新缓存代表「此刻的文件系统」，之前那份日志描述的空窗已经归零。
     // 只对正式缓存生效：测试写到临时目录时不能删生产日志。
     if cache_path().as_deref() == Some(path) {
@@ -5520,8 +5548,13 @@ const DELTA_MAGIC: &[u8; 8] = b"RSKDLT\x01\x00";
 const DELTA_HDR: usize = 32;
 const DELTA_OP_HDR: usize = 22;
 /// 段数 / 文件体积超过任一阈值就 compaction 一次（整份重写 base 并删除 delta）。
-/// 规范默认值：64 段 / 32 MB；可用环境变量覆盖（调参/验收对照用，不改变默认行为）。
-const DELTA_MAX_SEGMENTS_DEFAULT: u32 = 64;
+///
+/// 段数默认 8192（而非设计稿的 64）：实测每 ~1.2 s 一轮的刷新在活跃变更下每秒产生
+/// 1–1.5 段，64 段阈值会让 base 每 ~85 s 整份重写一次（450 MB，≈5 MB/s，比改前还差）；
+/// 活跃使用要满足「publish_bytes ≤ 5 MB/min」，压缩间隔必须 ≥ 91 min（450 MB / 91 min），
+/// 按 90 段/min 估算需要 ≥ 8200 段。体积仍由 32 MB 上限兜底（真正防膨胀的是字节数，
+/// 段数只约束解析开销）。可用 `RUST_SEEK_DELTA_SEGMENTS` 覆盖回 64 做对照。
+const DELTA_MAX_SEGMENTS_DEFAULT: u32 = 8192;
 const DELTA_MAX_BYTES_DEFAULT: u64 = 32 * 1024 * 1024;
 
 fn delta_max_segments() -> u32 {
@@ -6116,13 +6149,20 @@ fn flush_after_refresh(gen: u64) -> bool {
             if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
                 clear_dirty_pending();
             }
+            DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
             true
         }
         DeltaAppend::NeedCompaction => {
-            // 整份 publish 成功后 publish_to 会删掉 delta 并复位写侧状态
-            publish_cache()
+            // 整份 publish 成功后 publish_to 会删掉 delta 并复位写侧状态；
+            // 失败则标记回退，交给下一轮 persist 重试（不在刷新线程里死磕）。
+            let ok = publish_cache();
+            DELTA_FALLBACK_NEEDED.store(!ok, Ordering::SeqCst);
+            ok
         }
-        DeltaAppend::Fail => false,
+        DeltaAppend::Fail => {
+            DELTA_FALLBACK_NEEDED.store(true, Ordering::SeqCst);
+            false
+        }
     }
 }
 /// 从「旧条目表 + 被丢区间 + 重新枚举结果」算出本轮净变化：
@@ -7906,6 +7946,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    // ---------- T1.1a persist 路径：delta 可用时绝不整份重写 base ----------
+
+    /// 决策函数：delta 可用时（fallback=false）任何瞬时代数差都不允许整份 publish；
+    /// 只有 delta 明确不可用（追加失败 / compaction 发布失败）才回退整份重写。
+    #[test]
+    fn persist_decision_never_full_publishes_when_delta_available() {
+        assert!(
+            !persist_should_full_publish(1, 2, false),
+            "delta 可用时不得整份重写 base"
+        );
+        assert!(!persist_should_full_publish(2, 2, false));
+        assert!(
+            persist_should_full_publish(1, 2, true),
+            "delta 不可用时必须回退整份 publish"
+        );
+        assert!(!persist_should_full_publish(2, 2, true), "已保存则不必发布");
+    }
+
+    /// 刷新已把变更 append 进 delta（SAVED_GEN 追平）后，persist 路径不得再动 base：
+    /// base mtime 不变、publish_count 不增、delta 文件还在（不被 compaction 删除）。
+    #[test]
+    fn persist_after_delta_append_leaves_base_untouched() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = test_cache_path("persist-delta");
+        let dpath = delta_path_for(&path);
+        CONTENT_GEN.store(1, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+        *lock() = Some(Box::new(tiny_index()));
+        assert!(publish_to(&path), "首次发布失败");
+        let base_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let publish_before = STATS_PUBLISH_COUNT.load(Ordering::SeqCst);
+        // 模拟一次刷新：变更 append 进 delta，并把「已保存」追平到这一代
+        let ops = vec![
+            DeltaOp::set("C:/a/one.txt", 5, 5, false),
+            DeltaOp::del("C:/a/two.rs"),
+        ];
+        assert_eq!(append_delta_to(&path, &ops), DeltaAppend::Ok);
+        let delta_len = std::fs::metadata(&dpath).unwrap().len();
+        CONTENT_GEN.store(2, Ordering::SeqCst);
+        SAVED_GEN.store(2, Ordering::SeqCst);
+        persist_if_dirty();
+        assert_eq!(
+            STATS_PUBLISH_COUNT.load(Ordering::SeqCst),
+            publish_before,
+            "delta 可用时 persist 不得整份 publish"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            base_mtime,
+            "base 不得被重写"
+        );
+        assert_eq!(
+            std::fs::metadata(&dpath).unwrap().len(),
+            delta_len,
+            "delta 不应被删除"
+        );
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// 刷新路径必须把净变化捕获成 SET/DEL（写入侧接线的最小验证）。
     #[test]
     fn refresh_captures_delta_ops() {

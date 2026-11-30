@@ -3,6 +3,27 @@
 > 项目 rust-seek · 基线 HEAD 9cd3b5b · 设计 [M3-ai-native.md](./M3-ai-native.md)
 > 本文件按任务卡逐节追加；各小节只由对应实施者追加，不覆盖他人小节。
 
+## Lead 复核（2026-11-30 15:3x，release 构建 `target/lead-r3`）
+
+### 已通过
+- `cargo test --lib` **169 passed / 0 failed / 15 ignored**。
+- 硬上限：`max_output_chars=2000` → 实际 1,873 B（≤ 2000），`truncated=true`、`truncate_reason=max_output_chars`、`next_cursor` 存在。
+- 续查：用 `cursor` 续查返回 7 条（首屏 8 条 + 续查 7 条），不重不漏，仍在 2000 B 内。
+- 结构化错误：非法正则返回 `{"error":{"code":"E_BAD_PATTERN","error_code":"E_BAD_PATTERN","hint":"pattern 默认按正则解释（regex=true），解析出错位置: (","message":"invalid regex ...","suggestion":"..."}}` + `isError:true`，进程不崩、退出码 0。
+- 兼容：`output:"full"` 与旧结构逐字段一致（compact 只改编码与顺序）。
+
+### compact 节省率：**分分布实测，并非所有分布都 ≥45%**
+
+| 查询分布 | 条数 | full | compact | 节省 |
+|---|---:|---:|---:|---:|
+| `src` 下 `\.rs$`（同目录多文件） | 21 | 2,511 B | 1,184 B | **-52.8%** |
+| 项目内 `\.json$` | 8 | 1,390 B | 816 B | **-41.3%** |
+| 整机 `Cargo.toml`（100 个不同目录、每目录 1 个） | 100 | 18,981 B | 16,683 B | **-12.1%** |
+| 整机 `\.dll$` | 100 | 15,339 B | 6,555 B | **-57.3%** |
+
+结论：compact 的收益取决于「同目录复用」；**最坏情况（100 个互不相同的长目录、每目录 1 个文件）只有 12%**，因为目录路径本身无法省。
+→ 验收口径修正为「典型分布（同目录 ≥2 文件或目录有共同前缀）≥45%」，并新增后续任务 **T3.1b：目录路径前缀压缩**（把 `dirs[].path` 改为「父目录索引 + 相对名」或前缀树），把最坏情况也压到 ≥45%。
+
 ## T3.8 --install-mcp 一键接入（完成）
 
 **目标**：一条命令把 rust-seek 注册进主流 AI 客户端，且幂等、可预演、可回滚。

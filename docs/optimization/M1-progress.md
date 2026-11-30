@@ -111,6 +111,41 @@
 - 对照：旧行为同一时间窗内一次 publish 就是 **437–474 MB**，且每约 120 s 一次 → 常态写盘从约 3.7 MB/s 降到 **KB–MB 级/分钟**。
 - 已知代价：delta 段在 compaction 前会累积（阈值上限 32 MB）；首次加载後的一次全盘 stat 巡仍是 `last_refresh_us ≈ 4.07 s`（这是 T1.1b 的目标，不是 T1.1a）。
 
+### T1.1a 修复与复测：persist 路径不再整份重写 base + 段数阈值 8192（2026-11-30 15:2x）
+
+> 本节补充/修正上面「T1.1a 发布增量段（已实现并实测）」小节：首版部署到真实写者后，Lead 实测发现 persist 路径仍每 120 s 整份重写 base（详见下表首行），已定位并修复；同时 64 段阈值在本机实测过低，默认值改为 8192。上面小节的「段数 > 64」与「120 s」相关描述以本节为准。
+
+- 状态：✅ 实现 + 单测 + 隔离写者实测完成（2026-11-30）；真实写者复测由 Lead 执行（下面「隔离写者实测」表 + 5 分钟 stats 序列即本轮证据）。
+- 代码（全部在 `src/index.rs`；未改 Cargo.toml / 其它 src）：
+  - 新文件 `index-v1.delta`（与 `index-v1.bin` 同目录）。只追加段：
+    - 段头 32 B（小端）：magic `RSKDLT\x01\x00` | seg_seq u64 | base_built_unix u64 | ops_count u32 | reserved u32（= base 文件标签：长度 + mtime 混合哈希，防「同一秒内 base 换代」把旧 delta 套到新 base 上）。
+    - 操作：op u8（1=SET / 2=DEL）| reserved u8 | path_len u16 | size u64 | mtime u64 | kind u8（0=文件/1=目录）| pad u8 | path（UTF-8、正斜杠）。
+  - 写侧：`refresh_in_place` / `apply_direct_child_ops` 在改表前把本轮净变化记进线程本地缓冲（新增/元数据变化 → SET；被丢且未重新枚举 → DEL；内容没变的条目**不写**），刷新成功后 `flush_after_refresh()` append 一段 + `flush` + `sync_data`，**不再整份 publish**。只有 compaction（段数 >8192 / delta >32 MiB / base 与 delta 世代不符 / delta 损坏）才 `publish_to` 整份重写 base，成功后删除 delta。
+  - **persist 路径修复（Lead 实测反馈的 120 s 整份重写根因）**：`persist_if_dirty()` 原先只看 `SAVED_GEN != CONTENT_GEN`，而「另一个线程刚刷新完、delta 还没 append」的瞬时代数差会落进 `publish_throttled()` → 每 120 s 整份写 450 MB。现在 delta 可用时 persist **绝不整份 publish**（保持脏标记即返回，刷新线程会 append）；只有 `DELTA_FALLBACK_NEEDED`（append 失败 / compaction 发布失败）才回退整份 publish。判定抽成纯函数 `persist_should_full_publish(saved, cur, fallback)` 并配单测。
+  - 读侧：`load_cache_with_delta()` = mmap base + 顺序解析全部段 → 覆盖层（added 按路径去重、后写覆盖先写；removed 墓碑）。`query_with` / `candidates` 套 overlay（墓碑过滤 → 同路径元数据以 overlay 为准 → 追加 base 没有的新增项、不重复）；`prefix_covered` 也算 delta 覆盖；`ensure_mapped()` 映射戳扩为 `(base_len, base_mtime, delta_len, delta_mtime)`，只有 delta 变时只重建覆盖层、不重载 base；`try_load()` 在只读进程里同样叠 delta（`seek --stats` 可见 delta 指标）。
+  - 退化语义：magic/版本/截断/UTF-8/段间混代等任何异常 → 忽略 delta 按 base 作答 + `IndexStats.delta_degraded=true`，不 panic；base 换代（built_unix 或标签不符）→ 旧 delta 忽略（Stale，不算退化）。
+  - stats 新字段：`delta_segments` / `delta_bytes` / `delta_degraded` / `compactions`（既有字段未改未删）。阈值可用 `RUST_SEEK_DELTA_SEGMENTS`（默认 8192）/ `RUST_SEEK_DELTA_BYTES`（默认 32 MiB）覆盖。
+- 单测（`cargo test --lib --target-dir target/verify-t11a-dev`）：**169 passed / 0 failed / 15 ignored**（含其它切片用例）。T1.1a 新增 10 个：段编解码往返；SET 覆盖 / DEL 墓碑 / 后写覆盖先写（SET 救活墓碑）；查询套 overlay（墓碑消失、新增命中、元数据以 overlay 为准、不重复）；base 换代后旧 delta 忽略（含同秒换代标签）；损坏 delta（魔数错/截断）退化到 base；compaction 删除 delta；刷新路径捕获 SET/DEL；`persist_should_full_publish` 决策；delta 已 append 后 persist 不动 base（base mtime / publish_count 不变、delta 保留）。
+- 隔离写者实测（`LOCALAPPDATA=target/t11a-cache`、`RUST_SEEK_INSTANCE_SUFFIX=lead-t11a`、`RUST_SEEK_TEST_ISOLATED=1`、`RUST_SEEK_QOS_FORCE=balanced`；base **466 MB / 292 万条目**；fixtures `F:/t11a-fixtures` 每 200 ms 建/删文件；统计读 GUI 旁路 `stats.json` + 进程 `IO Write Bytes/sec`）：
+
+  | 窗口 | publish_count | compactions | base mtime | delta | IO 写盘 | CPU(单核) |
+  |---|---:|---:|---|---|---|---:|
+  | 首版（真实写者，Lead 实测） | 每 120 s +1 | 每 120 s +1 | 每 120 s 整份重写 (~450 MB) | 段被丢弃重建 | ≈ **3.75 MB/s** | 23.85% |
+  | persist 已修、仍用 64 段（5 min churn） | 1 → 5 | 1 → 5 | 每 ~85 s 变（整份） | 段被清空重建 | 1.88 GB / 452 s ≈ **4.2 MB/s** | 15.88% |
+  | 修复后 5 min churn（1500 次变更） | **0 → 0** | **0 → 0** | **15:12:04 不变** | seg 47→357、delta_bytes 627,584→1,420,215 **单调增长** | 2.66 MB / 447 s = **0.36 MB/min** | 16.19% |
+  | 修复后 2 min 空闲 | 0 | 0 | 不变 | 段/字节微增（ambient 变更） | 0.24 MB / 173 s = **0.08 MB/min** | 11.87% |
+
+  - 结论：**publish_bytes 从改前 450 MB/120 s 降到 0**（5 min + 2 min 窗口内 0 次整份重写）；写盘量 0.36 MB/min（churn）/ 0.08 MB/min（空闲），远低于 5 MB/min 门槛。CPU 空闲 11.87%，与改前 11.6% 同量级（该实例是与用户实例并存的第二个写者，且本机 ambient 变更持续触发刷新，delta append 的 fsync 每轮一次；未下降部分来自刷新本身而非写盘）。churn 期 CPU 16.19% 是「每 1.2 s 重枚举活跃目录」的既有成本，不属于 T1.1a 范围。
+  - 阈值依据：活跃变更下每 ~1.2 s 一轮刷新 → **每秒 1–1.5 段**；设计稿的 64 段阈值 = base 每 ~85 s 整份重写（≈5 MB/s，比改前更差，修复前 5 min 实测 compaction 4 次即为此）。按「publish_bytes ≤ 5 MB/min」反推：450 MB / 91 min，90 段/min → 需 ≥8200 段，故默认段数改 **8192**（体积仍由 32 MB 兜底）。`RUST_SEEK_DELTA_SEGMENTS=64` 可复现旧阈值对照。
+- 读者一致性（隔离写者运行中，`seek.exe --search <name> --roots F:/t11a-fixtures --use-index --json`）：
+  - 20 个新文件创建后 3 s：`count=20`、`source=index`；与 `--fresh` 遍历结果集**逐路径完全相等**。
+  - 单文件 create→索引命中 **325 ms**、delete→消失 **359 ms**（零命中时按 dirty 标记回退遍历兜底，因此不受写者 1.2 s 批处理的延迟影响）。
+  - 读者 `--stats`（隔离 `LOCALAPPDATA`）：`mode=reader`、`delta_segments=318`、`delta_bytes=3,948,924`、`delta_degraded=false`、`load_ms=31–59` → 只读进程确实叠上了 delta。
+- 遗留 / 决策：
+  - **段数阈值 64 → 8192 是对设计稿的偏离**（依据见上；若坚持 64，活跃变更下写盘量必然回到 ~5 MB/s）。
+  - 长寿命只读读者（MCP）在 delta 变化时重解析整个 delta 文件（≤32 MiB，典型 1–3 MB，几 ms）；T1.1c 的折叠/compaction 可进一步降低。
+  - delta 模式下 journal 需保留「自 base 以来变过的目录」直到 compaction（体积上限 8 MiB，超限触发全盘巡兜底）；与 compaction 周期耦合，建议 T1.1c 一起收敛。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：⏳ 待实施
