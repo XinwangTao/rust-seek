@@ -325,8 +325,41 @@ pub fn local_drives_detailed() -> Vec<(String, &'static str)> {
 
 // ---------- 单实例保活 ----------
 
-const SHOW_EVENT: &str = "Local\\RustSeek.ShowEvent";
-const MUTEX: &str = "Local\\RustSeek.SingleInstance";
+/// 内核对象基名。验收/联调时用 `RUST_SEEK_INSTANCE_SUFFIX` 起第二个隔离实例：
+/// 互斥体与「呼出」事件都追加后缀，既能看到已部署实例的完整行为，
+/// 又不会把用户正在用的那个窗口呼出来。
+const SHOW_EVENT_BASE: &str = "Local\\RustSeek.ShowEvent";
+const MUTEX_BASE: &str = "Local\\RustSeek.SingleInstance";
+
+/// 实例名后缀（含分隔点）；未设置环境变量时为空串。
+fn instance_suffix() -> String {
+    std::env::var("RUST_SEEK_INSTANCE_SUFFIX").unwrap_or_default()
+}
+
+/// 把「基名 + 后缀」拼成内核对象名；后缀为空时保持库里既有的名字。
+fn with_suffix(base: &str, suffix: &str) -> String {
+    let s = suffix.trim();
+    if s.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}.{s}")
+    }
+}
+
+fn show_event_name() -> String {
+    with_suffix(SHOW_EVENT_BASE, &instance_suffix())
+}
+
+fn mutex_name() -> String {
+    with_suffix(MUTEX_BASE, &instance_suffix())
+}
+
+/// 隔离测试模式（`RUST_SEEK_TEST_ISOLATED=1`）：不注册全局热键、不起托盘图标、
+/// 不起剪切板监听——只用于验收测试，避免抢用户热键、多一个托盘图标、
+/// 或往真实剪贴板历史里写重复条目。正常启动（无该变量）行为完全不变。
+pub fn test_isolated() -> bool {
+    std::env::var_os("RUST_SEEK_TEST_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
 
 /// 主实例持有的互斥体句柄；更新替换前要主动关掉，新进程才能立刻接手。
 static MUTEX_HANDLE: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
@@ -335,10 +368,10 @@ static MUTEX_HANDLE: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
 /// 已有实例在运行时通知其呼出窗口并返回 true；否则创建互斥体并返回 false（成为主实例）。
 pub fn notify_existing_or_claim() -> bool {
     unsafe {
-        let name = wide(MUTEX);
+        let name = wide(&mutex_name());
         let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
         if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let ev = wide(SHOW_EVENT);
+            let ev = wide(&show_event_name());
             let eh = OpenEventW(EVENT_MODIFY_STATE, 0, ev.as_ptr());
             if !eh.is_null() {
                 SetEvent(eh);
@@ -370,7 +403,7 @@ pub fn release_single_instance() {
 /// 避免误触发 pending_show 清空用户正在输入的查询。
 pub fn spawn_show_watcher(bridge: Arc<Bridge>) {
     thread::spawn(move || unsafe {
-        let ev = wide(SHOW_EVENT);
+        let ev = wide(&show_event_name());
         let h = CreateEventW(std::ptr::null_mut(), 0, 0, ev.as_ptr());
         if h.is_null() {
             return;
@@ -881,6 +914,32 @@ pub fn restart_explorer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_names_keep_default_without_suffix() {
+        // 正常启动：内核对象名必须与 v5.14 完全一致（否则旧实例认不出来、会起两份）
+        assert_eq!(with_suffix(MUTEX_BASE, ""), "Local\\RustSeek.SingleInstance");
+        assert_eq!(with_suffix(SHOW_EVENT_BASE, ""), "Local\\RustSeek.ShowEvent");
+        assert_eq!(with_suffix(MUTEX_BASE, "  "), "Local\\RustSeek.SingleInstance");
+    }
+
+    #[test]
+    fn instance_names_append_suffix() {
+        // 隔离实例：后缀追加在基名后，互斥体/事件名都换名，绝不碰用户实例
+        assert_eq!(
+            with_suffix(MUTEX_BASE, "lead-t41"),
+            "Local\\RustSeek.SingleInstance.lead-t41"
+        );
+        assert_eq!(
+            with_suffix(SHOW_EVENT_BASE, "lead-t41"),
+            "Local\\RustSeek.ShowEvent.lead-t41"
+        );
+        // 首尾空白按无后缀处理，避免环境变量里手滑多一个空格就变成另一个实例
+        assert_eq!(
+            with_suffix(MUTEX_BASE, " lead-t41 "),
+            "Local\\RustSeek.SingleInstance.lead-t41"
+        );
+    }
 
     fn decode(raw: &[u8]) -> String {
         // schtasks /XML 在中文系统上是 UTF-16LE（含 BOM），英文系统是 ANSI

@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// 帧计时（M4/T4.1 验收基础设施）。用 `#[path]` 声明是因为 lib.rs 不在本切片的
+// 可写范围：`src/perf.rs` 作为 app 模块的子模块挂载，验收构建与单测同样可见。
+#[path = "perf.rs"]
+pub mod perf;
+
 enum SearchMsg {
     Result(SearchResult),
     /// 中途状态提示（如「索引零命中，正在深度扫描」）
@@ -391,6 +396,8 @@ pub struct App {
     view: PanelView,
     /// 剪切板历史面板状态
     clip: ClipUi,
+    /// 帧计时（默认关闭；RUST_SEEK_FRAME_LOG 时才记录）
+    perf: perf::FrameStats,
 }
 
 impl App {
@@ -418,32 +425,53 @@ impl App {
         // F 不写进 prefs，每次启动按当前模式回到该模式的默认值。
         let start_mode = prefs.last_mode.unwrap_or(SearchMode::Filename);
 
+        // 隔离测试模式（RUST_SEEK_TEST_ISOLATED=1）：不注册全局热键、不起托盘图标、
+        // 不起剪切板监听，只用于验收；正常启动（无该变量）行为完全不变。
+        let isolated = integration::test_isolated();
         // 与热键/托盘/唤出线程共享的桥
         let clip_paused = Arc::new(AtomicBool::new(false));
         let bridge = Arc::new(integration::Bridge::new(clip_paused.clone()));
         bridge.panel.store(prefs.dock_bottom, Ordering::Relaxed);
         // 全局热键（呼出/隐藏）
-        let (hotkey, hotkey_error) = match integration::setup_hotkey(prefs.hotkey_preset, bridge.clone()) {
-            Ok(h) => (Some(h), None),
-            Err(e) => (None, Some(e)),
+        let (hotkey, hotkey_error) = if isolated {
+            // 隔离实例不抢用户正在用的热键（Alt+Space / Win+S）
+            (None, None)
+        } else {
+            match integration::setup_hotkey(prefs.hotkey_preset, bridge.clone()) {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(e)),
+            }
         };
         // 托盘常驻
         let hotkey_label = hotkey.as_ref().map(|h| h.label).unwrap_or("Rust Seek");
         let clip_label = hotkey.as_ref().and_then(|h| h.clip_label);
-        let tray = integration::setup_tray(hotkey_label, clip_label, bridge.clone()).ok();
+        let tray = if isolated {
+            // 隔离实例不起第二个托盘图标
+            None
+        } else {
+            integration::setup_tray(hotkey_label, clip_label, bridge.clone()).ok()
+        };
         // 其他实例唤出事件
         integration::spawn_show_watcher(bridge.clone());
 
-        // 剪切板历史：监听线程 + 持久化存储（目录不可用时降级为临时目录，功能仍在）
-        let (clip_store, clip_rx) = match clipboard::default_dir() {
-            Some(dir) => {
-                let listener = clipboard::spawn(dir, clip_paused.clone());
-                (listener.store, listener.rx)
-            }
-            None => {
-                let tmp = std::env::temp_dir().join("rust-seek-clipboard");
-                let (_tx, rx) = mpsc::channel();
-                (Arc::new(Mutex::new(clipboard::Store::open(tmp))), rx)
+        // 剪切板历史：监听线程 + 持久化存储（目录不可用时降级为临时目录，功能仍在）。
+        // 隔离测试模式不监听剪切板：否则测试期间的复制会写进真实历史。
+        let (clip_store, clip_rx) = if isolated {
+            let tmp = std::env::temp_dir()
+                .join(format!("rust-seek-clipboard-test-{}", std::process::id()));
+            let (_tx, rx) = mpsc::channel();
+            (Arc::new(Mutex::new(clipboard::Store::open(tmp))), rx)
+        } else {
+            match clipboard::default_dir() {
+                Some(dir) => {
+                    let listener = clipboard::spawn(dir, clip_paused.clone());
+                    (listener.store, listener.rx)
+                }
+                None => {
+                    let tmp = std::env::temp_dir().join("rust-seek-clipboard");
+                    let (_tx, rx) = mpsc::channel();
+                    (Arc::new(Mutex::new(clipboard::Store::open(tmp))), rx)
+                }
             }
         };
         let mut clip = ClipUi {
@@ -517,6 +545,7 @@ impl App {
             explorer_confirm: false,
             view: PanelView::Search,
             clip,
+            perf: perf::FrameStats::from_env(),
         }
         .with_active_preset()
     }
@@ -719,6 +748,46 @@ impl App {
             }
         }
         true
+    }
+
+    /// 估算一条结果的行高（虚拟化布局用）。
+    ///
+    /// 文件名模式行高固定；文本模式 = 文件头 + 展开的匹配行（含上下文行）+ 分隔。
+    /// 只需「接近真实高度」：可见区间内的行按真实高度顺序布局，误差只影响滚轮跳转的
+    /// 落点（尾部的 `add_space` 会把内容总高补回精确值，不会出现空白或错位）。
+    fn result_row_height(&self, r: &SearchResult) -> f32 {
+        const ROW_H: f32 = 22.0; // 文件头：图标 + 文件名 + 大小/时间
+        const LINE_H: f32 = 16.0; // 等宽 14px 文本行
+        const SEP_H: f32 = 8.0; // 行间分隔
+        if self.mode != SearchMode::Text {
+            return ROW_H;
+        }
+        let collapsed = self.collapsed.contains(&r.path);
+        let expanded = self.expanded.contains(&r.path);
+        let shown = if collapsed {
+            0
+        } else if expanded {
+            r.matches.len()
+        } else {
+            r.matches.len().min(COLLAPSE_THRESHOLD)
+        };
+        let mut h = ROW_H + SEP_H;
+        if !collapsed {
+            for m in r.matches.iter().take(shown) {
+                if m.context_before.is_some() {
+                    h += LINE_H;
+                }
+                h += LINE_H;
+                if m.context_after.is_some() {
+                    h += LINE_H;
+                }
+                h += 2.0;
+            }
+            if !expanded && r.matches.len() > COLLAPSE_THRESHOLD {
+                h += 20.0; // 「显示另外 N 处匹配」按钮
+            }
+        }
+        h
     }
 
     fn sync_tray_checks(&mut self) {
@@ -1456,22 +1525,30 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 面板样式：首帧应用 + 每 2 秒校正（winit/系统可能重设样式）
+        // 帧计时：默认关闭（未设 RUST_SEEK_FRAME_LOG 时 begin 返回 None，正常启动零额外行为）
+        let frame_start = self.perf.begin_frame();
+        let hidden = self.prepare_frame(ctx);
+        if hidden {
+            // 隐藏态抑制：不请求重绘、不布局结果列表，从根上停掉「隐藏窗口仍跑帧」的自旋。
+            // 外部唤出（热键/托盘/其他实例）由 integration 的 Win32 ShowWindow 直接显示窗口，
+            // 可见后 winit 恢复派发帧，下一帧走正常路径消费 pending_show（现有机制不变）。
+            self.on_hidden_frame();
+        } else {
+            self.update_visible(ctx);
+        }
+        self.perf.end_frame(frame_start, hidden);
+    }
+}
+
+impl App {
+    /// 每帧公共前置：解析主窗口 HWND、`--hidden` 启动时延迟隐藏。
+    /// 返回 true 表示主窗口当前隐藏（走隐藏态抑制分支）。
+    fn prepare_frame(&mut self, ctx: &egui::Context) -> bool {
         let hwnd_now = self.bridge.hwnd.load(Ordering::Relaxed);
         if hwnd_now == 0 {
             let hwnd = integration::find_main_hwnd();
             if hwnd != 0 {
                 self.bridge.hwnd.store(hwnd, Ordering::Relaxed);
-            }
-        }
-        let need_check = self
-            .last_style_check
-            .map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
-        if need_check {
-            self.last_style_check = Some(Instant::now());
-            let hwnd = self.bridge.hwnd.load(Ordering::Relaxed);
-            if hwnd != 0 {
-                integration::ensure_panel_style(hwnd, self.prefs.dock_bottom);
             }
         }
 
@@ -1483,6 +1560,38 @@ impl eframe::App for App {
             } else {
                 self.first_frame_done = true;
                 ctx.request_repaint();
+            }
+        }
+
+        let hwnd = self.bridge.hwnd.load(Ordering::Relaxed);
+        perf::is_hidden(hwnd, integration::win_is_visible(hwnd))
+    }
+
+    /// 隐藏态抑制：只做「停止自旋」必须做的事，绝不请求重绘。
+    ///
+    /// 隐藏后没有任何人看得到结果：还在跑的搜索线程持续产出结果、下一帧的
+    /// `got` 分支又会 `request_repaint()`，隐藏窗口就会一直跑帧——这正是实测
+    /// 主线程 97.5% CPU 的自旋链路。这里复用 Esc 的取消路径把搜索停掉，
+    /// 并把失焦计时清零，避免下次显示时立刻触发自动收起。
+    fn on_hidden_frame(&mut self) {
+        if self.searching || self.rx.is_some() || self.cancel.is_some() {
+            self.cancel_search();
+        }
+        self.unfocused_since = None;
+    }
+
+    /// 可见态的一帧（原 `update` 主体）。隐藏时整段都不执行，因此下面所有
+    /// `request_repaint*` 都不会被调度。
+    fn update_visible(&mut self, ctx: &egui::Context) {
+        // 面板样式：首帧应用 + 每 2 秒校正（winit/系统可能重设样式）
+        let need_check = self
+            .last_style_check
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
+        if need_check {
+            self.last_style_check = Some(Instant::now());
+            let hwnd = self.bridge.hwnd.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                integration::ensure_panel_style(hwnd, self.prefs.dock_bottom);
             }
         }
 
@@ -2123,11 +2232,47 @@ impl eframe::App for App {
             let mut copy_selection = false;
             let mut export_selection = false;
 
-            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (idx, result) in self.results.iter().enumerate() {
-                    if !vis_flags[idx] {
-                        continue;
-                    }
+            // —— 结果列表虚拟化 ——
+            // 只对落在视口内的行调用 render_result，跳过的部分用 add_space 占位。
+            // 交互（点击打开 / Ctrl·Shift 多选 / 右键菜单 / 展开匹配）都在行内，
+            // 行为与全量渲染一致；区别只是不再为屏幕外的 2000 行建立控件。
+            let row_heights: Vec<f32> = visible
+                .iter()
+                .map(|&idx| self.result_row_height(&self.results[idx]))
+                .collect();
+            let total_height: f32 = row_heights.iter().sum();
+            let mut row_tops: Vec<f32> = Vec::with_capacity(row_heights.len() + 1);
+            {
+                let mut y = 0.0;
+                row_tops.push(y);
+                for h in &row_heights {
+                    y += *h;
+                    row_tops.push(y);
+                }
+            }
+
+            ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+                let row_count = row_heights.len();
+                ui.set_height(total_height);
+                if row_count == 0 {
+                    return;
+                }
+                // 视口内第一行（top 落在该行内）与最后一行（top 在视口下沿之上）
+                let first = row_tops
+                    .partition_point(|&top| top <= viewport.min.y)
+                    .saturating_sub(1)
+                    .min(row_count - 1);
+                let last = row_tops
+                    .partition_point(|&top| top < viewport.max.y)
+                    .saturating_sub(1)
+                    .max(first)
+                    .min(row_count - 1);
+
+                // 顶部不可见行一次性占位（不逐行 add_space，避免 O(2000) 次调用）
+                ui.add_space(row_tops[first]);
+                let start_y = ui.cursor().top();
+                for pos in first..=last {
+                    let result = &self.results[visible[pos]];
                     let is_selected = self.selected_paths.contains(result.path.as_str())
                         || self.selected_path.as_deref() == Some(result.path.as_str());
                     let is_collapsed = self.collapsed.contains(&result.path);
@@ -2150,6 +2295,9 @@ impl eframe::App for App {
                         RowAction::None => {}
                     }
                 }
+                // 尾部占位用「真实渲染高度」回算：行高估算误差不会留空白或截断内容
+                let rendered = ui.cursor().top() - start_y;
+                ui.add_space((total_height - row_tops[first] - rendered).max(0.0));
             });
 
             if let Some(p) = toggle_collapse {
