@@ -12,6 +12,7 @@
 
 use crate::fastwalk::{self, Step};
 use crate::index;
+use crate::mcp_output::{self, FileEntry, OutputMode, RenderCtx, TextEntry};
 use crate::integration;
 use crate::searcher::{
     path_is_system_root, path_is_user_library_noise, search_file, search_filename_meta_path,
@@ -90,11 +91,17 @@ fn handle_one(req: &Value, out: &mut impl Write) -> io::Result<bool> {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "rust-seek", "version": env!("CARGO_PKG_VERSION") }
+            "serverInfo": { "name": "rust-seek", "version": env!("CARGO_PKG_VERSION"), "rust_seek_schema": 2 }
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_defs() })),
-        "tools/call" => call_tool(req.get("params").unwrap_or(&Value::Null)),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_tool(&params))) {
+                Ok(result) => result,
+                Err(_) => Ok(tool_error_result(&ToolError::internal("tool handler panicked"))),
+            }
+        }
         other => Err((-32601i64, format!("unknown method: {other}"))),
     };
 
@@ -149,7 +156,10 @@ index_maybe_stale:true means the result is usable but files created/renamed afte
                     "skip_dirs": { "type": "array", "items": { "type": "string" }, "description": "Extra directory names to prune, on top of the defaults." },
                     "refresh_index": { "type": "boolean", "default": false, "description": "Rebuild the whole-drive name index (takes ~20s in the background) instead of querying it. Results for this call come from a normal walk." },
                     "use_index": { "type": "boolean", "default": false, "description": "Also serve large subdirectory roots from the name index (whole-drive roots already do). Much faster but results may lag the index by up to 4h, so newly created files can be missing." },
-                    "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; whole-drive searches take ~20-40s)." }
+                    "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; whole-drive searches take ~20-40s)." },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): hits grouped by parent directory, short tuples [name,size,mtime_unix,kind]; full: v5.14 one-object-per-file shape (compatibility escape hatch)." },
+                    "max_output_chars": { "type": "integer", "default": 12000, "description": "Hard cap on this tool text in UTF-8 bytes (default 12000, max 200000, 0 = unlimited). Truncation happens at entry boundaries; the response then carries truncated/truncate_reason/next_cursor." },
+                    "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." }
                 },
                 "required": ["pattern"]
             }
@@ -177,7 +187,10 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
                     "budget_ms": { "type": "integer", "default": 10000, "description": "Wall-clock budget for the traversal in ms (0 = unlimited). On expiry the partial result comes back with timed_out:true." },
                     "skip_dirs": { "type": "array", "items": { "type": "string" } },
                     "use_index": { "type": "boolean", "default": false, "description": "Also serve subdirectory roots from the name index (drive roots already do, when exts is given). Much faster but newly created files can be missing until the index refreshes." },
-                    "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; much slower on whole drives)." }
+                    "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; much slower on whole drives)." },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): hits grouped by parent directory, short tuples [name,size,mtime_unix,match_count,[[line,text],...]]; full: v5.14 shape." },
+                    "max_output_chars": { "type": "integer", "default": 20000, "description": "Hard cap on this tool text in UTF-8 bytes (default 20000, max 200000, 0 = unlimited). Truncation happens at entry boundaries; the response then carries truncated/truncate_reason/next_cursor." },
+                    "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." }
                 },
                 "required": ["pattern"]
             }
@@ -195,13 +208,166 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
     ])
 }
 
+// ---------- 结构化错误（T3.7 最小部分） ----------
+
+/// 工具级错误：JSON-RPC 仍是正常 result，文本内 JSON + isError:true。
+/// 字段同时给 error_code（设计文档 2.5 口径）与 code（M3 任务卡口径），
+/// 旧客户端只读 message 时也仍有足够信息。
+#[derive(Debug, Clone)]
+struct ToolError {
+    code: &'static str,
+    message: String,
+    hint: String,
+    suggestion: String,
+    retryable: bool,
+}
+
+impl ToolError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        ToolError {
+            code,
+            message: message.into(),
+            hint: String::new(),
+            suggestion: String::new(),
+            retryable: false,
+        }
+    }
+
+    fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
+    fn with_suggestion(mut self, suggestion: impl Into<String>) -> Self {
+        self.suggestion = suggestion.into();
+        self
+    }
+
+    fn missing_argument(name: &str) -> Self {
+        ToolError::new("E_MISSING_ARGUMENT", format!("missing required argument: {name}"))
+            .with_hint(format!("{name} 是必填参数"))
+            .with_suggestion(format!("在 arguments 里补上 {name}（字符串）"))
+    }
+
+    /// 非法正则：hint 指出出错位置（regex crate 的 Display 自带源码行 + 指示符）。
+    fn bad_pattern(pattern: &str, detail: &str) -> Self {
+        let pos = detail
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .find(|l| {
+                !l.starts_with("regex parse error")
+                    && !l.starts_with("error:")
+                    && !l.chars().all(|c| c == '^' || c == ' ')
+            })
+            .map(str::to_string);
+        let hint = match pos {
+            Some(p) => format!("pattern 默认按正则解释（regex=true），解析出错位置: {p}"),
+            None => "pattern 默认按正则解释（regex=true）；详情见 message".to_string(),
+        };
+        ToolError::new(
+            "E_BAD_PATTERN",
+            format!("invalid regex for pattern {pattern:?}: {detail}"),
+        )
+        .with_hint(hint)
+        .with_suggestion("传 regex:false 做字面量匹配，或 syntax:true 用 Everything 语法，或转义正则特殊字符")
+    }
+
+    fn empty_query() -> Self {
+        ToolError::new("E_EMPTY_QUERY", "empty query (syntax mode)")
+            .with_hint("syntax=true 时 pattern 解析后没有任何可匹配项")
+            .with_suggestion("给出非空 pattern，或改用 regex:true")
+    }
+
+    fn no_roots(raw: &[String]) -> Self {
+        let shown: Vec<&str> = raw.iter().take(8).map(String::as_str).collect();
+        ToolError::new(
+            "E_NO_ROOTS",
+            format!("none of the given roots exist: {}", shown.join(", ")),
+        )
+        .with_hint("roots 全部不存在或不可访问（盘已卸载 / 路径拼写错 / 权限不足）")
+        .with_suggestion("检查盘符路径；整机搜索传 roots:[\"C:/\",\"D:/\"]，或省略 roots 用工作目录")
+    }
+
+    fn cursor_expired(reason: &str) -> Self {
+        ToolError::new("E_CURSOR_EXPIRED", format!("cursor rejected: {reason}"))
+            .with_hint("cursor 是 300 s 内有效的无状态分页 token；工具名不符、指纹不符或已过期都会拒绝")
+            .with_suggestion("去掉 cursor 重新执行原查询，拿新的 next_cursor 再续查")
+    }
+
+    fn output_too_small(cap: usize, header_len: usize, min_needed: usize) -> Self {
+        ToolError::new(
+            "E_OUTPUT_TOO_SMALL",
+            format!("max_output_chars={cap} 太小：头部 {header_len} B，放下一条结果需要 {min_needed} B"),
+        )
+        .with_hint("max_output_chars 是本工具文本结果的 UTF-8 字节上限，头部（含 next_cursor）也计入")
+        .with_suggestion(format!(
+            "把 max_output_chars 提到 >= {min_needed}（默认 12000 / 20000；0 = 不限，上限 200000）"
+        ))
+    }
+
+    fn from_render(e: mcp_output::RenderError) -> Self {
+        match e {
+            mcp_output::RenderError::TooSmall {
+                cap,
+                header_len,
+                min_needed,
+            } => ToolError::output_too_small(cap, header_len, min_needed),
+        }
+    }
+
+    fn from_cursor(tool: &str, e: mcp_output::CursorError) -> Self {
+        let reason = match e {
+            mcp_output::CursorError::Malformed => "token 结构非法或已被篡改".to_string(),
+            mcp_output::CursorError::WrongTool => format!("token 属于其它工具（当前是 {tool}）"),
+            mcp_output::CursorError::Expired => "超过 300 s 有效期".to_string(),
+            mcp_output::CursorError::FingerprintMismatch => "查询参数指纹与 token 不符".to_string(),
+        };
+        let mut err = ToolError::cursor_expired(&reason);
+        err.retryable = true;
+        err
+    }
+
+    fn internal(detail: &str) -> Self {
+        ToolError::new("E_INTERNAL", format!("internal error: {detail}"))
+            .with_hint("工具处理体 panic，已被 catch_unwind 捕获，进程继续服务")
+            .with_suggestion("重试一次；若持续失败请记录参数与版本")
+    }
+
+    fn to_text(&self) -> String {
+        json!({
+            "schema_version": mcp_output::SCHEMA_VERSION,
+            "error": {
+                "error_code": self.code,
+                "code": self.code,
+                "message": self.message,
+                "hint": self.hint,
+                "suggestion": self.suggestion,
+                "retryable": self.retryable,
+            }
+        })
+        .to_string()
+    }
+}
+
+fn tool_ok_result(text: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }] })
+}
+
+fn tool_error_result(e: &ToolError) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": e.to_text() }],
+        "isError": true
+    })
+}
+
 // ---------- 工具调用 ----------
 
 fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-    let body = match name {
+    let body: Result<String, ToolError> = match name {
         "search_files" => run_search_files(&args),
         "search_text" => run_search_text(&args),
         "list_drives" => Ok(list_drives()),
@@ -209,61 +375,42 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
             // 指标是「本进程最近一次」口径：先只读载入快照（不建库、不落盘），
             // 否则 entries / load_ms 恒为 0。
             let _ = index::try_load();
-            Ok(index::stats().to_json())
+            let mut v: Value =
+                serde_json::from_str(&index::stats().to_json()).unwrap_or_else(|_| json!({}));
+            if let Some(o) = v.as_object_mut() {
+                o.insert("schema_version".to_string(), json!(mcp_output::SCHEMA_VERSION));
+            }
+            Ok(v.to_string())
         }
         other => return Err((-32602, format!("unknown tool: {other}"))),
     };
 
     Ok(match body {
-        Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
-        Err(msg) => json!({
-            "content": [{ "type": "text", "text": format!("error: {msg}") }],
-            "isError": true
-        }),
+        Ok(text) => tool_ok_result(text),
+        Err(e) => tool_error_result(&e),
     })
 }
+
+// ---------- 工具结果渲染（T3.1 / T3.2 收口） ----------
+
+const DEFAULT_MAX_CHARS_FILES: usize = 12_000;
+const DEFAULT_MAX_CHARS_TEXT: usize = 20_000;
 
 fn list_drives() -> String {
     let drives: Vec<Value> = integration::local_drives_detailed()
         .into_iter()
         .map(|(d, kind)| json!({ "root": format!("{d}/"), "kind": kind }))
         .collect();
-    json!({ "drives": drives }).to_string()
+    json!({
+        "schema_version": mcp_output::SCHEMA_VERSION,
+        "drives": drives,
+    })
+    .to_string()
 }
 
-/// 把 index 命中序列化成 search_files 的索引结果 JSON（source:"index"）。
-/// `complete=false` 表示索引在上限处截断，本次结果不可当作全量。
-#[allow(clippy::too_many_arguments)]
-fn files_index_result(
-    pattern: &str,
-    roots: &[String],
-    hits: Vec<index::Hit>,
-    entries: u64,
-    age_ms: u128,
-    truncated: bool,
-    timed_out: bool,
-    complete: bool,
-    stale: bool,
-    source: &str,
-    elapsed: Duration,
-) -> String {
-    let mut files: Vec<Value> = hits
-        .into_iter()
-        .map(|h| {
-            json!({
-                "path": h.path,
-                "size": h.size,
-                // 目录也是搜索结果（索引 v7 起目录进条目表）；size 恒为 0
-                "is_dir": h.is_dir,
-                "modified": h.modified().map(fmt_time),
-            })
-        })
-        .collect();
-    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    let count = files.len();
+/// 索引元数据的统一口径（search_files 的所有索引来源共用同一组字段）。
+fn index_extras(entries: u64, age_ms: u128, complete: bool, stale: bool, source: &str) -> Value {
     json!({
-        "pattern": pattern,
-        "roots": roots,
         "source": source,
         "journal_overlay": source == "index+journal",
         "index_entries": entries,
@@ -274,14 +421,185 @@ fn files_index_result(
         "index_maybe_stale": stale || index::maybe_stale(age_ms),
         "index_built_at": fmt_time(UNIX_EPOCH + Duration::from_secs(index::built_unix())),
         "index_incomplete_dirs": index::incomplete_dirs(),
-        "elapsed_ms": elapsed.as_millis(),
-        "truncated": truncated,
-        "timed_out": timed_out,
-        "count": count,
-        "files": files,
     })
-    .to_string()
 }
+
+fn file_entry(h: &index::Hit) -> FileEntry {
+    FileEntry {
+        path: h.path.clone(),
+        size: h.size,
+        is_dir: h.is_dir,
+        mtime_unix: h.mtime,
+    }
+}
+
+fn mtime_secs(t: Option<SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()))
+        .unwrap_or(0)
+}
+
+fn snapshot_changed(cursor: Option<&mcp_output::CursorData>, total: usize) -> bool {
+    cursor.map_or(false, |c| c.n_total_hint != total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_files(
+    ctx: &RenderCtx,
+    start: Instant,
+    pattern: &str,
+    roots: &[String],
+    extras: Value,
+    entries: Vec<FileEntry>,
+    timed_out: bool,
+    truncated: bool,
+    truncate_reason: Option<&'static str>,
+    snapshot_changed: bool,
+) -> Result<String, ToolError> {
+    let mut head = extras.as_object().cloned().unwrap_or_default();
+    head.insert("pattern".to_string(), json!(pattern));
+    head.insert("roots".to_string(), json!(roots));
+    head.insert("timed_out".to_string(), json!(timed_out));
+    head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
+    let mut c = ctx.clone();
+    c.force_truncated = truncated;
+    c.force_reason = truncate_reason;
+    c.snapshot_changed = snapshot_changed;
+    mcp_output::render_files(&head, &entries, &c).map_err(ToolError::from_render)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_text(
+    ctx: &RenderCtx,
+    start: Instant,
+    pattern: &str,
+    roots: &[String],
+    extras: Value,
+    entries: Vec<TextEntry>,
+    timed_out: bool,
+    truncated: bool,
+    truncate_reason: Option<&'static str>,
+    snapshot_changed: bool,
+) -> Result<String, ToolError> {
+    let mut head = extras.as_object().cloned().unwrap_or_default();
+    head.insert("pattern".to_string(), json!(pattern));
+    head.insert("roots".to_string(), json!(roots));
+    head.insert("timed_out".to_string(), json!(timed_out));
+    head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
+    let mut c = ctx.clone();
+    c.force_truncated = truncated;
+    c.force_reason = truncate_reason;
+    c.snapshot_changed = snapshot_changed;
+    mcp_output::render_text(&head, &entries, &c).map_err(ToolError::from_render)
+}
+
+/// max_output_chars：缺省取工具默认值；0 = 不限；上限 200000。
+fn arg_max_output_chars(args: &Value, default: usize) -> usize {
+    match args.get("max_output_chars").and_then(Value::as_u64) {
+        Some(0) => 0,
+        Some(n) => (n as usize).min(mcp_output::MAX_OUTPUT_CHARS),
+        None => default,
+    }
+}
+
+/// cursor 续查解析：返回（生效查询参数、游标）。
+///
+/// - token 自带规范化查询参数（字段 q）时，以 token 内为准，忽略本次其它查询参数；
+/// - 调用方若同时重发了查询参数，则其指纹必须与 token 的 params_fp 一致；
+/// - 结构非法 / 工具不符 / 超 300 s / 指纹不符 -> E_CURSOR_EXPIRED。
+fn resolve_cursor(
+    tool: &str,
+    args: &Value,
+) -> Result<(Value, Option<mcp_output::CursorData>), ToolError> {
+    let Some(token) = args
+        .get("cursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((args.clone(), None));
+    };
+    let cd = mcp_output::decode_cursor(token, tool, now_unix_secs())
+        .map_err(|e| ToolError::from_cursor(tool, e))?;
+    // 客户端有没有重发查询参数（不是只发了 cursor）。
+    let resent_query = args.get("pattern").is_some()
+        || args.get("roots").is_some()
+        || args.get("exts").is_some()
+        || args.get("syntax").is_some();
+    if resent_query && query_fingerprint(tool, args) != cd.params_fp {
+        return Err(ToolError::from_cursor(
+            tool,
+            mcp_output::CursorError::FingerprintMismatch,
+        ));
+    }
+    let mut effective = match &cd.query {
+        Some(q) => {
+            // 防篡改：token 内嵌查询必须与 token 的指纹自洽。
+            if query_fingerprint(tool, q) != cd.params_fp {
+                return Err(ToolError::from_cursor(
+                    tool,
+                    mcp_output::CursorError::FingerprintMismatch,
+                ));
+            }
+            q.clone()
+        }
+        None => {
+            if !resent_query {
+                return Err(ToolError::from_cursor(
+                    tool,
+                    mcp_output::CursorError::FingerprintMismatch,
+                ));
+            }
+            args.clone()
+        }
+    };
+    if let Some(o) = effective.as_object_mut() {
+        o.remove("cursor");
+    }
+    Ok((effective, Some(cd)))
+}
+
+/// 规范化查询参数的 SHA-256 前 8 字节 hex（cursor 的 params_fp）。
+fn query_fingerprint(tool: &str, args: &Value) -> String {
+    let pattern = arg_str(args, "pattern").unwrap_or_default();
+    let roots = fp_roots(args);
+    let mut exts: Vec<String> = lower_list(args, "exts").into_iter().collect();
+    exts.sort();
+    let mut skip: Vec<String> = lower_list(args, "skip_dirs").into_iter().collect();
+    skip.sort();
+    let canonical = format!(
+        "tool={tool}\npattern={pattern}\nroots={}\nexts={}\nrank={}\ncase={}\nsyntax={}\nhidden={}\nprune={}\nskip={}",
+        roots.join("|"),
+        exts.join("|"),
+        args.get("rank").and_then(Value::as_str).unwrap_or(""),
+        arg_bool(args, "case_sensitive", false),
+        arg_bool(args, "syntax", false),
+        arg_bool(args, "include_hidden", false),
+        arg_bool(args, "prune_system", true),
+        skip.join("|"),
+    );
+    mcp_output::params_fingerprint(&canonical)
+}
+
+/// 指纹里的 roots 规范化：分隔符 / 裸盘符规则与 resolve_roots 一致（不查存在性）。
+fn fp_roots(args: &Value) -> Vec<String> {
+    match args.get("roots").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| {
+                let s = s.trim().replace('\\', "/");
+                if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+                    format!("{s}/")
+                } else {
+                    s
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 
 /// 一次文件名查询的匹配计划：既有的正则路径，或 Everything 风格语法查询。
 ///
@@ -319,9 +637,12 @@ impl crate::index::ItemMatcher for FileMatcher<'_> {
     }
 }
 
-fn run_search_files(args: &Value) -> Result<String, String> {
-    let pattern = arg_str(args, "pattern").ok_or("missing required argument: pattern")?;
-    // 粘的是路径片段（含 / 或 \\）时按完整路径匹配，否则只看文件名。
+fn run_search_files(args: &Value) -> Result<String, ToolError> {
+    // cursor 续查：token 自带规范化查询参数（以 token 内为准）；否则用本次参数。
+    let (effective_args, cursor) = resolve_cursor("search_files", args)?;
+    let args: &Value = &effective_args;
+    let pattern = arg_str(args, "pattern").ok_or_else(|| ToolError::missing_argument("pattern"))?;
+    // 粘的是路径片段（含 / 或 \）时按完整路径匹配，否则只看文件名。
     // 正则模式下反斜杠是转义符，不能当路径分隔符（见 searcher::looks_like_path）。
     let use_regex = arg_bool(args, "regex", true);
     let case_sensitive = arg_bool(args, "case_sensitive", false);
@@ -329,8 +650,7 @@ fn run_search_files(args: &Value) -> Result<String, String> {
     // 引号短语、* / ? 通配符），此时 regex 参数被忽略。
     let use_syntax = arg_bool(args, "syntax", false);
     let plan = if use_syntax {
-        let q = crate::ql::Query::parse(&pattern, case_sensitive)
-            .ok_or("empty query (syntax mode)")?;
+        let q = crate::ql::Query::parse(&pattern, case_sensitive).ok_or_else(ToolError::empty_query)?;
         match q.as_simple_literal() {
             Some(lit) => FilePlan::Regex {
                 re: build_regex(&lit, false, case_sensitive)?,
@@ -377,6 +697,22 @@ fn run_search_files(args: &Value) -> Result<String, String> {
             .collect()
     };
 
+    // 输出契约 v2：compact（默认）/ full、字节预算、分页游标。
+    let output_mode = OutputMode::parse(args.get("output"));
+    let max_chars = arg_max_output_chars(args, DEFAULT_MAX_CHARS_FILES);
+    let params_fp = cursor
+        .as_ref()
+        .map_or_else(|| query_fingerprint("search_files", args), |c| c.params_fp.clone());
+    let ctx = RenderCtx::new(
+        "search_files",
+        output_mode,
+        max_chars,
+        cursor.as_ref().map_or(0, |c| c.offset),
+        &params_fp,
+        now_unix_secs(),
+        Some(args),
+    );
+
     let start = Instant::now();
 
     // 命中不足时的种子结果：先返回索引命中，再继续走真实遍历补齐。
@@ -421,19 +757,21 @@ fn run_search_files(args: &Value) -> Result<String, String> {
                     {
                         if complete || hits.len() >= max_results {
                             let truncated = hits.len() >= max_results;
-                            return Ok(files_index_result(
+                            let extras = index_extras(entries, 0, complete, false, "index");
+                            let files: Vec<FileEntry> = hits.iter().map(file_entry).collect();
+                            let snap = snapshot_changed(cursor.as_ref(), files.len());
+                            return finish_files(
+                                &ctx,
+                                start,
                                 &pattern,
                                 &roots,
-                                hits,
-                                entries,
-                                0,
+                                extras,
+                                files,
+                                false,
                                 truncated,
-                                false,
-                                complete,
-                                false,
-                                "index",
-                                start.elapsed(),
-                            ));
+                                if truncated { Some("max_results") } else { None },
+                                snap,
+                            );
                         }
                         seed = Some((hits, entries, 0, false));
                         seeded_from_build = true;
@@ -448,19 +786,22 @@ fn run_search_files(args: &Value) -> Result<String, String> {
                     // 索引完整但零命中：缓存可能比新文件旧，继续遍历兜底
                     let stale = index::suspicious_miss(hits.len(), age, complete);
                     if (complete && !stale) || hits.len() >= max_results {
-                        return Ok(files_index_result(
+                        let truncated = full;
+                        let extras = index_extras(entries, age, complete, false, "index");
+                        let files: Vec<FileEntry> = hits.iter().map(file_entry).collect();
+                        let snap = snapshot_changed(cursor.as_ref(), files.len());
+                        return finish_files(
+                            &ctx,
+                            start,
                             &pattern,
                             &roots,
-                            hits,
-                            entries,
-                            age,
-                            full,
+                            extras,
+                            files,
                             false,
-                            complete,
-                            false,
-                            "index",
-                            start.elapsed(),
-                        ));
+                            truncated,
+                            if truncated { Some("max_results") } else { None },
+                            snap,
+                        );
                     }
                     // 可能过期 / 不完整：先试**只回放写者日志里的脏目录**。
                     // 新建文件通常就落在这几十个目录里，几十毫秒即可，不用整盘遍历。
@@ -494,19 +835,26 @@ fn run_search_files(args: &Value) -> Result<String, String> {
                                 merged.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                                 merged.truncate(max_results);
                             }
-                            return Ok(files_index_result(
+                            let extras = index_extras(entries, age, true, true, "index+journal");
+                            let files: Vec<FileEntry> = merged.iter().map(file_entry).collect();
+                            let snap = snapshot_changed(cursor.as_ref(), files.len());
+                            let reason = if truncated {
+                                Some(if !overlay_complete { "timed_out" } else { "max_results" })
+                            } else {
+                                None
+                            };
+                            return finish_files(
+                                &ctx,
+                                start,
                                 &pattern,
                                 &roots,
-                                merged,
-                                entries,
-                                age,
-                                truncated,
+                                extras,
+                                files,
                                 !overlay_complete,
-                                true,
-                                true,
-                                "index+journal",
-                                start.elapsed(),
-                            ));
+                                truncated,
+                                reason,
+                                snap,
+                            );
                         }
                     }
                     // 日志不可用/太脏：留着当种子，下面遍历补齐后再合并
@@ -522,7 +870,7 @@ fn run_search_files(args: &Value) -> Result<String, String> {
         index::ensure_ready();
     }
 
-    let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits: Arc<Mutex<Vec<FileEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
     // 索引不完整时这次遍历是「补齐」而不是「整机搜索」：默认 10s 通常走不完
@@ -552,12 +900,7 @@ fn run_search_files(args: &Value) -> Result<String, String> {
         let mut sg = seen.lock().unwrap();
         for h in seed_hits {
             sg.insert(h.path.clone());
-            hg.push(json!({
-                "path": h.path,
-                "size": h.size,
-                "is_dir": h.is_dir,
-                "modified": h.modified().map(fmt_time),
-            }));
+            hg.push(file_entry(h));
         }
     }
 
@@ -570,7 +913,7 @@ fn run_search_files(args: &Value) -> Result<String, String> {
     let seen_c = seen.clone();
     // 预算时钟从「真正开始遍历」起算：前面的索引查询/建索引是固定成本，
     // 若沿用函数入口的 start，冷启动 20-40s 建索引会把兜底遍历的预算直接吃光，
-    // 首次回调就 Quit → 返回 0 条，正是本轮要修的假阴性。
+    // 首次回调就 Quit -> 返回 0 条，正是本轮要修的假阴性。
     let walk_start = Instant::now();
     let scanned = walk_roots(&roots, include_hidden, stop.clone(), move |path, info| {
         // 时间预算：宁可返回部分结果并标记 timed_out，也不让 Agent 干等十几秒
@@ -614,58 +957,61 @@ fn run_search_files(args: &Value) -> Result<String, String> {
             }
         }
         let mut guard = hits_c.lock().unwrap();
-        guard.push(json!({
-            "path": hit.path,
-            "size": hit.file_size,
-            "is_dir": info.is_dir,
-            "modified": hit.modified.map(fmt_time),
-        }));
+        guard.push(FileEntry {
+            path: hit.path,
+            size: hit.file_size,
+            is_dir: info.is_dir,
+            mtime_unix: mtime_secs(hit.modified),
+        });
         let full = guard.len() >= max_results;
         drop(guard);
         if full { Step::Quit } else { Step::Continue }
     });
 
-    let mut files: Vec<Value> = hits.lock().map(|g| g.clone()).unwrap_or_default();
-    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    let count = files.len();
+    let entries: Vec<FileEntry> = hits.lock().map(|g| g.clone()).unwrap_or_default();
+    let count = entries.len();
     let timed_out = timed_out.load(Ordering::Relaxed);
-
-    let mut out = json!({
-        "pattern": pattern,
-        "roots": roots,
-        "source": "walk",
-        "index_state": index::status(),
-        "scanned": scanned,
-        "elapsed_ms": start.elapsed().as_millis(),
-        "truncated": timed_out || count >= max_results,
-        "timed_out": timed_out,
-        "count": count,
-        "unreadable_roots": unreadable_roots,
-        "index_complete": false,
-        "index_stale": false,
-        "files": files,
-    });
     // 完整走完整盘（索引兜底或 fresh 全量）后后台回填索引，下次搜索直接命中
     if !timed_out && count < max_results && (seed_meta.is_some() || (fresh && is_drive_query)) {
         index::refresh_after_full_walk();
     }
-    if let Some((seeded, entries, age, stale)) = seed_meta {
+    let mut extras = json!({
+        "source": "walk",
+        "index_state": index::status(),
+        "scanned": scanned,
+        "unreadable_roots": unreadable_roots,
+        "index_complete": false,
+        "index_stale": false,
+    });
+    if let Some((seeded, entries_n, age, stale)) = seed_meta {
         // 本次结果是「索引命中 + 遍历补齐」的并集；索引只覆盖了一部分目录
-        out["source"] = json!("index+walk");
-        out["index_entries"] = json!(entries);
-        out["index_age_ms"] = json!(age);
+        extras["source"] = json!("index+walk");
+        extras["index_entries"] = json!(entries_n);
+        extras["index_age_ms"] = json!(age);
         // stale=true：索引本身完整，只是快照比新文件旧（零命中后遍历补齐）；
         // 否则是撞条目上限截断
-        out["index_complete"] = json!(stale);
-        out["index_stale"] = json!(stale);
-        out["index_maybe_stale"] = json!(index::maybe_stale(age));
-        out["seeded_from_index"] = json!(seeded);
+        extras["index_complete"] = json!(stale);
+        extras["index_stale"] = json!(stale);
+        extras["index_maybe_stale"] = json!(index::maybe_stale(age));
+        extras["seeded_from_index"] = json!(seeded);
     }
-    Ok(out.to_string())
+    let truncated = timed_out || count >= max_results;
+    let reason = if truncated {
+        Some(if timed_out { "timed_out" } else { "max_results" })
+    } else {
+        None
+    };
+    let snap = snapshot_changed(cursor.as_ref(), count);
+    finish_files(
+        &ctx, start, &pattern, &roots, extras, entries, timed_out, truncated, reason, snap,
+    )
 }
 
-fn run_search_text(args: &Value) -> Result<String, String> {
-    let pattern = arg_str(args, "pattern").ok_or("missing required argument: pattern")?;
+fn run_search_text(args: &Value) -> Result<String, ToolError> {
+    // cursor 续查：同 search_files，token 内自带查询参数时以 token 为准。
+    let (effective_args, cursor) = resolve_cursor("search_text", args)?;
+    let args: &Value = &effective_args;
+    let pattern = arg_str(args, "pattern").ok_or_else(|| ToolError::missing_argument("pattern"))?;
     let re = build_regex(&pattern, true, arg_bool(args, "case_sensitive", false))?;
     let roots = resolve_roots(args)?;
     let max_files = arg_usize(args, "max_files", 50, 1, 500);
@@ -685,6 +1031,22 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         .filter(|r| std::fs::read_dir(r.as_str()).is_err())
         .cloned()
         .collect();
+
+    // 输出契约 v2：compact（默认）/ full、字节预算、分页游标。
+    let output_mode = OutputMode::parse(args.get("output"));
+    let max_chars = arg_max_output_chars(args, DEFAULT_MAX_CHARS_TEXT);
+    let params_fp = cursor
+        .as_ref()
+        .map_or_else(|| query_fingerprint("search_text", args), |c| c.params_fp.clone());
+    let ctx = RenderCtx::new(
+        "search_text",
+        output_mode,
+        max_chars,
+        cursor.as_ref().map_or(0, |c| c.offset),
+        &params_fp,
+        now_unix_secs(),
+        Some(args),
+    );
 
     let start = Instant::now();
 
@@ -729,11 +1091,9 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         {
             // 索引被条目上限截断时候选集不全，直接退回遍历，宁可慢也不给假阴性
             if complete {
-                let (mut files, cand_timed_out) = search_text_candidates(
+                let (files, cand_timed_out) = search_text_candidates(
                     &cands, &re, max_bytes, per_file, max_files, budget_ms, search_start,
                 );
-                files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-                files.truncate(max_files);
                 let count = files.len();
                 // 索引是快照：完整索引却零命中，可能只是文件新建后还没进索引
                 // （与文件名搜索的 suspicious_miss 同口径）。此时退回遍历补齐，
@@ -742,9 +1102,13 @@ fn run_search_text(args: &Value) -> Result<String, String> {
                 // 而补扫看的是索引之后的新文件，二者不冲突。
                 let stale = index::suspicious_miss(count, age, true);
                 if !stale {
-                    return Ok(json!({
-                        "pattern": pattern,
-                        "roots": roots,
+                    let truncated = cand_timed_out || cand_trunc || count >= max_files;
+                    let reason = if truncated {
+                        Some(if cand_timed_out { "timed_out" } else { "max_results" })
+                    } else {
+                        None
+                    };
+                    let extras = json!({
                         "source": "index",
                         "index_entries": entries,
                         "index_age_ms": age,
@@ -753,13 +1117,20 @@ fn run_search_text(args: &Value) -> Result<String, String> {
                         "index_stale": false,
                         "index_maybe_stale": index::maybe_stale(age),
                         "scanned": cands.len(),
-                        "elapsed_ms": start.elapsed().as_millis(),
-                        "truncated": cand_timed_out || cand_trunc || count >= max_files,
-                        "timed_out": cand_timed_out,
-                        "count": count,
-                        "files": files,
-                    })
-                    .to_string());
+                    });
+                    let snap = snapshot_changed(cursor.as_ref(), count);
+                    return finish_text(
+                        &ctx,
+                        start,
+                        &pattern,
+                        &roots,
+                        extras,
+                        files,
+                        cand_timed_out,
+                        truncated,
+                        reason,
+                        snap,
+                    );
                 }
                 // 零命中且快照可能过期：落到下面的遍历兜底。
                 // 只补扫索引建立之后修改过的文件（缺的正是这些），
@@ -775,7 +1146,7 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         }
     }
 
-    let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits: Arc<Mutex<Vec<TextEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
 
@@ -820,26 +1191,27 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         let Ok(Some(hit)) = search_file(path, &re_c, max_bytes) else {
             return Step::Continue;
         };
-        let matches: Vec<Value> = hit
+        let matches: Vec<(usize, String)> = hit
             .matches
             .iter()
             .take(per_file)
-            .map(|m| json!({ "line": m.line_num, "text": m.line }))
+            .map(|m| (m.line_num, m.line.clone()))
             .collect();
         let mut guard = hits_c.lock().unwrap();
-        guard.push(json!({
-            "path": hit.path,
-            "match_count": hit.matches.len(),
-            "matches": matches,
-        }));
+        guard.push(TextEntry {
+            path: hit.path,
+            size: hit.file_size,
+            mtime_unix: mtime_secs(hit.modified),
+            match_count: hit.matches.len(),
+            matches,
+        });
         let full = guard.len() >= max_files;
         drop(guard);
         if full { Step::Quit } else { Step::Continue }
     });
 
-    let mut files: Vec<Value> = hits.lock().map(|g| g.clone()).unwrap_or_default();
-    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    let count = files.len();
+    let entries: Vec<TextEntry> = hits.lock().map(|g| g.clone()).unwrap_or_default();
+    let count = entries.len();
     let timed_out = timed_out.load(Ordering::Relaxed);
 
     // 索引兜底遍历完整走完后回填索引：下次同一内容搜索直接走候选，不再整盘读文件
@@ -847,9 +1219,14 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         index::refresh_after_full_walk();
     }
 
-    Ok(json!({
-        "pattern": pattern,
-        "roots": roots,
+    let timed_out = timed_out || index_scan_timed_out;
+    let truncated = timed_out || index_scan_trunc || count >= max_files;
+    let reason = if truncated {
+        Some(if timed_out { "timed_out" } else { "max_results" })
+    } else {
+        None
+    };
+    let extras = json!({
         "source": "walk",
         "index_fallback": index_fallback,
         "recent_only": recent_after.is_some(),
@@ -860,19 +1237,17 @@ fn run_search_text(args: &Value) -> Result<String, String> {
         "index_maybe_stale": index_fallback,
         "index_state": index::status(),
         "scanned": scanned,
-        "elapsed_ms": start.elapsed().as_millis(),
-        "truncated": timed_out || index_scan_timed_out || index_scan_trunc || count >= max_files,
-        "timed_out": timed_out || index_scan_timed_out,
-        "count": count,
         "unreadable_roots": unreadable_roots,
-        "files": files,
-    })
-    .to_string())
+    });
+    let snap = snapshot_changed(cursor.as_ref(), count);
+    finish_text(
+        &ctx, start, &pattern, &roots, extras, entries, timed_out, truncated, reason, snap,
+    )
 }
 
 // ---------- 遍历 ----------
 
-/// 并行读索引给出的候选文件做内容匹配；命中 `max_files` 或超出 `budget_ms` 立即停。
+/// 并行读索引给出的候选文件做内容匹配；命中 max_files 或超出 budget_ms 立即停。
 fn search_text_candidates(
     cands: &[index::Hit],
     re: &Regex,
@@ -881,8 +1256,8 @@ fn search_text_candidates(
     max_files: usize,
     budget_ms: u128,
     start: Instant,
-) -> (Vec<Value>, bool) {
-    let results: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+) -> (Vec<TextEntry>, bool) {
+    let results: Mutex<Vec<TextEntry>> = Mutex::new(Vec::new());
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let timed_out = AtomicBool::new(false);
@@ -904,19 +1279,21 @@ fn search_text_candidates(
                 let Ok(Some(hit)) = search_file(Path::new(&cand.path), re, max_bytes) else {
                     continue;
                 };
-                let matches: Vec<Value> = hit
+                let matches: Vec<(usize, String)> = hit
                     .matches
                     .iter()
                     .take(per_file)
-                    .map(|m| json!({ "line": m.line_num, "text": m.line }))
+                    .map(|m| (m.line_num, m.line.clone()))
                     .collect();
                 let mut guard = results.lock().unwrap();
                 if guard.len() < max_files {
-                    guard.push(json!({
-                        "path": hit.path,
-                        "match_count": hit.matches.len(),
-                        "matches": matches,
-                    }));
+                    guard.push(TextEntry {
+                        path: hit.path,
+                        size: hit.file_size,
+                        mtime_unix: mtime_secs(hit.modified),
+                        match_count: hit.matches.len(),
+                        matches,
+                    });
                 }
                 let full = guard.len() >= max_files;
                 drop(guard);
@@ -1002,15 +1379,15 @@ fn default_roots() -> Vec<String> {
 }
 
 /// 未指定 roots 时用工作目录 / 所有本地磁盘；不存在的路径直接剔除，避免整体报错
-fn resolve_roots(args: &Value) -> Result<Vec<String>, String> {
+fn resolve_roots(args: &Value) -> Result<Vec<String>, ToolError> {
     let raw: Vec<String> = match args.get("roots").and_then(Value::as_array) {
         Some(items) => items
             .iter()
             .filter_map(Value::as_str)
             .map(|s| {
                 let s = s.trim().replace('\\', "/");
-                // "F:" → "F:/"：少个斜杠时 `Path::new("F:")` 不是绝对路径，
-                // `roots_are_drives` 也只认 len==3，整盘查询会绕过索引退化成
+                // "F:" -> "F:/"：少个斜杠时 Path::new("F:") 不是绝对路径，
+                // roots_are_drives 也只认 len==3，整盘查询会绕过索引退化成
                 // 16 线程全盘遍历（实测 4s+ 对 80ms）。补斜杠即可走索引。
                 if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
                     format!("{s}/")
@@ -1023,32 +1400,35 @@ fn resolve_roots(args: &Value) -> Result<Vec<String>, String> {
         None => default_roots(),
     };
     if raw.is_empty() {
-        return Err("no roots to search".to_string());
+        return Err(ToolError::no_roots(&raw));
     }
     let mut out = Vec::new();
-    for r in raw {
-        if Path::new(&r).exists() {
-            out.push(r);
+    for r in &raw {
+        if Path::new(r).exists() {
+            out.push(r.clone());
         }
     }
     if out.is_empty() {
-        return Err("none of the given roots exist".to_string());
+        return Err(ToolError::no_roots(&raw));
     }
     Ok(out)
 }
 
 // ---------- 匹配辅助 ----------
 
-fn build_regex(pattern: &str, is_regex: bool, case_sensitive: bool) -> Result<Regex, String> {
+fn build_regex(pattern: &str, is_regex: bool, case_sensitive: bool) -> Result<Regex, ToolError> {
     // 粘贴来的模式常带 BOM / 零宽字符 / 首尾空白：不清洗就永远 0 命中
     let (pattern, _) = crate::searcher::clean_pattern(pattern);
-    let src = if is_regex { pattern } else { regex::escape(&pattern) };
+    let src = if is_regex {
+        pattern.clone()
+    } else {
+        regex::escape(&pattern)
+    };
     RegexBuilder::new(&src)
         .case_insensitive(!case_sensitive)
         .build()
-        .map_err(|e| format!("invalid regex: {e}"))
+        .map_err(|e| ToolError::bad_pattern(&pattern, &e.to_string()))
 }
-
 /// 显式指定的根本身若落在剪枝规则里（`.../target`、`C:/Program Files/...`、
 /// `node_modules/...`），把该段从剪枝集合里去掉、并关掉系统目录剪枝：
 /// 用户已经点名要这个目录，再按同名段剪掉就是「静默 0 命中」。
@@ -1134,17 +1514,248 @@ mod tests {
         assert_eq!(roots, vec!["F:/".to_string(), "D:/".to_string()]);
         assert!(roots_are_drives(&roots));
     }
-}
+
+    // ---------- M3 T3.1/T3.2/T3.7：输出契约 v2 / 分页 cursor / 结构化错误 ----------
+
+    fn call_tool_json(name: &str, args: Value) -> Value {
+        let params = json!({ "name": name, "arguments": args });
+        call_tool(&params).expect("工具错误应走文本内 JSON，不走 JSON-RPC error")
+    }
+
+    fn result_text(result: &Value) -> &str {
+        result["content"][0]["text"].as_str().expect("content[0].text")
+    }
+
+    fn result_doc(result: &Value) -> Value {
+        serde_json::from_str(result_text(result)).expect("工具文本必须是 JSON")
+    }
+
+    fn error_code(result: &Value) -> String {
+        assert_eq!(result["isError"], json!(true), "工具错误必须 isError:true");
+        let v = result_doc(result);
+        v["error"]["code"].as_str().expect("error.code").to_string()
+    }
+
+    fn fixture_dir(tag: &str, files: &[String]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rust-seek-m3a-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("create fixture dir");
+        for name in files {
+            std::fs::write(root.join(name), b"hello m3a\n").expect("write fixture file");
+        }
+        root
+    }
+
+    fn fwd(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    fn doc_paths(doc: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(dirs) = doc["dirs"].as_array() {
+            for d in dirs {
+                let base = d["path"].as_str().unwrap();
+                for f in d["files"].as_array().unwrap() {
+                    out.push(format!("{}/{}", base, f[0].as_str().unwrap()));
+                }
+            }
+        } else if let Some(files) = doc["files"].as_array() {
+            for f in files {
+                out.push(f["path"].as_str().unwrap().to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bad_regex_returns_structured_error() {
+        let r = call_tool_json(
+            "search_files",
+            json!({ "pattern": "(", "roots": ["F:/projects/rust-seek"] }),
+        );
+        assert_eq!(error_code(&r), "E_BAD_PATTERN");
+        let v = result_doc(&r);
+        assert!(v["error"]["hint"].as_str().unwrap().contains("正则"));
+        assert!(v["error"]["suggestion"].as_str().unwrap().contains("regex:false"));
+        assert_eq!(v["schema_version"], json!(2));
+    }
+
+    #[test]
+    fn missing_pattern_returns_structured_error() {
+        let r = call_tool_json("search_files", json!({}));
+        assert_eq!(error_code(&r), "E_MISSING_ARGUMENT");
+    }
+
+    #[test]
+    fn nonexistent_roots_returns_structured_error() {
+        let r = call_tool_json(
+            "search_files",
+            json!({ "pattern": "x", "roots": ["Z:/definitely-not-exist-m3a"] }),
+        );
+        assert_eq!(error_code(&r), "E_NO_ROOTS");
+    }
+
+    #[test]
+    fn bad_cursor_returns_cursor_expired() {
+        let r = call_tool_json(
+            "search_files",
+            json!({ "pattern": "x", "roots": ["F:/projects/rust-seek"], "cursor": "!!!not-a-cursor!!!" }),
+        );
+        assert_eq!(error_code(&r), "E_CURSOR_EXPIRED");
+    }
+
+    #[test]
+    fn tiny_budget_returns_output_too_small() {
+        let root = fixture_dir("tiny", &["a.txt".to_string()]);
+        let r = call_tool_json(
+            "search_files",
+            json!({ "pattern": "a", "roots": [fwd(&root)], "max_output_chars": 40 }),
+        );
+        assert_eq!(error_code(&r), "E_OUTPUT_TOO_SMALL");
+    }
+
+    #[test]
+    fn ping_still_works_after_tool_error() {
+        let mut out: Vec<u8> = Vec::new();
+        let bad = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "search_files", "arguments": { "pattern": "(" } }
+        });
+        assert!(handle_one(&bad, &mut out).unwrap());
+        out.clear();
+        let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        assert!(handle_one(&ping, &mut out).unwrap());
+        let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn full_and_compact_are_lossless_over_mcp() {
+        let names: Vec<String> = ["a_one.txt", "b_two.txt", "c_three.txt", "d_four.txt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let root = fixture_dir("lossless", &names);
+        let p = fwd(&root);
+        let full = call_tool_json(
+            "search_files",
+            json!({ "pattern": "one|two|three|four", "roots": [p.clone()], "output": "full", "max_output_chars": 0 }),
+        );
+        let compact = call_tool_json(
+            "search_files",
+            json!({ "pattern": "one|two|three|four", "roots": [p], "output": "compact", "max_output_chars": 0 }),
+        );
+        let full_doc = result_doc(&full);
+        let compact_doc = result_doc(&compact);
+        assert_eq!(compact_doc["schema_version"], json!(2));
+        assert_eq!(compact_doc["mode"], json!("compact"));
+        assert_eq!(full_doc["mode"], json!("full"));
+        let mut a = doc_paths(&full_doc);
+        let mut b = doc_paths(&compact_doc);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 4);
+        // full 保持 v5.14 逐文件对象结构
+        for f in full_doc["files"].as_array().unwrap() {
+            for key in ["path", "size", "is_dir", "modified"] {
+                assert!(f.get(key).is_some(), "full 缺字段 {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn max_output_chars_caps_tool_text_bytes() {
+        let names: Vec<String> = (0..80).map(|i| format!("file_{i:03}.txt")).collect();
+        let root = fixture_dir("budget", &names);
+        let r = call_tool_json(
+            "search_files",
+            json!({ "pattern": "file_", "roots": [fwd(&root)], "max_output_chars": 1000 }),
+        );
+        let text = result_text(&r);
+        assert!(text.len() <= 1000, "工具文本 {} B > cap 1000", text.len());
+        let doc = result_doc(&r);
+        assert_eq!(doc["truncated"], json!(true));
+        assert_eq!(doc["truncate_reason"], json!("max_output_chars"));
+        assert!(doc["next_cursor"].is_string());
+    }
+
+    #[test]
+    fn cursor_pagination_over_mcp_is_complete() {
+        let names: Vec<String> = (0..60).map(|i| format!("item_{i:03}.txt")).collect();
+        let root = fixture_dir("pages", &names);
+        let p = fwd(&root);
+        let query = json!({ "pattern": "item_", "roots": [p.clone()], "max_output_chars": 1500 });
+        let first = call_tool_json("search_files", query);
+        let mut cursor_doc = result_doc(&first);
+        let mut collected = doc_paths(&cursor_doc);
+        let mut guard = 0;
+        while let Some(tok) = cursor_doc["next_cursor"].as_str() {
+            guard += 1;
+            assert!(guard < 100, "分页没有收敛");
+            // 只传 cursor：token 自包含查询（以 token 内为准）
+            let page = call_tool_json("search_files", json!({ "cursor": tok }));
+            assert!(result_text(&page).len() <= 1500);
+            cursor_doc = result_doc(&page);
+            collected.extend(doc_paths(&cursor_doc));
+        }
+        let all = call_tool_json(
+            "search_files",
+            json!({ "pattern": "item_", "roots": [p], "max_output_chars": 0 }),
+        );
+        let mut expected = doc_paths(&result_doc(&all));
+        expected.sort();
+        collected.sort();
+        assert_eq!(collected, expected, "cursor 分页必须不重不漏");
+    }
+
+    #[test]
+    fn cursor_fingerprint_mismatch_is_rejected() {
+        let names: Vec<String> = (0..30).map(|i| format!("fp_{i:03}.txt")).collect();
+        let root = fixture_dir("fp", &names);
+        let p = fwd(&root);
+        let first = call_tool_json(
+            "search_files",
+            json!({ "pattern": "fp_", "roots": [p.clone()], "max_output_chars": 900 }),
+        );
+        let doc = result_doc(&first);
+        let tok = doc["next_cursor"].as_str().expect("应被预算截断").to_string();
+        // 同一个 cursor 换 pattern：指纹不符必须拒绝
+        let bad = call_tool_json(
+            "search_files",
+            json!({ "pattern": "other_", "roots": [p], "cursor": tok }),
+        );
+        assert_eq!(error_code(&bad), "E_CURSOR_EXPIRED");
+    }}
 
 // ---------- CLI 入口（src/cli.rs 用：不启动 GUI 的一次性搜索） ----------
 // 直接复用 MCP 的同一套实现，保证 CLI / MCP / GUI 结果口径一致。
 
 pub(crate) fn cli_search_files(args: &Value) -> Result<String, String> {
-    run_search_files(args)
+    // CLI 默认保持 v5.14 形态（full + 不限字节）：--json / 一行一路径的输出不因
+    // M3 默认 compact 而变；显式传 output / max_output_chars 时以传参为准。
+    let mut a = args.clone();
+    if a.get("output").is_none() {
+        a["output"] = json!("full");
+    }
+    if a.get("max_output_chars").is_none() {
+        a["max_output_chars"] = json!(0);
+    }
+    run_search_files(&a).map_err(|e| e.message)
 }
 
 pub(crate) fn cli_search_text(args: &Value) -> Result<String, String> {
-    run_search_text(args)
+    let mut a = args.clone();
+    if a.get("output").is_none() {
+        a["output"] = json!("full");
+    }
+    if a.get("max_output_chars").is_none() {
+        a["max_output_chars"] = json!(0);
+    }
+    run_search_text(&a).map_err(|e| e.message)
 }
 
 pub(crate) fn cli_list_drives() -> Result<String, String> {

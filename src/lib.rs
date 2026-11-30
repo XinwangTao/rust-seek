@@ -11,6 +11,8 @@ pub mod index;
 pub mod integration;
 mod lease;
 pub mod mcp;
+pub mod mcp_install;
+pub mod mcp_output;
 pub mod ql;
 pub mod qos;
 pub mod searcher;

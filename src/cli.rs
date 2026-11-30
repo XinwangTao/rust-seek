@@ -1,5 +1,5 @@
-//! 命令行搜索入口（`--search` / `--grep` / `--drives` / `--stats` / `--telemetry`），
-//! ES.exe 风格。
+//! 命令行搜索入口（`--search` / `--grep` / `--drives` / `--stats` / `--telemetry` /
+//! `--install-mcp`），ES.exe 风格。
 //!
 //! 与 GUI/MCP 共用同一套索引与搜索实现（[`crate::mcp::run_search_files`] /
 //! [`crate::mcp::run_search_text`]），所以**结果口径完全一致**：语法、exts、
@@ -11,7 +11,9 @@
 //! 注意：release 构建是 Windows 子系统程序（双击不出黑框），从 cmd/pwsh 调用时
 //! 需要 `AttachConsole` 父进程 + 把 std 句柄指到 CONOUT$，否则输出会丢。
 
+use crate::mcp_install::{ClientInfo, InstallPlan, InstallScope, PlanAction};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 #[allow(dead_code)] // seek.exe / --help 用
 pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP 同一套索引）
@@ -23,6 +25,7 @@ pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP �
   seek --drives                      列出本地磁盘
   seek --stats [--json]              输出索引指标（只读快照；--json 单行 JSON）
   seek --telemetry [--json]           采样整机状态（CPU/内存/电源/空闲/全屏；只读）
+  seek --install-mcp [选项]           一键把 rust-seek 注册进 AI 客户端（MCP，幂等/可预演）
   seek --version | --help
 
 注意：默认按「正则」解释 pattern。`*.mp4` 这类通配符要加 --syntax（Everything 语法）
@@ -45,7 +48,14 @@ pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP �
   --json              输出完整 JSON（含索引可信度字段）
   --count             只输出命中数
 
-退出码: 0 = 有结果 / 成功，1 = 无结果，2 = 用法或搜索错误
+--install-mcp 专用:
+  --dry-run           只打印计划（路径/action/before/after），不写任何文件
+  --client <id>       all|claude|cursor|cline|windsurf（默认 all = 只处理已存在配置文件的客户端）
+  --exe <path>        指定 rust-seek.exe 路径（默认取本程序同目录的 rust-seek.exe；
+                      seek.exe 不能当 MCP server，必须是 rust-seek.exe）
+
+退出码: 0 = 有结果 / 成功 / 安装成功或无需变更，1 = 无结果，2 = 用法或搜索错误、
+        无可用客户端、配置解析失败或写入失败
 示例（用 seek.exe）:
   seek --search "Cargo.toml" --roots F:/projects --json
   seek --search "*.rs !test" --syntax --machine --max 20
@@ -61,6 +71,7 @@ enum Mode {
     Drives,
     Stats,
     Telemetry,
+    InstallMcp,
     Help,
     Version,
 }
@@ -88,6 +99,12 @@ struct Cli {
     include_hidden: bool,
     prune_system: bool,
     format: Format,
+    /// --install-mcp 专用：只打印计划，不写盘。
+    install_dry_run: bool,
+    /// --install-mcp 专用：all|claude|cursor|cline|windsurf（None = all）。
+    install_client: Option<String>,
+    /// --install-mcp 专用：显式指定 rust-seek.exe（默认取同目录）。
+    install_exe: Option<PathBuf>,
 }
 
 /// 是否本次是 CLI 调用（不启动 GUI）。返回 Some(退出码) 时 main 直接结束。
@@ -101,6 +118,7 @@ pub fn run_if_requested() -> Option<i32> {
                 | "--drives"
                 | "--stats"
                 | "--telemetry"
+                | "--install-mcp"
                 | "--help"
                 | "-h"
                 | "--version"
@@ -163,6 +181,7 @@ fn run(args: &[String]) -> i32 {
             }
             0
         }
+        Mode::InstallMcp => run_install(&cli),
         Mode::Search | Mode::Grep => {
             let roots = if cli.machine {
                 crate::integration::local_drives()
@@ -280,6 +299,9 @@ fn parse_args(args: &[String]) -> Option<Cli> {
         include_hidden: false,
         prune_system: true,
         format: Format::Plain,
+        install_dry_run: false,
+        install_client: None,
+        install_exe: None,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -295,6 +317,16 @@ fn parse_args(args: &[String]) -> Option<Cli> {
             "--telemetry" => cli.mode = Mode::Telemetry,
             "--help" | "-h" => cli.mode = Mode::Help,
             "--version" | "-V" => cli.mode = Mode::Version,
+            "--install-mcp" => cli.mode = Mode::InstallMcp,
+            "--dry-run" => cli.install_dry_run = true,
+            "--client" => {
+                i += 1;
+                cli.install_client = Some(args.get(i)?.clone());
+            }
+            "--exe" => {
+                i += 1;
+                cli.install_exe = Some(PathBuf::from(args.get(i)?));
+            }
             "--syntax" => cli.syntax = true,
             "--literal" => cli.regex = false,
             "--case" => cli.case_sensitive = true,
@@ -336,6 +368,12 @@ fn parse_args(args: &[String]) -> Option<Cli> {
         }
         i += 1;
     }
+    if cli.mode != Mode::InstallMcp
+        && (cli.install_dry_run || cli.install_client.is_some() || cli.install_exe.is_some())
+    {
+        eprintln!("--dry-run / --client / --exe 只能和 --install-mcp 一起使用");
+        return None;
+    }
     if matches!(cli.mode, Mode::Search | Mode::Grep) && cli.pattern.is_empty() {
         return None;
     }
@@ -347,6 +385,304 @@ fn split_list(s: &str) -> Vec<String> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .collect()
+}
+
+// ---------- --install-mcp：一键注册 MCP 客户端 ----------
+//
+// 设计见 docs/optimization/M3-ai-native.md §2.6（T3.8）。安全约束：
+// - 配置路径只来自 crate::mcp_install 里写死的客户端候选列表，CLI 不接受任意路径；
+// - --dry-run 只打印计划，绝不写盘；
+// - 真写前先把「将要写入的绝对路径」打印出来，再备份 + 原子替换。
+
+fn run_install(cli: &Cli) -> i32 {
+    let json_out = cli.format == Format::Json;
+    let scope = match cli.install_client.as_deref() {
+        None | Some("all") => InstallScope::All,
+        Some(id) => match crate::mcp_install::ClientKind::from_id(id) {
+            Some(kind) => InstallScope::One(kind),
+            None => {
+                eprintln!("未知客户端: {id}（可选 all|claude|cursor|cline|windsurf）");
+                return 2;
+            }
+        },
+    };
+    let scope_label = cli.install_client.as_deref().unwrap_or("all");
+    let exe = match resolve_rust_seek_exe(cli.install_exe.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let detected = crate::mcp_install::detect_clients();
+    let (plans, errors) = crate::mcp_install::plan_checked(scope, &exe);
+    let dry_run = cli.install_dry_run;
+    let changes: Vec<&InstallPlan> = plans
+        .iter()
+        .filter(|p| p.action != PlanAction::Noop)
+        .collect();
+
+    // 1) 有任何客户端处理失败 → 整批不写，避免半成功状态。
+    if !errors.is_empty() {
+        if json_out {
+            println!(
+                "{}",
+                install_json(dry_run, scope_label, &exe, &detected, &plans, &errors, 0, false)
+            );
+        } else {
+            print_install_human(dry_run, &exe, &detected, &plans, &errors);
+            eprintln!("错误: 有客户端配置处理失败，为安全起见未写入任何文件。");
+        }
+        return 2;
+    }
+
+    // 2) 没有可处理的客户端：不猜路径、不新建客户端目录。
+    //    退出码 2 而不是 0：这不是「无需变更」，而是「没有可接入对象」，脚本应当区分。
+    if plans.is_empty() {
+        if json_out {
+            println!(
+                "{}",
+                install_json(dry_run, scope_label, &exe, &detected, &plans, &[], 0, false)
+            );
+        } else {
+            print_install_human(dry_run, &exe, &detected, &plans, &[]);
+            eprintln!(
+                "未找到可接入的客户端（默认只处理已存在配置文件的客户端；可显式 --client claude|cursor|cline|windsurf，或先在客户端里打开一次 MCP 设置生成配置文件）。"
+            );
+        }
+        return 2;
+    }
+
+    // 3) dry-run：只打印计划，0 写盘。
+    if dry_run {
+        if json_out {
+            println!(
+                "{}",
+                install_json(true, scope_label, &exe, &detected, &plans, &[], 0, true)
+            );
+        } else {
+            print_install_human(true, &exe, &detected, &plans, &[]);
+            println!("dry-run：未写入任何文件。去掉 --dry-run 执行。");
+        }
+        return 0;
+    }
+
+    // 4) 真写：先把将要写入的绝对路径打印出来（安全要求），再 apply。
+    if !json_out {
+        if changes.is_empty() {
+            println!("已配置：无需变更（幂等，未写盘）。");
+        } else {
+            println!("将写入以下绝对路径（写前自动备份为 <file>.bak-<unix>）：");
+            for p in &changes {
+                println!("  {}  ({})", p.path.display(), action_label(p.action));
+            }
+        }
+    }
+    if changes.is_empty() {
+        if json_out {
+            println!(
+                "{}",
+                install_json(false, scope_label, &exe, &detected, &plans, &[], 0, true)
+            );
+        }
+        return 0;
+    }
+    match crate::mcp_install::apply(&plans) {
+        Ok(()) => {
+            if json_out {
+                println!(
+                    "{}",
+                    install_json(
+                        false,
+                        scope_label,
+                        &exe,
+                        &detected,
+                        &plans,
+                        &[],
+                        changes.len(),
+                        true
+                    )
+                );
+            } else {
+                println!(
+                    "完成：{} 个客户端已接入（command=rust-seek.exe，args=[\"--mcp\"]），重启客户端后生效。",
+                    changes.len()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            if json_out {
+                let errs = vec![e.clone()];
+                println!(
+                    "{}",
+                    install_json(false, scope_label, &exe, &detected, &plans, &errs, 0, false)
+                );
+            }
+            eprintln!("写入失败: {e}");
+            2
+        }
+    }
+}
+
+/// 解析目标 MCP 程序：默认「本程序同目录的 rust-seek.exe」。
+///
+/// 必须是 rust-seek.exe：seek.exe 是 CLI 程序，--mcp 只由 rust-seek.exe 处理。
+fn resolve_rust_seek_exe(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let path = if let Some(p) = explicit {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    } else {
+        let cur = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
+        let dir = cur
+            .parent()
+            .ok_or_else(|| "无法定位当前程序所在目录".to_string())?;
+        dir.join(if cfg!(windows) {
+            "rust-seek.exe"
+        } else {
+            "rust-seek"
+        })
+    };
+    if !path.is_file() {
+        return Err(format!(
+            "E_EXE_NOT_FOUND: MCP server 可执行文件不存在: {}\n  请先 cargo build --release --bins，或用 --exe <rust-seek 路径> 指定",
+            path.display()
+        ));
+    }
+    let is_rust_seek = path
+        .file_stem()
+        .map(|s| s.to_string_lossy() == "rust-seek")
+        .unwrap_or(false);
+    if !is_rust_seek {
+        eprintln!(
+            "警告: {} 看起来不是 rust-seek.exe；seek.exe 不能当 MCP server（只有 rust-seek --mcp 才进 MCP 模式）",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+fn action_label(action: PlanAction) -> &'static str {
+    match action {
+        PlanAction::Create => "create（新建配置文件）",
+        PlanAction::Update => "update（更新配置）",
+        PlanAction::Noop => "noop（已配置，跳过）",
+    }
+}
+
+/// before/after 摘要：只展示 mcpServers["rust-seek"] 这一条，不刷屏整份配置。
+fn entry_summary(text: Option<&str>) -> String {
+    match text {
+        None => "(配置文件不存在)".to_string(),
+        Some(t) => match serde_json::from_str::<Value>(t) {
+            Ok(v) => v
+                .pointer("/mcpServers/rust-seek")
+                .map(|e| serde_json::to_string(e).unwrap_or_else(|_| e.to_string()))
+                .unwrap_or_else(|| "(无 rust-seek 条目)".to_string()),
+            Err(_) => "(非 JSON)".to_string(),
+        },
+    }
+}
+
+fn print_install_human(
+    dry_run: bool,
+    exe: &Path,
+    detected: &[ClientInfo],
+    plans: &[InstallPlan],
+    errors: &[String],
+) {
+    println!(
+        "MCP 接入{}",
+        if dry_run {
+            "计划（dry-run：不写任何文件）"
+        } else {
+            "执行"
+        }
+    );
+    println!("目标程序: {}", exe.display());
+    if !detected.is_empty() {
+        println!("探测结果（只读）：");
+        for c in detected {
+            println!(
+                "  {:<8} {}  [{}]",
+                c.name,
+                c.config_path.display(),
+                if c.exists {
+                    "已有配置文件"
+                } else {
+                    "未找到配置文件"
+                }
+            );
+        }
+    }
+    for e in errors {
+        eprintln!("错误: {e}");
+    }
+    if !plans.is_empty() {
+        println!("计划：");
+        for p in plans {
+            println!(
+                "  [{}] {} → {}",
+                p.client,
+                p.path.display(),
+                action_label(p.action)
+            );
+            if p.action != PlanAction::Noop {
+                println!("    before: {}", entry_summary(p.before.as_deref()));
+                println!("    after : {}", entry_summary(Some(&p.after)));
+            }
+        }
+    }
+}
+
+fn install_json(
+    dry_run: bool,
+    scope_label: &str,
+    exe: &Path,
+    detected: &[ClientInfo],
+    plans: &[InstallPlan],
+    errors: &[String],
+    applied: usize,
+    ok: bool,
+) -> String {
+    let clients: Vec<Value> = detected
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "config_path": c.config_path,
+                "exists": c.exists,
+            })
+        })
+        .collect();
+    let plan_values: Vec<Value> = plans
+        .iter()
+        .map(|p| {
+            json!({
+                "client": p.client,
+                "path": p.path,
+                "action": p.action,
+                "before": p.before,
+                "after": p.after,
+            })
+        })
+        .collect();
+    let value = json!({
+        "ok": ok,
+        "dry_run": dry_run,
+        "scope": scope_label,
+        "exe": exe,
+        "clients": clients,
+        "plans": plan_values,
+        "errors": errors,
+        "applied": applied,
+    });
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
 }
 
 // ---------- Windows 控制台接管 ----------
