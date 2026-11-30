@@ -146,9 +146,93 @@
   - 长寿命只读读者（MCP）在 delta 变化时重解析整个 delta 文件（≤32 MiB，典型 1–3 MB，几 ms）；T1.1c 的折叠/compaction 可进一步降低。
   - delta 模式下 journal 需保留「自 base 以来变过的目录」直到 compaction（体积上限 8 MiB，超限触发全盘巡兜底）；与 compaction 周期耦合，建议 T1.1c 一起收敛。
 
+## T1.1b 刷新 Delta 化 + 事件刷新合并去抖（2026-11-30，工作树 2054c77）
+
+- 状态：✅ 代码 + 单测 + 合成索引实测完成；**真实写者端到端复测待 Lead 部署后执行**（步骤见本节末）。
+- 目标：把增量刷新从 165–223 ms 压到 **P95 ≤ 15 ms**；同时回答 Lead 采样发现的「CPU 主要是刷新触发太频繁」问题——本切片两项一起做。
+
+### 1. 刷新不再重建 base 表（大表）
+
+- 代码：src/index.rs 的 refresh_in_place_impl 新增 delta 分支：条目数 ≥ `DELTA_REFRESH_MIN_ITEMS`（默认 100,000，`RUST_SEEK_DELTA_REFRESH_MIN_ITEMS` 可覆盖）时：
+  1. 保留原「找出脏目录 + 枚举」逻辑，得到 `fresh`（新条目）/`fresh_d`（访问到的目录）/`enumer`（被枚举目录）；
+  2. 用与原路径相同的区间算法算 `item_drop = enumer 子树 - 被跳过子树`，再由 **delta_capture_plan_effective** 生成净变化：base 里被丢且没重新枚举 → `DEL`；覆盖层里新增、本轮没再出现 → `DEL`；本轮枚举项与**有效旧状态（base + 当前覆盖层）**比较，变了才 `SET`（只对照 base 的旧实现会把「删了又建回来」永久埋在墓碑里，单测 `delta_plan_resurrects_deleted_path` 钉住）；
+  3. **base 条目表 / 目录表一条都不动**（`mem::take` 后原地放回），变化只叠到内存 `Index.overlay`（新增 `DeltaOverlay::apply_ops`：O(added+ops) 就地合并，语义与从头重放一致）；
+  4. 覆盖层视角的目录状态（`effective_dir_mtime`）参与「这棵子树要不要枚举」判断：新目录不再被当已知而漏枚举，被删后重建的同名目录也会重枚举（目录表在 delta 模式下是冻结快照）；
+  5. T1.3 盘根定点更新同步改为 `apply_direct_child_ops_delta`：只改覆盖层。
+- 小表（< 10 万条）保留整表重建：O(N) 在 10 万条以下比维护覆盖层更便宜，也让既有单测的合成小索引行为不变（t13/refresh 单测仍走旧路径）。
+- **compaction**（`materialize_overlay` + `compact_and_publish`）：覆盖层超上限（默认 20 万条，`RUST_SEEK_DELTA_OVERLAY_MAX`）或 delta 段数/体积超阈值/世代失配/损坏时，把 added/removed 合并进 base（条目表 + 目录表按路径归并，`repack` 清路径池空洞）再 `publish_to` 整份发布，成功后删除 delta、复位写侧状态。**只在 compaction 时整体重建 base**，不变量保持。
+- 失败语义（禁止假阴性、不丢变更）：
+  - 一次枚举要丢 >20% 条目 ⇒ 拒绝本次刷新、base 原样、覆盖层不落半截改动，置 `NEED_FULL_SCAN` 等退避全盘巡兜底；
+  - delta append 失败 ⇒ 操作放回进程级积压（`DELTA_RETRY_OPS`），下一轮重试；需要 compaction 时直接合并发布（不能 `publish_cache`——delta 模式下内存 base 不含覆盖层）；
+  - compaction 发布失败（租约/写盘/期间索引被整份重建）⇒ 覆盖层放回（`merge_older_overlay`，仅当内容代数未变），变更继续由后续 delta 带给读者。
+
+### 2. 事件驱动刷新合并 + 去抖（高频触发点与修正）
+
+- **真正的高频触发点**：`nudge_fast_refresh`（`note_dirty` 每个监听事件批次调用一次）→ `ensure_fast_refresh_thread` 的循环：等事件 → `sleep(1200ms)` → `refresh_now_mode(false)`。本机环境变更持续不断，notify 标志每轮都已置位，所以实际节拍 = 1.2 s + 一次刷新（实测 190 ms）≈ **1.4 s/次 ≈ 43 次/分钟**。修正 Lead 的推算：你给的 `delta_segments` 393→623 在 6 min 内是 **230 段/6 min = 38.3 段/分钟**（不是 75/min），与「1.4 s 一次」吻合；CPU 12.0% ≈ 38/min × 0.19 s 也吻合。次要触发点：`schedule_refresh`（实时输入路径，1 s 节流，空闲不触发）与 main.rs 维护循环（30 s/轮，≤2 段/分钟）。
+- 改法：`ensure_fast_refresh_thread` 先等到「距上次刷新满 `fast_refresh_min_interval_ms()`（默认 **5 s**，`RUST_SEEK_FAST_REFRESH_SECS` 可覆盖）」，再把攒在 `DIRTY_DIRS` 里的全部脏目录一次刷掉；后台维护/实时补刷同样受 `refresh_now_mode` 的后台去抖闸约束；前台显式搜索（用户等结果）不受限。稳态段数上界 = 60/5 = **12 段/分钟**。
+- 新鲜度取舍（为什么不影响读者）：监听线程在 `collect_changes` 里**即时**把脏目录写 journal（`journal_append_dirty`，与刷新无关）；本次又在 `note_dirty` 里立即写「有未发布变更」标记（`mark_dirty_pending`，1 s 节流）。只读进程零命中时 `suspicious_miss` 因标记为真 → 走 `journal_overlay_with` 只回放这几十个脏目录（毫秒级）→ **新建文件 ≤3 s 可命中**，不依赖写者 5 s 的合并窗口。写者自身查询最多晚 5 s 看到新文件，属明确取舍。
+
+### 3. 单测（cargo test --lib --target-dir target/verify-t11b-dev）
+
+- **227 passed / 0 failed / 16 ignored**（含其它切片并行落地的用例；本切片新增 10 条 + 1 条 ignored 探针）：
+  - `delta_overlay_apply_ops_equals_from_ops`（就地叠加 == 重放，后写覆盖先写）
+  - `delta_plan_add_delete_and_mtime`（新增/删除/mtime+size 变化；没变的不写）
+  - `delta_plan_resurrects_deleted_path`（删后重建必须 SET 救活墓碑）
+  - `delta_plan_deletes_missing_overlay_add`（覆盖层新增项消失要 DEL）
+  - `compaction_materialize_keeps_results_consistent`（compaction 后条目升序/墓碑消失/新增可见/元数据取新值/目录表补齐）
+  - `overlay_limit_triggers_compaction_decision`（覆盖层超限判定，阈值为纯函数）
+  - `fast_refresh_debounce_interval`（去抖判定；间隔 ≥1 s）
+  - `delta_refresh_keeps_base_and_updates_queries`（集成：10 万+ 条索引刷新后 base 长度/条目不变，新增/删除/改大小在 query_with 里立即正确）
+  - `delta_refresh_rejects_massive_drops`（丢 >20% ⇒ 拒绝、base 原样、覆盖层与待落盘缓冲均为空）
+  - `delta_direct_child_ops_only_touch_overlay`（T1.3 定点更新只改覆盖层）
+  - `live_refresh_cost_probe`（#[ignore] 性能探针）
+
+### 4. 性能实测（cargo test --release --lib live_refresh_cost_probe -- --ignored --nocapture）
+
+合成索引 = 真实临时目录树 + `Z:/synth/...` 合成条目；每轮在脏目录里新建文件后调 `refresh_in_place`，20 次取 P50/P95。A/B 对照用 `RUST_SEEK_DELTA_REFRESH_MIN_ITEMS=99999999` 把同一规模切回旧「整表重建」路径。
+
+| 规模 | 路径 | 场景 | P50 | P95 |
+|---|---|---:|---:|---:|
+| 1,000,105 条 | **delta-only** | 1 个脏目录 | **830 µs** | **1,160 µs** |
+| 1,000,105 条 | delta-only | 50 个脏目录 | 13.1 ms | 17.2 ms |
+| 1,002,181 条 | 旧整表重建 | 1 个脏目录 | 15.9 ms | 16.3 ms |
+| **2,902,180 条** | **delta-only** | 1 个脏目录 | **866 µs** | **1,042 µs** |
+| **2,902,180 条** | 旧整表重建 | 1 个脏目录 | 44.6 ms | 60.4 ms |
+
+- **验收对照：1 个脏目录 P95 = 1.04 ms @2.9M 条 ≤ 15 ms 目标（余量 14×）**；相对同一探针里旧路径（44.6 ms）快 **43–58×**。50 个脏目录是补充口径（17.2 ms @1M），不在 15 ms 验收内。
+- 说明：探针的旧路径只包含「O(N) 重建条目表 + 归并」这一段（新建索引 blob 无空洞、脏子树小），所以 P95 60 ms 是**下界**；生产 165–223 ms 还包含长跑 blob 空洞触发的 `repack`（2.9M 条排序/搬运）与更大的脏子树枚举。delta 路径把这两项都绕开了：不重建表、不 repack。
+- CPU 推算（按 Lead 的 2.9M 真实写者口径）：改前 ≈ 38 次/分 × 0.19 s = 12.0% 单核（与实测 12–15% 吻合）；改后 ≈ 12 次/分 × ~1 ms = **0.02%**（即使刷新成本不降，仅去抖也已把 12% 压到 ≈3.8%）。预期空闲 CPU ≤5%（≥2% 更好）成立的前提是段数确实被合并到 ≤12/min——需部署后按下面步骤复测确认。
+
+### 5. 端到端复测步骤（Lead 部署新写者后）
+
+1. 6 分钟采样 `stats.json`/`seek --stats --json`：`delta_segments` 增量 **≤72 段**（≤12 段/分钟）、`last_refresh_us` 应从 165–223 ms 降到 **≤15,000 µs**（预期 <5,000）、`publish_count` 保持 0。
+2. 同步采 `telemetry --json`/进程 CPU：空闲 CPU **≤5%**。
+3. 新鲜度：在监听覆盖的目录下建唯一名文件，每 500 ms 跑 `seek --search <name> --roots <dir> --use-index --json`，要求 **≤3 s 命中**；同时确认不依赖写者下一轮刷新（第 2 节：journal + dirty marker）。
+4. 若段数仍 >12/min：先确认机器上只有**一个**写者（GUI）；两个写者会各自按 5 s 去抖 ⇒ 合计 24 段/分钟（进程内去抖不能跨进程合并，且各自内存视图必须自刷才不给假阴性）。
+
+### 5b. 本机隔离写者预演（2026-11-30 16:22–16:26，非部署环境；用户实例未动）
+
+- 做法：把真实缓存 base（470 MB）+ journal + publish-stamp 复制到 `target/verify-t11b-e2e`，用独立 `LOCALAPPDATA`/`RUST_SEEK_STATE_DIR`/`RUST_SEEK_INSTANCE_SUFFIX` 起第二个写者（`--hidden`，不抢用户实例租约、不写真实缓存）；3 分钟窗口采 `stats.json` + 进程 CPU，并在窗口内做一次「建文件 → 只读 CLI 轮询命中」。
+- 已知干扰：拷贝的 journal 带 47 分钟（15:33→16:20）积压的 **17,935 个脏目录**，首轮 catch-up 刷新耗时 **8.7 s**（delta 模式；这是「重启/接管」恢复成本，旧整表重建路径只会更差，不属于稳态口径）；同期用户实例与并行 cargo 构建都在写盘。
+- 窗口结果（含 catch-up，故是段数的上界）：`delta_segments` 0→10 = **3.3 段/分钟**（≤12/min ✓）、`publish_count`=0、`compactions`=0、`full_scans`=0。
+- 读者可见性：建唯一名文件后每 300 ms 跑 `seek --search <name> --roots <dir> --use-index --json`（同一隔离缓存），**706 ms 命中**（≤3 s ✓）；当时写者正卡在一个 8.7 s 的大刷新里，说明可见性走的是 journal + dirty marker，不依赖写者本轮刷新完成。
+- CPU：**77.5% 单核，不可作为稳态证据**——窗口含 47 min 积压 catch-up（多次秒级刷新）+ 本机并行构建的事件风暴；稳态 CPU 必须部署新写者后按 §5.1 复测。
+- 结论：段数 ≤12/min 与读者 ≤3 s 两项在隔离预演中成立；CPU ≤5% 目标待部署后确认。隔离目录保留在 `target/verify-t11b-e2e` 供 Lead 复查。
+
+### 6. 已知偏差 / 遗留
+
+- compaction 的「base + 覆盖层 → 新 base」合并**在索引锁内**完成（一次性 100–300 ms），不是任务书写的「锁外合并」：锁外合并需要复制整张条目表 ~90 MB + 路径池 ~450 MB 才能给读者一致快照，峰值内存翻倍；compaction 是阈值级低频事件（覆盖层 20 万条 / delta 32 MB / 8192 段），这次停顿可接受。若后续要压掉，可做「双快照 + 原子换指针」。
+- 小表（< 10 万条）仍是整表重建路径：有意保留（既有测试与极小索引更便宜），不是漏改。
+- 覆盖层上限 20 万条是「查询时遍历 added 做匹配」的成本上界，不是内存上界；超限即 compaction。
+- `refresh_in_place` 的「丢 >20% 拒绝」与旧路径同口径：用户真删掉一整棵大子树时会拒绝本次刷新并等全盘巡（旧行为，未在本切片改变）。
+- 真实 2.9M 写者的 `last_refresh_us` / delta 段数 / 空闲 CPU / ≤3 s 命中尚未在本切片实测（需部署新写者；本机唯一写者是用户实例，不能 kill）。
+- 重启/接管恢复成本：写者从一个很旧的 base（隔离预演里是 47 min 前）+ journal 回放恢复时，一次要枚举积压的约 1.8 万个脏目录（预演 8.7 s）。这是恢复路径而非稳态；旧整表重建路径同场景只会更差。若要压恢复时间，可把 journal 回放拆成多批（每批 ≤ 几千个目录）分批刷新，给查询/维护留出间隙。
+
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
-- 状态：⏳ 待实施
+- 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；T1.1c（compaction 策略 / v8 格式只读兼容）待实施。
+- 与规划稿的差异（以实测为准）：T1.1b 没有引入「独立有序段 / 归并视图」，而是在 T1.1a 的 `index-v1.delta` + 查询侧 overlay 之上把刷新改成「只产生 overlay 变更、base 冻结」，查询语义与区间定位完全不变，改动面更小。
 - **关键事实**：`refresh_in_place`（index.rs:2965）不是简单「整体重拼」——它已按区间复用旧表（`copy_gaps` + 路径追加到 blob 尾部），成本主要在：区间计算、`enumer_sub`/`keep_sub` 的 `prefix_bounds` 二分、以及**发布时整份缓存重写**（`publish_to`，1 MB 分块 + 有界 fsync）。
 - 因此本任务实际要解决两件事，不能混为一谈：
   1. **刷新成本**：实测 100–300 ms（文档口径）来自 760 万条的区间拼接与排序；Delta 化后目标 < 15 ms。注意条目表必须保持路径升序（`prefix_bounds` 依赖有序），所以 Delta **不能破坏 base 有序性**：增量条目要么作为独立有序段（`Vec<Item>` 局部排序 + 归并视图），要么改动查询层的区间定位逻辑。
@@ -185,6 +269,6 @@
 1. ✅ T1.4 stats（已提交 7c9f90a）
 2. ✅ T1.5 600 万合成基准（查询侧门槛 PASS）
 3. T1.3 盘根对账（两处 `NEED_FULL_SCAN` 同改）
-4. T1.1a 发布增量段（写盘放大，P0）→ T1.1b Delta 刷新（刷新 P95 ≤ 15 ms）→ T1.1c compaction + v8 兼容
+4. ✅ T1.1a 发布增量段（写盘放大，P0）→ ✅ T1.1b 刷新 Delta 化 + 事件合并去抖（刷新 P95 = 1.04 ms @2.9M 合成）→ ⏳ T1.1c compaction + v8 兼容
 5. T1.2 扩展名倒排（查询已达标，降为 P1）
 6. M2 前置：写者常驻 CPU 归因（当前 110–125% 单核，主线程隐藏态自旋 97.5% 归 M4 T4.1）
