@@ -15,6 +15,7 @@ pub mod mcp_install;
 pub mod mcp_output;
 pub mod ql;
 pub mod qos;
+pub mod rank;
 pub mod searcher;
 pub mod telemetry;
 pub mod updater;

@@ -13,6 +13,7 @@
 use crate::fastwalk::{self, Step};
 use crate::index;
 use crate::mcp_output::{self, FileEntry, OutputMode, RenderCtx, TextEntry};
+use crate::rank::{self, RankMode};
 use crate::integration;
 use crate::searcher::{
     path_is_system_root, path_is_user_library_noise, search_file, search_filename_meta_path,
@@ -21,7 +22,7 @@ use crate::searcher::{
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -159,7 +160,8 @@ index_maybe_stale:true means the result is usable but files created/renamed afte
                     "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; whole-drive searches take ~20-40s)." },
                     "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): hits grouped by parent directory, short tuples [name,size,mtime_unix,kind]; full: v5.14 one-object-per-file shape (compatibility escape hatch)." },
                     "max_output_chars": { "type": "integer", "default": 12000, "description": "Hard cap on this tool text in UTF-8 bytes (default 12000, max 200000, 0 = unlimited). Truncation happens at entry boundaries; the response then carries truncated/truncate_reason/next_cursor." },
-                    "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." }
+                    "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." },
+                    "rank": { "type": "string", "enum": ["relevance", "path", "recent"], "default": "relevance", "description": "Result ordering: relevance (default; exact/prefix/substring name hit, shallower path, fresher mtime, build dirs demoted) | path (v5.14 lexical path order) | recent (mtime desc). Ties always break on path asc. rank_scope tells whether ordering was global (index) or only within the collected page (walk)." }
                 },
                 "required": ["pattern"]
             }
@@ -190,7 +192,8 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
                     "fresh": { "type": "boolean", "default": false, "description": "Skip the name index entirely and walk the filesystem (always up to date; much slower on whole drives)." },
                     "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): hits grouped by parent directory, short tuples [name,size,mtime_unix,match_count,[[line,text],...]]; full: v5.14 shape." },
                     "max_output_chars": { "type": "integer", "default": 20000, "description": "Hard cap on this tool text in UTF-8 bytes (default 20000, max 200000, 0 = unlimited). Truncation happens at entry boundaries; the response then carries truncated/truncate_reason/next_cursor." },
-                    "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." }
+                    "cursor": { "type": "string", "description": "Opaque next_cursor from a previous truncated response. Continues from its offset; the token embeds the query, so other query params are ignored (if resent they must match the fingerprint)." },
+                    "rank": { "type": "string", "enum": ["relevance", "path", "recent"], "default": "relevance", "description": "Result ordering for the returned files: relevance (default) | path (v5.14 lexical order) | recent (mtime desc). Ties break on path asc." }
                 },
                 "required": ["pattern"]
             }
@@ -204,6 +207,45 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
             "name": "index_stats",
             "description": "Index metrics snapshot (read-only, no side effects): entries / dirs / cache_bytes / built_unix / mode / delta_len / tombstone_len / last_refresh_us / last_query_us / last_scanned / full_scans / publish_count / publish_bytes / load_ms. Counters are per-process (\"most recent\" / \"since start\"), so a reader process reports publish_count=0 and last_refresh_us=0. Loads the cache snapshot first (a plain file read) so the numbers are not all zero.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "read_snippet",
+            "description": "Read a line range from one text file (read-only; never indexes, never writes). Returns 1-based line numbers with their text. Binary files (NUL in the first 8 KB) are refused with E_BINARY_FILE; missing files E_NOT_FOUND; directories E_IS_DIRECTORY. Only the requested range is read (sequential BufReader), so huge files are fine. Lines longer than 2000 chars are truncated and flagged by line_truncated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path of the file to read." },
+                    "start_line": { "type": "integer", "description": "First line to return (1-based). Defaults to 1. Mutually exclusive with around_line." },
+                    "end_line": { "type": "integer", "description": "Last line to return (inclusive). Mutually exclusive with around_line." },
+                    "around_line": { "type": "integer", "description": "Center line: return it plus/minus context lines. Mutually exclusive with start_line/end_line." },
+                    "context": { "type": "integer", "default": 5, "description": "Lines before/after around_line (0-200, default 5). Only used with around_line." },
+                    "max_lines": { "type": "integer", "default": 200, "description": "Hard cap on returned lines (1-2000, default 200)." },
+                    "max_output_chars": { "type": "integer", "default": 12000, "description": "Hard cap on this tool text in UTF-8 bytes (default 12000, max 200000, 0 = unlimited). Truncation drops whole trailing lines and sets truncated/truncate_reason." },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default): lines as [line_no, text] pairs; full: [{n, text}] objects." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "recent_modified_files",
+            "description": "List files modified within the last N minutes (read-only). Defaults rank to recent (strict mtime descending). Served from the name index when it is available, otherwise from a bounded filesystem walk (source: index|walk tells which). All search_files filter/prune parameters apply: roots, exts, include_hidden, prune_system, skip_dirs. max_results caps the returned files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_minutes": { "type": "integer", "default": 60, "description": "Only files with mtime >= now - N minutes (1-10080, default 60)." },
+                    "roots": { "type": "array", "items": { "type": "string" }, "description": "Directories to scan. Defaults to the server's working directory (usually the current project); pass [\"C:/\",\"D:/\"] for whole-drive." },
+                    "exts": { "type": "array", "items": { "type": "string" }, "description": "Only keep these extensions (without dot), e.g. [\"rs\",\"toml\"]." },
+                    "max_results": { "type": "integer", "default": 50, "description": "Hard cap on returned files (1-500)." },
+                    "include_dirs": { "type": "boolean", "default": false, "description": "Also return directories (default false: files only)." },
+                    "include_hidden": { "type": "boolean", "default": false },
+                    "prune_system": { "type": "boolean", "default": true, "description": "Skip whole-machine noise under drive roots (C:\\Windows, Program Files, ...)." },
+                    "skip_dirs": { "type": "array", "items": { "type": "string" }, "description": "Extra directory names to prune, on top of the defaults." },
+                    "budget_ms": { "type": "integer", "default": 10000, "description": "Wall-clock budget for the walk fallback in ms (0 = unlimited)." },
+                    "rank": { "type": "string", "enum": ["recent", "relevance", "path"], "default": "recent", "description": "Ordering: recent (default, mtime desc) | relevance | path." },
+                    "output": { "type": "string", "enum": ["compact", "full"], "default": "compact" },
+                    "max_output_chars": { "type": "integer", "default": 12000, "description": "Hard cap on this tool text in UTF-8 bytes (default 12000, max 200000, 0 = unlimited)." }
+                }
+            }
         }
     ])
 }
@@ -334,6 +376,33 @@ impl ToolError {
             .with_suggestion("重试一次；若持续失败请记录参数与版本")
     }
 
+    fn invalid_argument(message: impl Into<String>, hint: impl Into<String>, suggestion: impl Into<String>) -> Self {
+        ToolError::new("E_INVALID_ARGUMENT", message)
+            .with_hint(hint)
+            .with_suggestion(suggestion)
+    }
+
+    fn file_not_found(path: &str) -> Self {
+        ToolError::new("E_NOT_FOUND", format!("file not found: {path}"))
+            .with_hint("path 不存在、拼写错误，或盘符/目录不可访问")
+            .with_suggestion("先用 search_files 确认绝对路径（正斜杠可直接用），再重试")
+    }
+
+    fn is_directory(path: &str) -> Self {
+        ToolError::new("E_IS_DIRECTORY", format!("path is a directory, not a file: {path}"))
+            .with_hint("read_snippet 只能读普通文件")
+            .with_suggestion("用 search_files 在该目录下找具体文件；读取目录请传文件路径")
+    }
+
+    fn binary_file(path: &str, at: usize) -> Self {
+        ToolError::new(
+            "E_BINARY_FILE",
+            format!("binary file refused (NUL byte at offset {at} in the first 8 KB): {path}"),
+        )
+        .with_hint("read_snippet 只读文本；前 8 KB 含 NUL 即判定为二进制（含 UTF-16 文本）")
+        .with_suggestion("改用 search_text 做内容检索，或换成对应的文本/UTF-8 文件")
+    }
+
     fn to_text(&self) -> String {
         json!({
             "schema_version": mcp_output::SCHEMA_VERSION,
@@ -370,6 +439,8 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     let body: Result<String, ToolError> = match name {
         "search_files" => run_search_files(&args),
         "search_text" => run_search_text(&args),
+        "read_snippet" => run_read_snippet(&args),
+        "recent_modified_files" => run_recent_modified_files(&args),
         "list_drives" => Ok(list_drives()),
         "index_stats" => {
             // 指标是「本进程最近一次」口径：先只读载入快照（不建库、不落盘），
@@ -449,18 +520,24 @@ fn finish_files(
     pattern: &str,
     roots: &[String],
     extras: Value,
-    entries: Vec<FileEntry>,
+    mut entries: Vec<FileEntry>,
     timed_out: bool,
     truncated: bool,
     truncate_reason: Option<&'static str>,
     snapshot_changed: bool,
+    rank_mode: RankMode,
+    rank_scope: &'static str,
+    literals: &[String],
 ) -> Result<String, ToolError> {
+    rank::sort_files(&mut entries, rank_mode, now_unix_secs(), literals);
     let mut head = extras.as_object().cloned().unwrap_or_default();
     head.insert("pattern".to_string(), json!(pattern));
     head.insert("roots".to_string(), json!(roots));
+    head.insert("rank".to_string(), json!(rank_mode.as_str()));
+    head.insert("rank_scope".to_string(), json!(rank_scope));
     head.insert("timed_out".to_string(), json!(timed_out));
     head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
-    let mut c = ctx.clone();
+    let mut c = ctx.clone().preserve();
     c.force_truncated = truncated;
     c.force_reason = truncate_reason;
     c.snapshot_changed = snapshot_changed;
@@ -474,18 +551,24 @@ fn finish_text(
     pattern: &str,
     roots: &[String],
     extras: Value,
-    entries: Vec<TextEntry>,
+    mut entries: Vec<TextEntry>,
     timed_out: bool,
     truncated: bool,
     truncate_reason: Option<&'static str>,
     snapshot_changed: bool,
+    rank_mode: RankMode,
+    rank_scope: &'static str,
+    literals: &[String],
 ) -> Result<String, ToolError> {
+    rank::sort_text(&mut entries, rank_mode, now_unix_secs(), literals);
     let mut head = extras.as_object().cloned().unwrap_or_default();
     head.insert("pattern".to_string(), json!(pattern));
     head.insert("roots".to_string(), json!(roots));
+    head.insert("rank".to_string(), json!(rank_mode.as_str()));
+    head.insert("rank_scope".to_string(), json!(rank_scope));
     head.insert("timed_out".to_string(), json!(timed_out));
     head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
-    let mut c = ctx.clone();
+    let mut c = ctx.clone().preserve();
     c.force_truncated = truncated;
     c.force_reason = truncate_reason;
     c.snapshot_changed = snapshot_changed;
@@ -666,6 +749,12 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
         }
     };
     let matcher = FileMatcher(&plan);
+    // T3.3：字面量来源 = 正则/语法解析出的词；取不到就只按深度/时近性打分。
+    let rank_mode = RankMode::parse(args.get("rank"));
+    let literals: Vec<String> = match &plan {
+        FilePlan::Regex { re, .. } => rank::regex_literal_terms(re),
+        FilePlan::Syntax(q) => q.as_simple_literal().into_iter().collect(),
+    };
     let roots = resolve_roots(args)?;
     let max_results = arg_usize(args, "max_results", 100, 1, 2000);
     let include_hidden = arg_bool(args, "include_hidden", false);
@@ -771,6 +860,9 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                                 truncated,
                                 if truncated { Some("max_results") } else { None },
                                 snap,
+                                rank_mode,
+                                if truncated { "page" } else { "global" },
+                                &literals,
                             );
                         }
                         seed = Some((hits, entries, 0, false));
@@ -801,6 +893,9 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                             truncated,
                             if truncated { Some("max_results") } else { None },
                             snap,
+                            rank_mode,
+                            if truncated { "page" } else { "global" },
+                            &literals,
                         );
                     }
                     // 可能过期 / 不完整：先试**只回放写者日志里的脏目录**。
@@ -854,6 +949,9 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                                 truncated,
                                 reason,
                                 snap,
+                                rank_mode,
+                                if truncated { "page" } else { "global" },
+                                &literals,
                             );
                         }
                     }
@@ -1004,6 +1102,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     let snap = snapshot_changed(cursor.as_ref(), count);
     finish_files(
         &ctx, start, &pattern, &roots, extras, entries, timed_out, truncated, reason, snap,
+        rank_mode, "page", &literals,
     )
 }
 
@@ -1013,6 +1112,9 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     let args: &Value = &effective_args;
     let pattern = arg_str(args, "pattern").ok_or_else(|| ToolError::missing_argument("pattern"))?;
     let re = build_regex(&pattern, true, arg_bool(args, "case_sensitive", false))?;
+    // T3.3：search_text 的排序按文件级名称质量打分（内容命中数不参与）。
+    let rank_mode = RankMode::parse(args.get("rank"));
+    let literals = rank::regex_literal_terms(&re);
     let roots = resolve_roots(args)?;
     let max_files = arg_usize(args, "max_files", 50, 1, 500);
     let per_file = arg_usize(args, "max_matches_per_file", 5, 1, 50);
@@ -1130,6 +1232,9 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
                         truncated,
                         reason,
                         snap,
+                        rank_mode,
+                        if truncated { "page" } else { "global" },
+                        &literals,
                     );
                 }
                 // 零命中且快照可能过期：落到下面的遍历兜底。
@@ -1242,6 +1347,413 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     let snap = snapshot_changed(cursor.as_ref(), count);
     finish_text(
         &ctx, start, &pattern, &roots, extras, entries, timed_out, truncated, reason, snap,
+        rank_mode, "page", &literals,
+    )
+}
+
+
+// ---------- read_snippet（T3.5） ----------
+
+const DEFAULT_MAX_CHARS_SNIPPET: usize = 12_000;
+const DEFAULT_MAX_CHARS_RECENT: usize = 12_000;
+/// 每行文本上限：超过即截断并置 line_truncated（设计文档 §2.4 read_snippet 口径）。
+const SNIPPET_MAX_LINE_CHARS: usize = 2_000;
+/// 二进制嗅探窗口：前 8 KB 含 NUL 即判二进制。
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+/// 索引路径取「近期文件」候选的上限（与内容搜索的候选上限同量级）；
+/// 撞上限只能说明候选集不全，如实置 truncated，不假装全局最优。
+const RECENT_INDEX_CANDIDATE_CAP: usize = 200_000;
+
+/// 读文件片段：只读、不进索引、不写盘；只顺序读到所需区间（不整文件 load）。
+fn run_read_snippet(args: &Value) -> Result<String, ToolError> {
+    let path_raw = arg_str(args, "path").ok_or_else(|| ToolError::missing_argument("path"))?;
+    let path = PathBuf::from(&path_raw);
+    if !path.is_absolute() {
+        return Err(ToolError::invalid_argument(
+            format!("path must be absolute (got {path_raw:?})"),
+            "read_snippet 只接受绝对路径（正斜杠/反斜杠皆可）",
+            "先用 search_files 拿到绝对路径，例如 F:/projects/rust-seek/src/lib.rs",
+        ));
+    }
+    let start_arg = arg_opt_usize(args, "start_line");
+    let end_arg = arg_opt_usize(args, "end_line");
+    let around_arg = arg_opt_usize(args, "around_line");
+    if around_arg.is_some() && (start_arg.is_some() || end_arg.is_some()) {
+        return Err(ToolError::invalid_argument(
+            "around_line is mutually exclusive with start_line/end_line",
+            "around_line 模式读「该行 ± context」，与显式区间不能同时给",
+            "二选一：要么 around_line + context，要么 start_line/end_line",
+        ));
+    }
+    let context = arg_usize(args, "context", 5, 0, 200);
+    let max_lines = arg_usize(args, "max_lines", 200, 1, 2_000);
+    let output_mode = OutputMode::parse(args.get("output"));
+    let max_chars = arg_max_output_chars(args, DEFAULT_MAX_CHARS_SNIPPET);
+
+    let (want_start, want_end) = match around_arg {
+        Some(center) => {
+            let c = center.max(1);
+            (c.saturating_sub(context).max(1), Some(c + context))
+        }
+        None => (start_arg.unwrap_or(1).max(1), end_arg),
+    };
+    if let Some(e) = want_end {
+        if e < want_start {
+            return Err(ToolError::invalid_argument(
+                format!("end_line ({e}) < start_line ({want_start})"),
+                "行号区间是 1-based 闭区间，结束行必须 >= 开始行",
+                "调整 start_line/end_line，或改用 around_line",
+            ));
+        }
+    }
+
+    let not_found = |e: &std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => ToolError::file_not_found(&path_raw),
+        _ => ToolError::invalid_argument(
+            format!("cannot stat {path_raw}: {e}"),
+            "目标路径不可访问（权限 / 盘未挂载 / 路径非法）",
+            "确认路径存在且当前用户可读后重试",
+        ),
+    };
+    let meta = std::fs::metadata(&path).map_err(|e| not_found(&e))?;
+    if meta.is_dir() {
+        return Err(ToolError::is_directory(&path_raw));
+    }
+    if !meta.is_file() {
+        return Err(ToolError::invalid_argument(
+            format!("not a regular file: {path_raw}"),
+            "read_snippet 拒绝特殊设备 / 管道 / 目录，只读普通文件",
+            "换一个普通文件路径",
+        ));
+    }
+    let file = std::fs::File::open(&path).map_err(|e| not_found(&e))?;
+    let mut reader = BufReader::new(file);
+    // 二进制嗅探：前 8 KB 含 NUL（含 UTF-16 文本）直接结构化拒绝。
+    let mut sniff = vec![0u8; BINARY_SNIFF_BYTES];
+    let n = reader
+        .read(&mut sniff)
+        .map_err(|e| not_found(&e))?;
+    if let Some(pos) = sniff[..n].iter().position(|&b| b == 0) {
+        return Err(ToolError::binary_file(&path_raw, pos));
+    }
+    // 把已读的前缀接回剩余流，后续按行顺序读（超大文件也只读到需要的区间）。
+    let prefix = std::io::Cursor::new(sniff[..n].to_vec());
+    let mut lines_reader = BufReader::new(prefix.chain(reader));
+
+    let mut line_no: usize = 0;
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut line_truncated = false;
+    let mut total_known: Option<usize> = None;
+    let mut truncated = false;
+    let mut truncate_reason: Option<&'static str> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        let read = lines_reader.read_until(b'\n', &mut buf).map_err(|e| {
+            ToolError::invalid_argument(
+                format!("read error on {path_raw}: {e}"),
+                "读取中途失败（文件被占用 / 设备错误）",
+                "稍后重试，或换成 search_text 检索",
+            )
+        })?;
+        if read == 0 {
+            total_known = Some(line_no);
+            break;
+        }
+        line_no += 1;
+        if line_no < want_start {
+            continue;
+        }
+        // 显式区间读完后停止：这是调用方要的窗口，不算截断。
+        if want_end.map_or(false, |e| line_no > e) {
+            break;
+        }
+        if out.len() >= max_lines {
+            truncated = true;
+            truncate_reason = Some("max_lines");
+            break;
+        }
+        while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+            buf.pop();
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let text = if text.chars().count() > SNIPPET_MAX_LINE_CHARS {
+            line_truncated = true;
+            text.chars().take(SNIPPET_MAX_LINE_CHARS).collect()
+        } else {
+            text
+        };
+        out.push((line_no, text));
+    }
+
+    let make = |lines: &[(usize, String)],
+                truncated: bool,
+                reason: Option<&'static str>|
+     -> Result<String, ToolError> {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "schema_version".to_string(),
+            json!(mcp_output::SCHEMA_VERSION),
+        );
+        m.insert("mode".to_string(), json!(output_mode.as_str()));
+        m.insert("path".to_string(), json!(path_raw));
+        m.insert("start_line".to_string(), json!(want_start));
+        let end_line = lines
+            .last()
+            .map(|(n, _)| *n)
+            .unwrap_or_else(|| want_start.saturating_sub(1));
+        m.insert("end_line".to_string(), json!(end_line));
+        m.insert(
+            "total_lines_known".to_string(),
+            total_known.map_or(Value::Null, |t| json!(t)),
+        );
+        m.insert("truncated".to_string(), json!(truncated));
+        if let Some(r) = reason {
+            m.insert("truncate_reason".to_string(), json!(r));
+        }
+        m.insert("line_truncated".to_string(), json!(line_truncated));
+        m.insert("max_output_chars".to_string(), json!(max_chars));
+        let lines_value: Vec<Value> = match output_mode {
+            OutputMode::Full => lines
+                .iter()
+                .map(|(n, text)| json!({ "n": n, "text": text }))
+                .collect(),
+            OutputMode::Compact => lines
+                .iter()
+                .map(|(n, text)| json!([n, text]))
+                .collect(),
+        };
+        m.insert("lines".to_string(), Value::Array(lines_value));
+        Ok(Value::Object(m).to_string())
+    };
+
+    let full = make(&out, truncated, truncate_reason)?;
+    if max_chars == 0 || full.len() <= max_chars {
+        return Ok(full);
+    }
+    // 预算截断：按整行二分出最大可放下的前缀（结尾更长，长度随行数单调）。
+    let mut lo = 0usize;
+    let mut hi = out.len();
+    let mut best: Option<usize> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let probe = make(&out[..mid], true, Some("max_output_chars"))?;
+        if probe.len() <= max_chars {
+            best = Some(mid);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    match best {
+        Some(k) => make(&out[..k], true, Some("max_output_chars")),
+        None => {
+            let header_len = make(&[], false, None)?.len();
+            let min_needed = make(&out[..1.min(out.len())], true, Some("max_output_chars"))?.len();
+            Err(ToolError::output_too_small(max_chars, header_len, min_needed))
+        }
+    }
+}
+
+
+// ---------- recent_modified_files（T3.6） ----------
+
+/// 匹配一切的 ItemMatcher：recent 只需要「索引里的候选」，mtime 过滤在拿回之后做。
+struct MatchAll;
+
+impl crate::index::ItemMatcher for MatchAll {
+    fn matches(&self, _name: &str, _path: &str) -> bool {
+        true
+    }
+}
+
+/// 近期改动文件：索引可用时用 index::query_with + 匹配一切拿候选，再按 mtime 过滤/
+/// 排序；索引不可用（返回 None）或根未被索引覆盖时回退有界遍历，并在 source 里标注。
+fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
+    let now = now_unix_secs();
+    let since_minutes = arg_usize(args, "since_minutes", 60, 1, 10_080) as u64;
+    let since = now.saturating_sub(since_minutes * 60);
+    let roots = resolve_roots(args)?;
+    let exts = lower_list(args, "exts");
+    let max_results = arg_usize(args, "max_results", 50, 1, 500);
+    let include_dirs = arg_bool(args, "include_dirs", false);
+    let include_hidden = arg_bool(args, "include_hidden", false);
+    let prune_system = arg_bool(args, "prune_system", true);
+    let budget_ms = arg_usize(args, "budget_ms", 10_000, 0, 600_000) as u128;
+    let skip = skip_set(args);
+    let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
+    let unreadable_roots: Vec<String> = roots
+        .iter()
+        .filter(|r| std::fs::read_dir(r.as_str()).is_err())
+        .cloned()
+        .collect();
+    // 默认 recent（纯 mtime 降序）；显式 rank=relevance/path 时尊重调用方。
+    let rank_mode = if args.get("rank").is_some() {
+        RankMode::parse(args.get("rank"))
+    } else {
+        RankMode::Recent
+    };
+    let output_mode = OutputMode::parse(args.get("output"));
+    let max_chars = arg_max_output_chars(args, DEFAULT_MAX_CHARS_RECENT);
+    let params_fp = query_fingerprint("recent_modified_files", args);
+    let ctx = RenderCtx::new(
+        "recent_modified_files",
+        output_mode,
+        max_chars,
+        0,
+        &params_fp,
+        now,
+        Some(args),
+    );
+
+    let start = Instant::now();
+    let mut files: Vec<FileEntry> = Vec::new();
+    let mut source = "walk";
+    let mut extras_meta: Option<(u64, u128, bool)> = None;
+    let mut cand_truncated = false;
+
+    // 整盘根才主动建索引；子目录根只在进程里已有索引时借用（索引是快照，
+    // 刚改过的文件可能还没进去，所以不为了 recent 冷启动一趟 ~20s 的整盘建库）。
+    let is_drive_query = roots_are_drives(&roots);
+    if is_drive_query {
+        index::ensure_ready();
+    }
+    let budget = if budget_ms > 0 {
+        Some(Duration::from_millis(budget_ms as u64))
+    } else {
+        None
+    };
+    if let Some((hits, entries, age, trunc, complete)) = index::query_with(
+        &MatchAll,
+        &roots,
+        &exts,
+        RECENT_INDEX_CANDIDATE_CAP,
+        budget,
+    ) {
+        if complete {
+            source = "index";
+            cand_truncated = trunc;
+            extras_meta = Some((entries, age, complete));
+            files = hits
+                .into_iter()
+                .filter(|h| (include_dirs || !h.is_dir) && h.mtime >= since)
+                .map(|h| file_entry(&h))
+                .collect();
+        }
+    }
+
+    let mut scanned: u64 = 0;
+    let mut timed_out = false;
+    if source == "walk" {
+        // 索引不可用 / 根未被索引覆盖：有界遍历兜底（source:"walk" 如实标注）。
+        let out: Arc<Mutex<Vec<FileEntry>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let timed = Arc::new(AtomicBool::new(false));
+        let cap_hit = Arc::new(AtomicBool::new(false));
+        let out_c = out.clone();
+        let stop_c = stop.clone();
+        let timed_c = timed.clone();
+        let cap_c = cap_hit.clone();
+        let skip_c = skip.clone();
+        let exts_c = exts.clone();
+        let walk_start = Instant::now();
+        scanned = walk_roots(&roots, include_hidden, stop.clone(), move |path, info| {
+            if budget_ms > 0 && walk_start.elapsed().as_millis() >= budget_ms {
+                timed_c.store(true, Ordering::Relaxed);
+                return Step::Quit;
+            }
+            if prune_system && info.depth > 0 && path_is_system_root(path) {
+                return if info.is_dir { Step::Skip } else { Step::Continue };
+            }
+            if is_skipped(path, &skip_c) {
+                return if info.is_dir { Step::Skip } else { Step::Continue };
+            }
+            if info.is_dir {
+                if !include_dirs {
+                    return Step::Continue;
+                }
+            } else if !exts_c.is_empty() && !ext_matches(path, &exts_c) {
+                return Step::Continue;
+            }
+            let mtime = mtime_secs(info.modified);
+            if mtime < since {
+                return Step::Continue;
+            }
+            let mut guard = out_c.lock().unwrap();
+            guard.push(FileEntry {
+                path: path.to_string_lossy().replace('\\', "/"),
+                size: info.size,
+                is_dir: info.is_dir,
+                mtime_unix: mtime,
+            });
+            let full = guard.len() >= RECENT_INDEX_CANDIDATE_CAP;
+            drop(guard);
+            if full {
+                cap_c.store(true, Ordering::Relaxed);
+                stop_c.store(true, Ordering::Relaxed);
+                Step::Quit
+            } else {
+                Step::Continue
+            }
+        });
+        timed_out = timed.load(Ordering::Relaxed);
+        cand_truncated = cap_hit.load(Ordering::Relaxed);
+        files = out.lock().map(|g| g.clone()).unwrap_or_default();
+    }
+
+    // 先按排序模式排好再截断：max_results 截掉的必须是最不相关/最旧的尾巴。
+    rank::sort_files(&mut files, rank_mode, now, &[]);
+    let matched_total = files.len();
+    let truncated = timed_out || cand_truncated || matched_total > max_results;
+    if files.len() > max_results {
+        files.truncate(max_results);
+    }
+    let reason = if truncated {
+        Some(if timed_out { "timed_out" } else { "max_results" })
+    } else {
+        None
+    };
+    // 被候选上限截断时排序只对候选集成立，不能宣称全局最优。
+    let rank_scope = if source == "index" && !cand_truncated {
+        "global"
+    } else {
+        "page"
+    };
+    let mut extras = match (source, extras_meta) {
+        ("index", Some((entries, age, complete))) => {
+            index_extras(entries, age, complete, false, "index")
+        }
+        _ => json!({
+            "source": "walk",
+            "index_state": index::status(),
+            "scanned": scanned,
+            "unreadable_roots": unreadable_roots,
+            "index_complete": false,
+            "index_stale": false,
+        }),
+    };
+    if let Some(o) = extras.as_object_mut() {
+        o.insert("since_minutes".to_string(), json!(since_minutes));
+        o.insert("since_unix".to_string(), json!(since));
+        o.insert("matched_total".to_string(), json!(matched_total));
+    }
+
+    finish_files(
+        &ctx,
+        start,
+        "",
+        &roots,
+        extras,
+        files,
+        timed_out,
+        truncated,
+        reason,
+        false,
+        rank_mode,
+        rank_scope,
+        &[],
     )
 }
 
@@ -1342,6 +1854,11 @@ fn arg_usize(args: &Value, key: &str, default: usize, lo: usize, hi: usize) -> u
         .and_then(Value::as_u64)
         .map(|v| (v as usize).clamp(lo, hi))
         .unwrap_or(default)
+}
+
+/// 可选整数参数（不夹取）：用于区分「没传」与「传了 0」。
+fn arg_opt_usize(args: &Value, key: &str) -> Option<usize> {
+    args.get(key).and_then(Value::as_u64).map(|v| v as usize)
 }
 
 fn lower_list(args: &Value, key: &str) -> HashSet<String> {
@@ -1729,7 +2246,281 @@ mod tests {
             json!({ "pattern": "other_", "roots": [p], "cursor": tok }),
         );
         assert_eq!(error_code(&bad), "E_CURSOR_EXPIRED");
-    }}
+    }
+
+    // ---------- M3 T3.3 / T3.5 / T3.6：相关性排序 / read_snippet / recent_modified_files ----------
+
+    fn m3b_dir(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rust-seek-m3b-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("create m3b dir");
+        root
+    }
+
+    fn write_fixture(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, body.as_bytes()).expect("write fixture file");
+    }
+
+    fn set_mtime(path: &Path, unix: u64) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for set_modified");
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(unix))
+            .expect("set mtime");
+    }
+
+    fn numbered_body(n: usize) -> String {
+        (1..=n).map(|i| format!("line{i}\n")).collect()
+    }
+
+    #[test]
+    fn read_snippet_returns_requested_range() {
+        let root = m3b_dir("snippet-range");
+        let p = root.join("sample.txt");
+        write_fixture(&p, &numbered_body(10));
+        let r = call_tool_json(
+            "read_snippet",
+            json!({ "path": fwd(&p), "start_line": 3, "end_line": 5 }),
+        );
+        let doc = result_doc(&r);
+        assert_eq!(doc["schema_version"], json!(2));
+        assert_eq!(doc["mode"], json!("compact"));
+        assert_eq!(doc["start_line"], json!(3));
+        assert_eq!(doc["end_line"], json!(5));
+        // 显式区间只读到所需行，总行数未知（不整文件扫）
+        assert_eq!(doc["total_lines_known"], Value::Null);
+        assert_eq!(doc["truncated"], json!(false));
+        assert_eq!(doc["lines"], json!([[3, "line3"], [4, "line4"], [5, "line5"]]));
+    }
+
+    #[test]
+    fn read_snippet_reads_to_eof_and_reports_total() {
+        let root = m3b_dir("snippet-eof");
+        let p = root.join("sample.txt");
+        write_fixture(&p, &numbered_body(10));
+        let doc = result_doc(&call_tool_json(
+            "read_snippet",
+            json!({ "path": fwd(&p), "start_line": 8 }),
+        ));
+        assert_eq!(doc["start_line"], json!(8));
+        assert_eq!(doc["end_line"], json!(10));
+        assert_eq!(doc["total_lines_known"], json!(10));
+        assert_eq!(doc["truncated"], json!(false));
+        assert_eq!(doc["lines"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn read_snippet_around_line_and_mutual_exclusion() {
+        let root = m3b_dir("snippet-around");
+        let p = root.join("sample.txt");
+        write_fixture(&p, &numbered_body(10));
+        let doc = result_doc(&call_tool_json(
+            "read_snippet",
+            json!({ "path": fwd(&p), "around_line": 5, "context": 1 }),
+        ));
+        assert_eq!(doc["start_line"], json!(4));
+        assert_eq!(doc["end_line"], json!(6));
+        assert_eq!(doc["lines"], json!([[4, "line4"], [5, "line5"], [6, "line6"]]));
+        let bad = call_tool_json(
+            "read_snippet",
+            json!({ "path": fwd(&p), "around_line": 5, "start_line": 1 }),
+        );
+        assert_eq!(error_code(&bad), "E_INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn read_snippet_rejects_binary_file() {
+        let root = m3b_dir("snippet-bin");
+        let p = root.join("blob.bin");
+        std::fs::write(&p, [0x41u8, 0x00, 0x42, 0x43]).expect("write binary fixture");
+        let bad = call_tool_json("read_snippet", json!({ "path": fwd(&p) }));
+        assert_eq!(error_code(&bad), "E_BINARY_FILE");
+    }
+
+    #[test]
+    fn read_snippet_missing_file_and_directory() {
+        let root = m3b_dir("snippet-missing");
+        let missing = root.join("nope.txt");
+        assert_eq!(
+            error_code(&call_tool_json("read_snippet", json!({ "path": fwd(&missing) }))),
+            "E_NOT_FOUND"
+        );
+        assert_eq!(
+            error_code(&call_tool_json("read_snippet", json!({ "path": fwd(&root) }))),
+            "E_IS_DIRECTORY"
+        );
+    }
+
+    #[test]
+    fn read_snippet_truncates_by_output_budget() {
+        let root = m3b_dir("snippet-budget");
+        let p = root.join("long.txt");
+        let body: String = (0..100)
+            .map(|i| format!("line{i:03}_{}\n", "x".repeat(70)))
+            .collect();
+        write_fixture(&p, &body);
+        let r = call_tool_json(
+            "read_snippet",
+            json!({ "path": fwd(&p), "max_output_chars": 600 }),
+        );
+        let text = result_text(&r).to_string();
+        assert!(text.len() <= 600, "工具文本 {} B > cap 600", text.len());
+        let doc = result_doc(&r);
+        assert_eq!(doc["truncated"], json!(true));
+        assert_eq!(doc["truncate_reason"], json!("max_output_chars"));
+        assert!(doc["end_line"].as_u64().unwrap() < 100);
+    }
+
+    #[test]
+    fn read_snippet_max_lines_and_line_truncation() {
+        let root = m3b_dir("snippet-lines");
+        let p = root.join("big.txt");
+        let mut body = format!("{}\n", "a".repeat(2500));
+        for i in 2..=10 {
+            body.push_str(&format!("line{i}\n"));
+        }
+        write_fixture(&p, &body);
+        let doc = result_doc(&call_tool_json(
+            "read_snippet",
+            json!({ "path": fwd(&p), "max_lines": 3 }),
+        ));
+        assert_eq!(doc["lines"].as_array().unwrap().len(), 3);
+        assert_eq!(doc["truncated"], json!(true));
+        assert_eq!(doc["truncate_reason"], json!("max_lines"));
+        assert_eq!(doc["line_truncated"], json!(true));
+        assert_eq!(
+            doc["lines"][0][1].as_str().unwrap().chars().count(),
+            SNIPPET_MAX_LINE_CHARS
+        );
+    }
+
+    #[test]
+    fn rank_relevance_reorders_versus_path() {
+        let root = m3b_dir("rank");
+        // build 不在默认剪枝名单里（target 会被遍历整棵剪掉），但属于构建目录。
+        // 字典序 build/ < src/；相关性应把源码目录的同名文件排在构建产物前。
+        write_fixture(&root.join("build/cargo.rs"), "x");
+        write_fixture(&root.join("src/cargo.rs"), "x");
+        let p = fwd(&root);
+        let path_doc = result_doc(&call_tool_json(
+            "search_files",
+            json!({ "pattern": "cargo", "roots": [p.clone()], "rank": "path" }),
+        ));
+        let rel_doc = result_doc(&call_tool_json(
+            "search_files",
+            json!({ "pattern": "cargo", "roots": [p], "rank": "relevance" }),
+        ));
+        let path_first = doc_paths(&path_doc)[0].clone();
+        let rel_first = doc_paths(&rel_doc)[0].clone();
+        assert!(
+            path_first.ends_with("build/cargo.rs"),
+            "rank=path 应为字典序: {path_first}"
+        );
+        assert!(
+            rel_first.ends_with("src/cargo.rs"),
+            "rank=relevance 应把源码目录排在构建产物前: {rel_first}"
+        );
+        assert_eq!(rel_doc["rank"], json!("relevance"));
+        // 遍历路径在 max_results 处早停，只能声称「已收集集合内」排序
+        assert_eq!(rel_doc["rank_scope"], json!("page"));
+    }
+
+    #[test]
+    fn rank_recent_mode_is_mtime_desc() {
+        let root = m3b_dir("rank-recent");
+        let now = now_unix_secs();
+        let old = root.join("rf_old.rs");
+        let mid = root.join("rf_mid.rs");
+        let new = root.join("rf_new.rs");
+        for (p, age) in [(&old, 7200u64), (&mid, 3600), (&new, 60)] {
+            write_fixture(p, "x");
+            set_mtime(p, now - age);
+        }
+        let doc = result_doc(&call_tool_json(
+            "search_files",
+            json!({ "pattern": "rf_", "roots": [fwd(&root)], "rank": "recent" }),
+        ));
+        let paths = doc_paths(&doc);
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(paths[0].ends_with("rf_new.rs"), "{paths:?}");
+        assert!(paths[1].ends_with("rf_mid.rs"), "{paths:?}");
+        assert!(paths[2].ends_with("rf_old.rs"), "{paths:?}");
+        assert_eq!(doc["rank"], json!("recent"));
+    }
+
+    #[test]
+    fn recent_modified_files_filters_and_sorts_by_mtime() {
+        let root = m3b_dir("recent");
+        let now = now_unix_secs();
+        let fresh = root.join("fresh.txt");
+        let older = root.join("older.txt");
+        let stale = root.join("stale.txt");
+        for (p, age) in [(&fresh, 60u64), (&older, 3600), (&stale, 9000)] {
+            write_fixture(p, "x");
+            set_mtime(p, now - age);
+        }
+        let doc = result_doc(&call_tool_json(
+            "recent_modified_files",
+            json!({ "roots": [fwd(&root)], "since_minutes": 120, "max_results": 10 }),
+        ));
+        let paths = doc_paths(&doc);
+        assert_eq!(doc["since_minutes"], json!(120));
+        assert_eq!(doc["rank"], json!("recent"));
+        assert_eq!(doc["count"], json!(2), "{paths:?}");
+        assert!(paths[0].ends_with("fresh.txt"), "{paths:?}");
+        assert!(paths[1].ends_with("older.txt"), "{paths:?}");
+    }
+
+    #[test]
+    fn recent_modified_files_respects_exts_and_include_dirs() {
+        let root = m3b_dir("recent-exts");
+        let now = now_unix_secs();
+        let rs = root.join("a.rs");
+        let txt = root.join("b.txt");
+        write_fixture(&rs, "x");
+        write_fixture(&txt, "x");
+        set_mtime(&rs, now - 30);
+        set_mtime(&txt, now - 30);
+        std::fs::create_dir_all(root.join("sub")).expect("create subdir");
+        let doc = result_doc(&call_tool_json(
+            "recent_modified_files",
+            json!({ "roots": [fwd(&root)], "exts": ["rs"], "include_dirs": true, "since_minutes": 60, "max_results": 10 }),
+        ));
+        let paths = doc_paths(&doc);
+        assert!(paths.iter().any(|p| p.ends_with("a.rs")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("b.txt")), "{paths:?}");
+        assert!(
+            paths.iter().any(|p| p.ends_with("/sub")),
+            "include_dirs=true 应包含目录: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn recent_modified_files_truncates_with_matched_total() {
+        let root = m3b_dir("recent-trunc");
+        let now = now_unix_secs();
+        for i in 0..5u64 {
+            let p = root.join(format!("f{i}.txt"));
+            write_fixture(&p, "x");
+            set_mtime(&p, now - 10 - i);
+        }
+        let doc = result_doc(&call_tool_json(
+            "recent_modified_files",
+            json!({ "roots": [fwd(&root)], "max_results": 2, "since_minutes": 60 }),
+        ));
+        assert_eq!(doc["count"], json!(2));
+        assert_eq!(doc["truncated"], json!(true));
+        assert_eq!(doc["truncate_reason"], json!("max_results"));
+        assert_eq!(doc["matched_total"], json!(5));
+    }
+}
 
 // ---------- CLI 入口（src/cli.rs 用：不启动 GUI 的一次性搜索） ----------
 // 直接复用 MCP 的同一套实现，保证 CLI / MCP / GUI 结果口径一致。
@@ -1744,6 +2535,10 @@ pub(crate) fn cli_search_files(args: &Value) -> Result<String, String> {
     if a.get("max_output_chars").is_none() {
         a["max_output_chars"] = json!(0);
     }
+    // CLI 默认保持 v5.14 的路径序（MCP 默认 relevance 不改变既有脚本行为）
+    if a.get("rank").is_none() {
+        a["rank"] = json!("path");
+    }
     run_search_files(&a).map_err(|e| e.message)
 }
 
@@ -1754,6 +2549,9 @@ pub(crate) fn cli_search_text(args: &Value) -> Result<String, String> {
     }
     if a.get("max_output_chars").is_none() {
         a["max_output_chars"] = json!(0);
+    }
+    if a.get("rank").is_none() {
+        a["rank"] = json!("path");
     }
     run_search_text(&a).map_err(|e| e.message)
 }

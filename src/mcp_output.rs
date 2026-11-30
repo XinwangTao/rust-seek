@@ -88,6 +88,8 @@ pub struct RenderCtx<'a> {
     pub force_reason: Option<&'a str>,
     /// 本次查询与 cursor 记录的命中总数不同（索引在两次调用间刷新）。
     pub snapshot_changed: bool,
+    /// 调用方已按业务排序（T3.3 relevance/recent）排好序：渲染层不再按 path 重排。
+    pub preserve_order: bool,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -112,7 +114,14 @@ impl<'a> RenderCtx<'a> {
             force_truncated: false,
             force_reason: None,
             snapshot_changed: false,
+            preserve_order: false,
         }
+    }
+
+    /// 保持调用方给定的条目顺序（T3.3 相关性/时近性排序），渲染层不再按 path 重排。
+    pub fn preserve(mut self) -> Self {
+        self.preserve_order = true;
+        self
     }
 }
 
@@ -135,7 +144,9 @@ pub fn render_files(
     ctx: &RenderCtx,
 ) -> Result<String, RenderError> {
     let mut sorted: Vec<FileEntry> = entries.to_vec();
-    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    if !ctx.preserve_order {
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     render(head, &sorted, ctx, |items: &[FileEntry], s: usize, e: usize| match ctx.mode {
         OutputMode::Full => ("files", Value::Array(items[s..e].iter().map(full_file_value).collect())),
         OutputMode::Compact => (
@@ -152,7 +163,9 @@ pub fn render_text(
     ctx: &RenderCtx,
 ) -> Result<String, RenderError> {
     let mut sorted: Vec<TextEntry> = entries.to_vec();
-    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    if !ctx.preserve_order {
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     render(head, &sorted, ctx, |items: &[TextEntry], s: usize, e: usize| match ctx.mode {
         OutputMode::Full => ("files", Value::Array(items[s..e].iter().map(full_text_value).collect())),
         OutputMode::Compact => (
@@ -948,6 +961,48 @@ mod tests {
             .find(|f| f["path"] == json!("F:/projects/rust-seek/unknown.txt"))
             .unwrap();
         assert!(entry["modified"].is_null());
+    }
+
+    /// T3.3：调用方已按 relevance/recent 排好序时，渲染层必须原样保留（不再按 path 重排），
+    /// 否则相关性排序在输出阶段被静默丢弃。
+    #[test]
+    fn preserve_order_keeps_caller_order() {
+        let files = vec![
+            FileEntry {
+                path: "F:/projects/rust-seek/z_last.rs".to_string(),
+                size: 1,
+                is_dir: false,
+                mtime_unix: fixed_mtime(1),
+            },
+            FileEntry {
+                path: "F:/projects/rust-seek/a_first.rs".to_string(),
+                size: 2,
+                is_dir: false,
+                mtime_unix: fixed_mtime(2),
+            },
+        ];
+        let preserved: Value = serde_json::from_str(
+            &render_files(&head(), &files, &ctx(OutputMode::Full, 0).preserve()).unwrap(),
+        )
+        .unwrap();
+        let order: Vec<&str> = preserved["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, vec!["F:/projects/rust-seek/z_last.rs", "F:/projects/rust-seek/a_first.rs"]);
+        // 未显式 preserve 时仍是确定性的 path 升序（旧行为）
+        let sorted: Value =
+            serde_json::from_str(&render_files(&head(), &files, &ctx(OutputMode::Full, 0)).unwrap())
+                .unwrap();
+        let order: Vec<&str> = sorted["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, vec!["F:/projects/rust-seek/a_first.rs", "F:/projects/rust-seek/z_last.rs"]);
     }
 }
 

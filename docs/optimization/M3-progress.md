@@ -59,3 +59,72 @@
 - 未对真实客户端配置执行写入（本切片只 dry-run + 临时目录单测，安全约束）；因此「客户端能否实际拉起 MCP server」未在真机客户端验证。
 - 未做 claude-code（其注册走 claude mcp add，属于独立入口，本任务卡未要求）；Windsurf/Cline 路径按 §2.6/任务卡实现，未在真机客户端验证加载。
 - --exe 指向 seek.exe 时只告警不阻断（默认路径保证指向 rust-seek.exe）。
+
+## T3.3 相关性排序（完成）
+
+**目标**：搜索结果按「名字命中质量 + 路径位置 + 时近性」排序，Agent 首屏就是它要的；旧顺序可复现；范围差异如实标注。
+
+### 改动
+- 新增 `src/rank.rs`（lib.rs 注册 `pub mod rank;`）：纯函数 `score_hit(name, path, mtime_unix, now, is_dir, literal_terms) -> i32`（无 I/O、now 注入、可单测）：
+  - 名称质量**取最高档**：精确名 +1000（全名 / 去扩展名各算，大小写不敏感）、前缀 +700、子串 +500；词边界（`-` `_` `.` 空格之后或名字开头）+100；短名（≤32 字符）+50。
+  - 惩罚：深度 −20/层（封顶 −100）；构建目录（target/node_modules/.git/dist/build/out）**仅在同名命中时** −300；目录 −50。
+  - 时近性：mtime ≤1d +120 / ≤7d +80 / ≤30d +40（mtime=0 未知不吃分）。
+  - `RankMode::{Relevance,Path,Recent}` + `sort_files/sort_text`：relevance=score 降序、recent=mtime 降序，同分一律 path 升序（确定性 tie-break）。
+  - `regex_literal_terms(re)`：仅 `index::safe_literal` 认可的模式提取字面量（转义反转义）；语法查询仅 `as_simple_literal()` 可提取，多条件/通配符按「无字面量」降级为深度+时近性（设计文档 §2.3 允许的降级）。
+- `src/mcp_output.rs`：`RenderCtx` 新增 `preserve_order` + `.preserve()`；调用方已排序时渲染层不再按 path 重排（cursor 的 offset 仍按同一顺序）。
+- `src/mcp.rs`：`search_files` / `search_text` 新增 `rank`（默认 relevance）。`finish_files/finish_text` 统一排序后再渲染，**四条命中路径**（冷启动建索引、索引查询、journal 回放、遍历）共用同一函数；响应新增 `rank`、`rank_scope`：`global`=索引全表结果（未被 max_results 截断），`page`=遍历/候选上限内只有已收集集合，不假装全局最优。
+- CLI（`cli_search_files/cli_search_text`）默认 `rank:"path"`，v5.14 脚本输出顺序不变。
+
+### 关键决策
+- **分档不叠加**：精确命中也同时是前缀+子串，叠加成 2200 会让深度/时近性完全失去区分度；名称质量取最高档，词边界/短名各加一次。
+- 构建目录惩罚只在「同名命中」时生效：没有字面量命中时不对路径做额外猜测。
+- 排序在渲染前完成、cursor offset 落在同一排序序上（同参数+同快照确定性），分页不重不漏。
+
+### 验收证据（2026-11-30，HEAD 2054c77 + 本切片，Windows 11）
+- 单测：`cargo test --lib --target-dir F:/projects/rust-seek/target/verify-m3b-dev` → **217 passed; 0 failed; 15 ignored**（本切片新增 28 条：rank 15 + mcp 12 + mcp_output 1）。
+- 构建：`cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-m3b` → Finished release in 2m 25s，退出 0。
+- 实机 JSON-RPC（`target/verify-m3b/release/rust-seek.exe --mcp`，env `RUST_SEEK_READONLY=1` `RUST_SEEK_NO_UPDATE=1`；pattern=`mcp`，roots=[F:/projects/rust-seek]，max_results=20）：
+  - `rank:"path"` 前 3：`scripts/acceptance/bench_mcp.ps1` → `src/mcp.rs` → `src/mcp_install.rs`（count=6，726 B，rank_scope=page）
+  - `rank:"relevance"` 前 3：`src/mcp.rs` → `src/mcp_install.rs` → `src/mcp_output.rs`（count=6，731 B，rank_scope=page）
+  - 结论：relevance 把精确名（mcp.rs，stem 全等）排到脚本文件前；path 保持字典序；遍历结果如实标 rank_scope=page。
+
+## T3.5 read_snippet（完成）
+
+**目标**：只读文件片段进上下文，不整文件 load、不写盘、不 panic。
+
+### 改动
+- `src/mcp.rs` 新增工具 `read_snippet`（tool_defs + call_tool + run_read_snippet）：
+  - 参数：`path`（必填绝对路径）、`start_line`（1-based）、`end_line`、`around_line`（±context，与 start/end 互斥）、`context`（默认 5，0–200）、`max_lines`（默认 200，1–2000）、`max_output_chars`（沿用既有语义）、`output`（compact/full）。
+  - 只读安全：metadata 校验（目录 → E_IS_DIRECTORY、非普通文件 → E_INVALID_ARGUMENT、不存在 → E_NOT_FOUND）；前 8 KB 含 NUL → E_BINARY_FILE；`BufReader` 顺序 `read_until` 只读到所需区间；每行截到 2000 字符并置 `line_truncated`；按整行二分做 `max_output_chars` 截断（truncate_reason=max_output_chars），头部都放不下 → E_OUTPUT_TOO_SMALL。
+  - 返回 `{schema_version, mode, path, start_line, end_line, total_lines_known, truncated, line_truncated, max_output_chars, lines}`；compact=`[line_no, text]`、full=`{n,text}`。
+  - 语义取舍：显式区间/around 读到区间末即停，`total_lines_known:null`（不为报总行数整文件扫）；不传 end 且行数 < max_lines 时读到 EOF → 给出总行数。
+
+### 验收证据
+- 单测 7 条：行区间、读到 EOF 报总行数、around±context + 互斥参数 E_INVALID_ARGUMENT、二进制拒绝、不存在/目录、max_output_chars 截断、max_lines + 单行 2000 字符截断。
+- 实机：`read_snippet path=F:/projects/rust-seek/src/lib.rs start_line=1 end_line=8` →
+  `{"end_line":8,"line_truncated":false,"lines":[[1,"//! Rust Seek 库：GUI（rust-seek.exe）、MCP server（--mcp）、命令行（seek.exe）"],...,[8,"pub mod fastwalk;"]],"mode":"compact","start_line":1,"total_lines_known":null,"truncated":false,...}`，进程 EXIT=0。
+
+### 未做 / 限制
+- UTF-16LE/BE 文本含 NUL，按二进制拒绝（任务卡只要求二进制拒绝；设计文档 §2.4 的 encoding sniff 未复用——searcher 的 sniff/decode 是私有函数，不在本切片写范围）。
+- 未按设计文档提供 `with_line_numbers`/`max_chars`/encoding 字段：任务卡参数以 start/end/around/max_lines/max_output_chars 为准。
+
+## T3.6 recent_modified_files（完成）
+
+**目标**：按 mtime 找「刚改过的文件」，索引可用时借索引、不可用时遍历兜底，并如实标注 source。
+
+### 改动
+- `src/mcp.rs` 新增工具 `recent_modified_files`：
+  - 参数：`since_minutes`（默认 60，1–10080）、`roots`（默认同 search_files）、`exts`、`max_results`（默认 50，1–500）、`include_dirs`（默认 false）、`include_hidden`、`prune_system`、`skip_dirs`、`budget_ms`、`rank`（默认 recent）、`output`、`max_output_chars`。
+  - **索引路径**（不改 index.rs）：`index::query_with(&MatchAll, roots, exts, 200_000, budget)` 用「匹配一切」的 ItemMatcher 拿候选，再按 `mtime >= since` 过滤、`sort_files(Recent)` 排序、截 max_results。候选上限 200k；撞上限 → `truncated:true` 且 `rank_scope:page`。
+  - **兜底**：索引返回 None 或根未被索引覆盖（complete=false）→ `walk_roots` 有界遍历（默认 10s budget），沿用 search_files 的 skip/prune/exts 口径；`source:"walk"` 如实标注。
+  - 响应沿用 search_files 字段，另加 `since_minutes`/`since_unix`/`matched_total`；`truncate_reason` ∈ max_results / timed_out / max_output_chars。
+
+### 验收证据
+- 单测 3 条：mtime 过滤 + 严格降序、exts + include_dirs、max_results 截断 + matched_total。
+- 实机：`recent_modified_files since_minutes=120 max_results=10`（cwd=F:/projects/rust-seek）→ source=walk、rank=recent、rank_scope=page、count=10、truncated=true；前 3：`src/app.rs` → `src/index.rs` → `src/mcp_output.rs`（正是本时段并发改动文件，mtime 降序合理）。
+
+### 未做 / 限制
+- 索引路径只在「整盘根」主动建索引；子目录根仅在进程已有索引时借用（不为 recent 冷启动一趟 ~20s 整盘建库），因此项目内请求实际走 walk。
+- 200k 候选上限是内存/延迟折中；撞上限时可能漏掉更早的近期文件，已置 truncated 但未细分原因。
+- 未实现设计文档的 `index::recent` top-K 堆（本切片写范围禁止改 index.rs）。
+
