@@ -391,6 +391,33 @@ cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t2
 
 > 教训：性能优化必须在**部署后的真实写者**上验收，隔离实例（干净缓存、无 ambient 变更）测不出 delta 累积导致的重放成本。这一条已写入 acceptance.md 的回归红线。
 
+
+## 6. T1.1c 修复验收（Lead，2026-11-30 17:5x，部署构建 sha C3C03AAD）
+
+### 修复内容（对应部署回归）
+1. **delta 覆盖层增量维护**：`Index.delta_applied_bytes` + 只 seek 到已应用偏移读尾部，`apply_ops` 就地叠加；base 换代 / 文件变短 / 解析失败才全量重放或退化。
+2. **journal 随 delta 收敛**：`reset_journal_for(base_unix)` 在每次 delta 追加成功后调用；`dirty_after_snapshot` 在 delta 新鲜时返回 false。
+3. **零命中硬时限**：`journal_overlay_with` 超阈值不再返回 None；调用方在「索引完整 + delta_fresh()」时直接采信索引，不再整盘遍历。
+
+### 部署后实测（真实用户实例，非隔离）
+
+| 观测项 | 结果 |
+|---|---|
+| 空闲 CPU | **9.8% - 11.3%**（6 分钟窗口，原始 110-125%） |
+| base 重写 | **publish_count=0**，base mtime 全程未变 |
+| delta 增长 | 9 -> 66 段 / 2.0 MB（约 11 段/分钟，符合 12 段上限） |
+| journal | **1-14 KB**（此前会涨到 0.5-1 MB），收敛生效 |
+| WorkingSet | 231 MB（此前 570 MB） |
+| 门禁 | hot P95 **19.89 ms**、zero P95 **9.05 ms**、load **34 ms**、cli **163 ms** → **4 PASS / 0 FAIL** |
+| MCP 工具 | search_files / search_text / list_drives / index_stats / read_snippet / recent_modified_files |
+
+### 累积场景（隔离，复现上一轮回归的场景）
+10 分钟持续制造变更 + 每 60 s 用只读 CLI 测零命中：delta 从 0 涨到 12 段 / 620 KB，journal 始终 <= 21 KB；零命中稳态 P50 17-22 ms / P95 20-34 ms（首 2 分钟启动瞬态最高 92 ms）；新建文件被读者看到 30 ms。
+进程内 MCP 口径（更接近真实查询）：零命中 P50 5.4 ms / P95 13.2 ms。
+
+### 结论
+上一轮的 7.7 s 零命中回归**已消除**，写放大仍保持「3 分钟 0 次 base 重写」；CPU 从 11-16% 略降到 9.8-11.3%（剩余部分是该机 ambient 变更驱动的刷新，候选优化见 T1.1d）。
+
 ## 14. 已知限制 / 交接
 1. **行为接线只到 pace 倍数**：Freeze 只把后台扫盘降到 1/100 速率，不暂停发布/监听（发布节奏由 T1.1a 增量发布 + 120 s 闸控制）。若要做「Freeze 暂停发布 / Eco 降线程数」需改 `index.rs`（T2.3/T2.4 范围）。
 2. **`qos.json` 只代表最近一次采样**：`sampled_unix` 是采样时刻；维护线程被长任务卡住时该文件会滞留（与 gui-alive 心跳语义一致）。
