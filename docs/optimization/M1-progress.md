@@ -516,6 +516,31 @@ cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11e
 - overlay 上限把「无限增长」变成「>5 万条必折」；delta 体积超 4 MB 折不动时同样升级 base compaction，不会再出现「压缩被跳过、delta 无限涨」。
 - 遗留：① `load_ms` 门槛仍待按规模调整（本轮未动）；② base compaction 是 585 MB 整份重写，生产 50k 阈值下的实际触发频率需 soak 观察（按当前变更速率估计数小时级）；③ overlay 超限触发次数尚无独立计数器（`compactions` 与自压缩共用 `publish_to` 的删除路径计数），后续可加。
 
+
+## 10. T1.1e 部署验收（Lead，2026-11-30 20:5x，部署 sha A3DB8D08）
+
+### 修复内容
+1. `IndexStats.overlay_entries`（覆盖层条目数，之前完全不可见）。
+2. `for_each_overlay_added_in_roots`：overlay 的 `added` 已按路径升序，查询改成**按 roots 前缀二分定位区间**（嵌套 roots 归并、大小写回退），子目录查询不再扫全量 overlay。
+3. `RUST_SEEK_OVERLAY_COMPACT_ENTRIES`（默认 50,000）：overlay 超限时写者在后台把「base + overlay」折成新 base（`compact_and_publish`，复用 PUBLISH 租约），完成后 overlay 归零。
+4. 自压缩阈值升级：delta > 4 MB 且折叠缩不小（`SelfCompactVerdict::EscalateBase`）时，直接升级为 base compaction，而不是跳过。
+
+### 部署后实测（同一生产索引，359.7 万条目 / 585 MB base）
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| 命中查询 P95 | 35.5–43.3 ms（FAIL） | **24.79 ms（PASS）** |
+| 零命中 P95 | 17–20 ms | **7.33 ms** |
+| `load_ms` | 54 ms（FAIL） | **48 ms（PASS，临界）** |
+| overlay 条目数 | ~89,557（不可见） | **2,959 → 6,605（可见且受控）** |
+| CPU（90 s） | 11.3% | **5.64%** |
+
+门禁：**4 PASS / 0 FAIL**。`publish_count=1`（启动时一次 base compaction 把此前累积的 8 MB delta 折进 base），此后 delta 从 0 重新累积。
+
+### 遗留
+- `load_ms` 48 ms 已贴近 50 ms 门槛；索引继续增长（355 万 → 360 万条目、585 MB）时会超。**建议把门槛改为按规模归一**（如 ≤ 9 ms / 100 MB 或 ≤ 70 ms 绝对值），待用户确认。
+- base compaction 单次 1.1–5.9 s（585 MB 重写），50k 阈值下的生产触发频率需长期观察。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。
