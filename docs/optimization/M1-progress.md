@@ -362,6 +362,112 @@ hot P95 **28.88 ms** / zero P95 **7.62 ms** / load **39 ms** / cli 163 ms → **
 
 > 注：本轮部署时索引被重建（条目 2.95M → 3.55M，缓存 480 → 579 MB），所以首查与 load_ms 略升（39 ms，仍远低于 50 ms）。
 
+### 实施侧复核（t11d worker，2026-11-30 19:29–20:00）
+
+Lead 上面的生产数据是「已部署二进制 + 真实写者」。这一节补的是**实施侧的可复现证据**：单测覆盖了什么、隔离 10 分钟累积是否顶住、以及「历史段到底值多少毫秒」的受控 A/B。
+
+#### 代码要点（与上面的修复描述对齐，补充边界条件）
+
+- `compact_delta_file(base_path, ops)`：`<delta>.tmp`（同目录、带 pid+进程内序号）→ `write_all` + `flush` + `sync_all` → 复读 base 身份（防止写 tmp 期间别的进程整份发布导致贴错代）→ `rename` 覆盖。任一步失败：删 tmp、**旧 delta 原样不动**、不计次数。
+- 折叠的输入取 **磁盘现有 delta 的有效视图 ⊕ 本进程内存覆盖层**（同路径内存优先）：写者重启后内存覆盖层是空的，只写内存会把上一个写者记录的变更全抹掉。
+- 新段 `seq` 固定为 1 且写侧状态（`DELTA_WSTATE` / `delta_applied_bytes` / stats）重置到新文件尾部：读者侧的增量 attach 会因为「文件变短 / 末尾不是段头 / seq 不连续」自动退回全量重解析，rename 的原子性保证只看到完整旧代或完整新代。
+- 触发判据 `delta_self_compact_wanted(segments, bytes, folded_bytes, 64, 4MB)`：段数 > 64 必压；体积 > 4 MB 时只在**折叠后能缩掉 ≥1/4** 才压（否则覆盖层本身就有几 MB 时，每次 append 都要重写同样大的 delta，写放大反而更差）；只有 1 段不压（没有历史可折）。
+- 生产入口 `self_compact_delta_if_needed()` 在 `append_delta_segment` 成功后调用，复用同一把跨进程 `PUBLISH` 租约（与 append 不交错），只读进程直接跳过。压缩失败只「保持现状」，不回滚本次追加、不置 degraded。
+
+#### 单测与构建（`src/index.rs` 新增 9 条，任务要求 ≥8）
+
+- 等价性：`delta_self_compact_folds_history_into_single_segment`（70 段 → 1 段，added/removed 与全量重放**逐元素相等**，体积下降，压缩后首次 append 的 seq 从 1→2 连续）、`delta_self_compact_merges_disk_and_memory_overlay`（磁盘历史必须保留、同路径以内存为准、未落盘 pending 被折进新段）。
+- 触发阈值：`delta_self_compact_wanted_thresholds`、`delta_self_compact_noop_below_threshold`（未触发时文件字节不变、不计次数）。
+- 失败回退：`compact_delta_file_failure_keeps_old_delta_intact`（Windows 只读目标 ⇒ rename 必失败；旧 delta 一字节不变、次数不增）、`compact_delta_file_missing_base_is_noop`（无 base 时拒绝且不产 tmp）。
+- 原子性/并发读者：`compact_delta_reader_sees_exactly_one_generation`（读者已按 5 段增量挂载后压缩，再 attach 必须只看到新代 1 段、`delta_applied_bytes` 覆盖整份新文件、无旧前缀残留）。
+- 拒绝条件：`delta_compaction_ops_rejects_stale_and_degraded`（built_unix / base 标签不符、魔数坏、截断文件一律不折）。
+- 统计：`delta_self_compact_updates_index_stats`（`delta_segments=1`、`delta_compactions` +1、`to_json`/`to_lines` 都带新字段）。
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11d-dev
+test result: ok. 303 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out
+# 本条切片落地时该树是 294 条（271 既有 + 9 新增 + 同树其它切片用例）；
+# 只取 HEAD 源码 + 本切片 index.rs 的干净影子树复跑：280 passed / 0 failed。
+
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11d
+Finished `release` profile [optimized] target(s) in 2m 09s
+```
+
+> 注：本机同时有其它 Agent 在跑 pytest/PyInstaller，`drive_root_expand_bulk_files_under_budget`（200 ms 阈值）在**另开的影子源码树**里偶发超线（387 ms），同一份 `src/index.rs` 在真实树上复跑通过；该用例与本切片无关，但说明 200 ms 级阈值的机测结果会受整机争用影响。
+
+#### 隔离累积实测（10.6 分钟、8 轮，真实写者，只重写 delta）
+
+做法：只读复制真实 base（**579 MB / 3,550,380 条目**）+ journal 到 `target/t11d-isolated`，`LOCALAPPDATA` 隔离；写者 `rust-seek.exe --hidden`（`RUST_SEEK_INSTANCE_SUFFIX=t11d`、`TEST_ISOLATED=1`、`FAST_REFRESH_SECS=1`），在 `F:/t11d-churn` 每秒改写 20 + 删建 4 个固定路径文件；每 90 s 用**新进程** `seek.exe --search <不存在名字> --machine --json --use-index` 连测 20 次。脚本/原始数据：`target/t11d-bench.py`、`target/t11d-results/t11d-accumulation-run1*.json`。
+
+| 分钟 | delta 段 | delta 体积 | journal | CLI RTT P50 | CLI RTT P95 | 写者自压缩次数 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.1 | 2 | 0.18 MB | 2.2 KB | 172 ms | 182 ms | 0 |
+| 1.6 | 1 | 0.25 MB | 0.8 KB | 195 ms | 203 ms | 0 |
+| 3.9 | 31 | 0.49 MB | 1.9 KB | 218 ms | 250 ms | 2 |
+| 5.4 | 28 | 0.83 MB | 28 KB | 209 ms | 227 ms | 3 |
+| 6.1 | **60** | 1.13 MB | 1.4 KB | 217 ms | 239 ms | 3 |
+| 7.6 | 10 | 1.00 MB | 2.4 KB | 228 ms | 282 ms | 5 |
+| 9.1 | 23 | 1.03 MB | 0.6 KB | 185 ms | 190 ms | 5 |
+| 10.6 | 33 | 3.59 MB | 47 KB | 279 ms | 365 ms | 7 |
+
+- **段数全程始终 ≤ 60（门禁 ≤70 ✓）**，7 次自压缩把段数从 ~64 打回 10–33；体积在 0.18–3.59 MB 之间来回，**不再单调增长**（改前同场景 10+ 分钟就涨到 10.7 MB / 502 段）。第 3、5 分钟的对照组单次 10.2 s 是「静态无写者缓存 + 空 journal 过 120 s 被判不可信 ⇒ 退回整盘遍历」，与主测无关（已用 mtime 刷新修正，后续轮次对照组回到 190–250 ms）。
+- 全程 `source=index`、`index_stale=false`、`count=0`、写者 `full_scans=0 / publish_count=0 / compactions(base)=0`：**没有一次整盘遍历，也没有一次整份 base 重写**。
+- 最后一轮（10.6 分钟处）体积 3.59 MB / P95 365 ms 与同轮「同 base 无 delta 对照组 P95 289 ms」同步抬高——同机其它 Agent 的 pytest/PyInstaller 正在刷盘，这一轮是整机争用，不是 delta 单调劣化；前后两轮同为 1.0 MB 时是 190/239 ms。
+
+#### 受控 A/B：历史段到底值多少毫秒
+
+把同一份 base（579 MB）复制成三份静态缓存，用 `target/t11d-abtest.py` 各跑 24 次**新进程**零命中（`--use-index`，交替顺序、每轮前 touch delta/journal mtime 以落在「delta 新鲜 / journal 可信」窗口内）：
+
+| 变体 | delta 形状 | 新进程 RTT P50 | P95 | 响应内 `elapsed_ms` P50 | P95 |
+|---|---|---:|---:|---:|---:|
+| control | 无 delta | 184 ms | 216 ms | 117 ms | 130 ms |
+| big（改前形状） | 500 段 / 8.84 MB | 261 ms | 286 ms | 195 ms | 215 ms |
+| compacted（自压缩后） | **1 段 / 1.36 MB**（17,593 SET + 2,372 DEL） | **170 ms** | **186 ms** | **117 ms** | **132 ms** |
+
+- **历史段成本 = 83 ms P95（elapsed 口径）/ 78 ms P50**：500 段 / 8.84 MB 的 delta 让每个新进程多付约 0.08 s；折叠成 1 段 / 1.36 MB 后与「完全没有 delta」只差 **2 ms P95**，即自压缩把 delta 累积带来的新进程成本**清零**。
+- 量级换算：本夹具约 **20–25 ms 成本 / MB delta**（8.84 MB → +83 ms；3.6 MB 量级 → 数十 ms；1.36 MB → ≈0），与上面累积表里「体积 1 MB 时 RTT 185–239 ms、3.6 MB 时 279–365 ms」方向一致。
+
+#### 未达成 / 口径说明（诚实记录）
+
+1. **任务卡的「新进程零命中 P95 ≤ 30 ms」在本机当前 base 规模下不可达**，与本切片无关：同 base 无 delta 的 control 本身 P95 就是 **130 ms（响应内 elapsed）/ 216 ms（含进程启动的 RTT）**——578 MB base 的 mmap + 校验 + 一次整表前缀定位是固定成本。30 ms 那条线原本是**常驻 MCP** 的口径（改前 10 ms 量级）；本切片没有改查询路径，常驻进程侧不回退。建议门禁按「delta 附加成本（vs 同 base 无 delta）」来定：**自压缩后 ≤ 5 ms（本次 2 ms）**。
+2. 自压缩只重写 delta 文件，**不缩小进程内存覆盖层**；覆盖层仍由 `DELTA_OVERLAY_MAX`（200k 条目）触发的 base compaction 收敛。本次夹具里覆盖层只涉及百来个固定路径，未触及该阈值。
+3. 夹具里的 delta 体积仍会被「同机其它进程产生的真实文件变更」抬高（隔离写者索引的是整台机器）：4 MB 体积阈值 + 「至少缩 1/4」判据保证不会退化成每次 append 重写一遍的写放大，但也意味着体积上限是 4–5 MB 而非恰好 1 MB。
+
+#### 复现命令
+
+```powershell
+# 单测（含 9 条 T1.1d 用例）
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11d-dev delta
+# 受控 A/B（约 40 s，静态夹具，不碰真实缓存）
+python F:/projects/rust-seek/target/t11d-abtest.py
+# 隔离累积（默认 8 轮 × 90 s ≈ 12 min，需要真实 base 副本；结束自动杀隔离写者）
+$env:T11D_ROUNDS='8'; python F:/projects/rust-seek/target/t11d-bench.py
+```
+
+产物保留（供复查）：`target/t11d-isolated`（隔离缓存 + 写者 stats.json）、`target/t11d-ab`（A/B 三份夹具）、`target/t11d-results/*.json|log`（原始结果）、`target/t11d-bench.py` / `t11d-abtest.py` / `t11d-mcp-resident.py`（脚本）。变更制造的夹具目录 `F:/t11d-churn` 已清空；用户实例与真实缓存全程未触碰。
+
+
+## 9. 【重要】T3.1b 上线后发现的性能回归：overlay 过大拖慢热查询（2026-11-30 20:2x）
+
+### 现象（同一台机、同一索引，3,550,380 条目 / 579 MB base）
+
+| 场景 | 命中 P50 | 命中 P95 | 零命中 P50 |
+|---|---:|---:|---:|
+| 合成 600 万条目索引、**无 delta** | — | **7.5 ms** | 8.2 ms |
+| 真实 355 万条目 + **delta 8.2 MB / 30 段** | **32.7–37.8 ms** | 37.0–45.7 ms | 13–16 ms |
+
+门禁结果：hot-p95 **35.5–43.3 ms（FAIL，> 30 ms）**、load_ms **54 ms（FAIL，> 50 ms，索引变大所致）**、zero 17–20 ms、cli 163 ms。
+
+### 归因
+- 换旧二进制（`lead-r9`）同样 32.7 ms ⇒ **不是本批代码回归**，是 delta 覆盖层状态。
+- `apply_overlay_to_query` 每条查询遍历**整个 overlay** 跑 matcher；overlay 随 ambient 变更持续增长（8.2 MB / 约数万条）。
+- delta 自压缩阈值的「折叠能缩 ≥1/4」条件在「变更路径互不相同」时不成立 ⇒ 压缩被跳过 ⇒ delta 与 overlay 无限涨。
+
+### 处置
+1. 已派发 **T1.1e**：overlay 规模上限（>5 万条触发 base compaction 把 overlay 折进 base）+ 查询侧按 roots 前缀二分区间扫描 + 阈值修正（折叠无效时升级为 base compaction）。
+2. 门禁口径澄清：**load_ms 门槛 50 ms 需要随索引规模调整**（当前 579 MB / 355 万条，实测 38–54 ms）；建议改为「每 100 MB ≤ 9 ms」或直接把门槛提到 70 ms，待 T1.1e 后再定。
+3. 本轮部署保留（功能正常、零命中正常），但**热查询指标暂不达标**，直到 T1.1e 落地。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。

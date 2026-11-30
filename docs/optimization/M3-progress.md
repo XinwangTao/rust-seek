@@ -24,6 +24,54 @@
 结论：compact 的收益取决于「同目录复用」；**最坏情况（100 个互不相同的长目录、每目录 1 个文件）只有 12%**，因为目录路径本身无法省。
 → 验收口径修正为「典型分布（同目录 ≥2 文件或目录有共同前缀）≥45%」，并新增后续任务 **T3.1b：目录路径前缀压缩**（把 `dirs[].path` 改为「父目录索引 + 相对名」或前缀树），把最坏情况也压到 ≥45%。
 
+## T3.1b compact 目录前缀压缩（完成）
+
+**目标**：把 compact 的最坏分布（100 条命中分散在 100 个互不相同的长目录、每目录 1 个文件）从 12.1% 压到 ≥45% 字节节省；`full` 结构不变。
+
+### 编码（schema_version 2 → 3）
+
+- `dirs` 从「平铺 `{path, files}`」改为**共享前缀的扁平目录树**：每个节点是 `[段名, 父下标, files]`。
+  - `段名` 只存自己这一段；完整目录 = 从节点沿 `父下标` 向上收集段名、用 `/` 拼接（与 full 的 `path` 口径逐字一致）。
+  - `父下标 = -1` 表示根；构造顺序保证 `父下标 < 自身下标`，客户端顺序展开即可（无需递归解析）；`files` 为 `[]` 表示这只是共享前缀的中间节点。
+  - 同一目录（即使命中在输入里不相邻，例如 relevance 排序）只建一个节点，命中合并进该节点的 `files`。
+  - 去重键是「从根到当前段的完整目录串」：排序后的 path 天然前缀相邻，`C:/Qualcomm/AIStack/QAIRT/[...]`、`.rustup/toolchains/<tc>/lib/rustlib/...` 这类重复前缀只出现一次。
+- `schema_version` 3；`output:"full"` 结构与 v5.14/v2 逐字段一致（只有版本号从 2 变 3）。不提供 v2 compact 回退：compact 是 M3 新增能力，v5.14 客户端不存在。
+- 工具描述（`search_files` / `search_text` / `recent_modified_files` 的 `output` 参数）与 `initialize.serverInfo.rust_seek_schema` 同步为 3，并写明树形编码与展开规则。
+
+### 无损保证
+
+- 单测断言：展开 `dirs` 树后 `dir + "/" + name` 与 full 的 `(path,size,is_dir,mtime)` 多重集逐条相等（含目录条目、UTF-8 段名、截断页、空结果）。
+- 实测（本机真实整机索引，rank=path，max_output_chars=0）：四种分布 full 与 compact 展开后多重集 100% 相等。
+- 分页：整机 `Cargo.toml` + `max_output_chars=3000` 逐页续查 4 页（28/31/30/11 条），每页 ≤3,000 B、`schema_version=3`，拼起来 100 条不重不漏 == full。
+
+### 单测（`cargo test --lib --target-dir target/verify-t31b-dev`）
+
+- **303 passed / 0 failed / 16 ignored**；其中 `mcp_output::tests` **24 passed**。本切片新增 8 条、另有 1 条按新契约重写：
+  `compact_dir_tree_shares_ancestors`（共享祖先只出现一次 + 父下标链）、`compact_single_dir_is_one_chain_with_one_leaf`、
+  `compact_deep_path_segments_roundtrip`、`compact_empty_result_is_empty_dir_tree`、`compact_utf8_segments_roundtrip`、
+  `compact_schema_version_is_3_and_full_stays_flat`、`compact_merges_non_adjacent_same_dir_in_preserve_order`、
+  `compact_truncated_page_expands_to_lossless_subset`、`compact_is_at_least_45_percent_smaller_one_file_per_long_dir`（最坏分布字节目标回归）。
+- 既有断言未放宽：字节预算硬上限、UTF-8 不切断、cursor 不重不漏、full v5.14 形状全部保留（只把版本号断言 2→3）。
+
+### 实测（`target/verify-t31b/release/rust-seek.exe --mcp`，RUST_SEEK_READONLY=1 / RUST_SEEK_NO_UPDATE=1，rank=path，max_output_chars=0）
+
+| 查询分布 | 条数 | full | compact v2 | compact v3 | v3 节省 | v2 节省 |
+|---|---:|---:|---:|---:|---:|---:|
+| `src` 下 `\.rs$`（同目录多文件） | 25 | 2,966 B | 1,359 B | **1,288 B** | **56.6%** | 54.2% |
+| 项目内 `\.json$` | 8 | 1,424 B | 850 B | **874 B** | 38.6% | 40.3% |
+| 整机 `Cargo.toml`（100 个不同目录、每目录 1 个） | 100 | 19,047 B | 16,749 B | **7,145 B** | **62.5%** | 12.1% |
+| 整机 `\.dll$` | 100 | 15,386 B | 6,599 B | **6,049 B** | **60.7%** | 57.1% |
+
+- **最坏分布 12.1% → 62.5%，超过 ≥45% 目标**：100 个各含 ~106 B 路径的目录被压成 155 个节点（重复前缀只存一次）。
+- 项目内 `\.json$` 8 条仍是 38.6%（v2 40.3%）：该分布只有 1 个目录、8 条命中，payload 由固定头部（~500 B）主导，目录编码占比极小；树形为该单目录多付 4 个祖先节点的常数开销（+24 B）。进一步压缩需要动头部/元组编码，不在本切片范围。
+- 无共享前缀的深路径分布：树形每段约 5–7 B 结构开销，可能略高于 v2 的斜杠分隔；单测深路径/多目录 fixture 仍 ≤55% full。
+- 基线对照：`target/verify-t45/release/rust-seek.exe`（改动前存量构建）同参数产出 v2 compact；full 文本与改动前逐字节一致（整机 Cargo.toml 均为 19,047 B）。
+
+### 产物 / 复现
+
+- 构建：`target/verify-t31b/release/rust-seek.exe`；测量脚本与原始 payload：`target/verify-t31b/measure/`（`measure.ps1`、`pages.ps1`、`summary.json`、`*-v3-*.json`、`pages/`）。
+- 改动文件：`src/mcp_output.rs`（树编码 + 测试）、`src/mcp.rs`（工具描述 / serverInfo schema 3 / 测试 helper 与断言）、本文件。
+
 ## T3.8 --install-mcp 一键接入（完成）
 
 **目标**：一条命令把 rust-seek 注册进主流 AI 客户端，且幂等、可预演、可回滚。
