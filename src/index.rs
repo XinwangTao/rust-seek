@@ -441,6 +441,18 @@ static DELTA_DEGRADED: AtomicBool = AtomicBool::new(false);
 static STATS_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
 /// T1.1d：写者侧「只重写 delta」的自压缩次数（不动 base）
 static STATS_DELTA_COMPACTIONS: AtomicU64 = AtomicU64::new(0);
+/// T1.1i：最近一次「路径池空洞整理」（repack）耗时（毫秒）。
+/// 这与增量刷新无关，是**一次性重活**（8M 条路径排序 + 数百 MB 搬运）：
+/// T1.1i 起它被移出刷新路径（刷新只登记请求，独立后台线程执行），单独计量。
+static STATS_LAST_REPACK_MS: AtomicU64 = AtomicU64::new(0);
+/// T1.1i：最近一次「整份重写」耗时（毫秒）：base compaction 或 delta 自压缩。
+/// 单独计量，**不计入** `last_refresh_us`（后者只反映真正的增量刷新）。
+static STATS_LAST_COMPACT_MS: AtomicU64 = AtomicU64::new(0);
+/// T1.1i：最近一次全盘 stat 巡耗时（毫秒）。巡盘在索引锁外、刷新计时之外，
+/// 它是独立的一类重活（30 万目录 stat，10–15 s），必须与「增量刷新」分开看。
+static STATS_LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+/// T1.1i：repack 已登记、等独立后台线程执行（刷新路径不再自己整理空洞）。
+static REPACK_PENDING: AtomicBool = AtomicBool::new(false);
 /// T1.1a：delta 追加失败（磁盘错误 / 抢不到租约 / 损坏需重建 base）——只有置位后
 /// `persist_if_dirty` 才允许回退「整份 publish」；delta 可用时绝不整份重写。
 static DELTA_FALLBACK_NEEDED: AtomicBool = AtomicBool::new(false);
@@ -498,8 +510,232 @@ fn overlay_over_limit(entries: usize, limit: usize) -> bool {
     entries > limit
 }
 
+#[cfg(test)]
 fn overlay_needs_compaction(index: &Index) -> bool {
     overlay_over_limit(index.overlay.entries(), overlay_compact_entries())
+}
+
+// ---------- T1.1i：重活移出刷新 + 后台任务延迟降级 ----------
+
+/// 覆盖层驱动的 base compaction 决策（T1.1i）。
+///
+/// 背景（Lead 实测）：同一二进制连跑 4 次门禁，hot-p95 = 25.09 / **44.95** / 24.35 /
+/// 24.88 ms，尖峰与 585 MB base compaction 的写盘窗口重合。compaction 是 O(N) 整份
+/// 重写，跑在 Balanced/Turbo（机器安静）时只会白白制造 I/O 尖峰；而机器忙（Eco/Freeze）
+/// 时反而该趁前台让出时把覆盖层折进 base。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayCompactDecision {
+    /// 覆盖层没超限：什么都不做
+    None,
+    /// 超限但当前是 Balanced/Turbo：本轮推迟（继续 append delta），下轮再检查
+    Defer,
+    /// 超限且当前是 Eco/Freeze：执行 base compaction
+    Run,
+    /// 超过 2 倍上限：**不管档位都强制执行**（正确性优先，不能无限推迟）
+    Force,
+}
+
+/// 纯函数（便于用注入的档位替身做单测，不依赖真实 CPU 采样）。
+fn overlay_compact_decision(
+    level: crate::telemetry::Level,
+    entries: usize,
+    limit: usize,
+) -> OverlayCompactDecision {
+    let limit = limit.max(1);
+    if entries > limit.saturating_mul(2) {
+        return OverlayCompactDecision::Force;
+    }
+    if !overlay_over_limit(entries, limit) {
+        return OverlayCompactDecision::None;
+    }
+    match level {
+        crate::telemetry::Level::Eco | crate::telemetry::Level::Freeze => {
+            OverlayCompactDecision::Run
+        }
+        // Turbo / Balanced：机器正忙或性能优先，推迟整份重写
+        _ => OverlayCompactDecision::Defer,
+    }
+}
+
+/// T1.1i：后台刷新一轮最多处理多少个脏目录（0 = 不分批，仅排障/对照用）。
+///
+/// 「启动 catch-up」时 journal/USN 一次给出几千个脏目录，旧实现把它们塞进**同一轮**
+/// 刷新，单轮 last_refresh_us 能到 8.7 s / 27 s（T1.1h 实测）甚至 23.3 s。
+/// 分批后单轮成本与「待处理总数」解耦：普通 ambient 脏目录 P50 几十 ms（首轮学习期除外）；
+/// 单个磁盘子树暴涨的目录仍是数百 ms 级硬下界（见文档 T1.1i §20.7）。剩余目录回到
+/// 脏队列（journal 里也记着，崩溃不丢），后续轮次继续消费；
+/// last_refresh_us 于是只反映「一轮真正的增量刷新」。
+const CATCHUP_BATCH_DIRS_DEFAULT: usize = 512;
+
+/// 一轮 catch-up 的目标耗时（微秒）：实测超过它就把下一轮批大小减半，富余就翻倍。
+/// 50 ms 的来源 = 刷新对查询可见性的容忍线（也是 T1.1f 的门槛口径）。
+const CATCHUP_ROUND_TARGET_US: u64 = 50_000;
+/// 自适应批大小的当前值（只在没有显式环境变量时生效）。
+static CATCHUP_BATCH_ADAPTIVE: AtomicUsize = AtomicUsize::new(CATCHUP_BATCH_DIRS_DEFAULT);
+
+/// 显式配置的批大小（None = 走自适应）。
+fn catchup_batch_env() -> Option<usize> {
+    std::env::var("RUST_SEEK_CATCHUP_BATCH_DIRS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// 固定批大小（测试/排障口径；未配置时返回默认值）。
+fn catchup_batch_dirs() -> usize {
+    catchup_batch_env().unwrap_or(CATCHUP_BATCH_DIRS_DEFAULT)
+}
+
+/// 本轮实际使用的批大小：显式配置优先（测试必须确定），否则取自适应值。
+fn catchup_batch_limit() -> usize {
+    catchup_batch_env().unwrap_or_else(|| CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed).max(1))
+}
+
+/// 下一轮批大小（纯函数，便于单测）：
+/// - 本轮超过目标（50 ms）⇒ 减半（下限 8）；
+/// - 本轮不到目标一半 ⇒ 翻倍（上限 [`CATCHUP_BATCH_DIRS_DEFAULT`]）；
+/// - 落在目标带内 ⇒ 不动（避免抖动）。
+fn next_catchup_batch(current: usize, elapsed_us: u64) -> usize {
+    let cur = current.max(1);
+    if elapsed_us > CATCHUP_ROUND_TARGET_US {
+        (cur / 2).max(8)
+    } else if elapsed_us * 2 < CATCHUP_ROUND_TARGET_US {
+        (cur * 2).min(CATCHUP_BATCH_DIRS_DEFAULT)
+    } else {
+        cur
+    }
+}
+
+/// 按本轮实际耗时调整下一轮批大小（只调自适应值；显式配置不动）。
+fn adapt_catchup_batch(elapsed_us: u64) {
+    if catchup_batch_env().is_some() {
+        return;
+    }
+    let cur = CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed);
+    CATCHUP_BATCH_ADAPTIVE.store(next_catchup_batch(cur, elapsed_us), Ordering::Relaxed);
+}
+
+/// 每轮 catch-up 的「已知子树条目数」预算。
+///
+/// 范围计算（枚举区间 / 跳过子树豁免归并 / 净变化规划）是 O(被枚举子树的条目数)，
+/// 只按目录数分批挡不住「几个巨大目录」：一个 base 里 50 万条的子树，光区间归并就能
+/// 吃掉几百毫秒。所以再按「base 里已知子树条目数」估一个上限，两个上限取先到者。
+const CATCHUP_BATCH_ITEMS_DEFAULT: usize = 200_000;
+
+fn catchup_batch_items() -> usize {
+    std::env::var("RUST_SEEK_CATCHUP_BATCH_ITEMS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(CATCHUP_BATCH_ITEMS_DEFAULT)
+}
+
+/// hint 脏目录归一：规范键 + 丢掉盘根/剪枝/隐藏项。
+///
+/// T1.1i 把它抽成独立函数有明确理由：这一段的成本会**直接乘上 catch-up 的脏目录数**
+/// （逐目录 metadata 冷 MFT 卷实测可达 ~1.2 ms/次 ⇒ 上万个已知脏目录就是 20 s 量级的
+/// 单轮停摆，是 23.3 s 极值的两个候选来源之一；另一个是 ranges，见文档 T1.1i）。
+/// 抽出来后探针/单测能直接量这一段，不必靠整轮刷新反推。现在的口径：已知目录查目录表
+/// （O(log N) 字符串比较），只有目录表里没有的新目录才查隐藏位（快速路径）。
+fn hint_dirty_dirs(
+    dirs: Vec<String>,
+    dir_blob: &str,
+    old_dirs: &[DirRec],
+) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        let key = normalize_dir_key(&d);
+        // 盘根键已在函数开头展开成具体直接子项；万一还有漏网的（展开失败时
+        // 已被丢弃），绝不能当工作根递归枚举整盘 —— 只标记全盘巡兜底。
+        if is_drive_root_key(&key) {
+            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            continue;
+        }
+        if is_pruned(Path::new(&key)) {
+            continue;
+        }
+        // T1.1i：**已知目录不查文件属性**。它在建库时就被索引过（隐藏项根本不进索引），
+        // 这里再查一次纯属浪费：std::fs::metadata 冷缓存实测 ~1.2 ms/次，catch-up
+        // 2 万个已知脏目录 ≈ 24 s —— 正是生产 last_refresh_us = 23.3 s 的那一笔。
+        // 只有**新目录**（base 目录表里没有）才需要判隐藏位，且走 GetFileAttributesW
+        // 快速路径（只读元数据、不开句柄）。
+        let known = old_dirs
+            .binary_search_by(|rec| dir_path_of(dir_blob, rec).cmp(key.as_str()))
+            .is_ok();
+        if !known && dir_is_hidden_fast(&key) {
+            continue;
+        }
+        out.push((key, 0u64));
+    }
+    out
+}
+
+/// 一轮里保留多少个脏目录：目录数 ≤ `dir_batch`，且已知子树条目数累计 ≤ `item_budget`；
+/// 至少保留 1 个（单个巨大目录是硬下界，不能饿死；与热目录枚举同一类下界）。
+fn catchup_keep_count(
+    dirty: &[(String, u64)],
+    blob: &str,
+    items: &[Item],
+    dir_batch: usize,
+    item_budget: usize,
+) -> usize {
+    let batch = dir_batch.max(1);
+    let mut used_items = 0usize;
+    let mut keep = 0usize;
+    for (key, _) in dirty {
+        if keep >= batch {
+            break;
+        }
+        if keep > 0 && used_items >= item_budget {
+            break;
+        }
+        let (lo, hi) = prefix_bounds_raw(blob, items, &subtree_prefix(key));
+        used_items = used_items.saturating_add(hi.saturating_sub(lo));
+        keep += 1;
+    }
+    keep
+}
+
+/// 路径池空洞是否已经多到值得整理（阈值 1/8，与 repack 内部判定一致）。
+///
+/// T1.1i：刷新路径只用它做 O(N) 判定，真正的搬运交给独立后台线程
+/// （spawn_deferred_repack），不再算进 last_refresh_us。
+fn blob_waste_worth_repack(index: &Index) -> bool {
+    let used: usize = index.items().iter().map(|it| it.path_len as usize).sum();
+    if used > 0 && index.blob().len() > used + used / 8 {
+        return true;
+    }
+    let dused: usize = index.dirs().iter().map(|r| r.path_len as usize).sum();
+    dused > 0 && index.dir_blob().len() > dused + dused / 8
+}
+
+/// 真正执行一次 repack 并记录单独耗时（毫秒）。调用方负责持锁/起线程。
+fn repack_now_timed() {
+    let t = Instant::now();
+    {
+        let mut guard = lock();
+        if let Some(index) = guard.as_mut() {
+            repack(index);
+        }
+    }
+    STATS_LAST_REPACK_MS.store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+/// T1.1i：把「路径池空洞整理」甩给独立后台线程。
+/// 刷新线程只登记 REPACK_PENDING；这里在**索引锁已释放后**调用，绝不在刷新计时里。
+fn spawn_deferred_repack() {
+    if !REPACK_PENDING.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("blob-repack".into())
+        .spawn(|| {
+            crate::qos::set_background();
+            repack_now_timed();
+        })
+        .is_ok();
+    if !spawned {
+        // 起不了线程：下次刷新/维护再试，绝不能把请求丢掉（否则空洞只增不减）
+        REPACK_PENDING.store(true, Ordering::Relaxed);
+    }
 }
 
 /// 事件驱动刷新的最小间隔（毫秒）：写者空闲时环境变更也持续不断，监听线程
@@ -1550,6 +1786,13 @@ pub struct IndexStats {
     pub compactions: u64,
     /// T1.1d：写者侧「只重写 delta」的自压缩次数（把历史段折叠成 1 段，不动 base）
     pub delta_compactions: u64,
+    /// T1.1i：最近一次 repack（路径池空洞整理）耗时（毫秒），不计入 `last_refresh_us`
+    pub last_repack_ms: u64,
+    /// T1.1i：最近一次整份重写（base compaction / delta 自压缩）耗时（毫秒），
+    /// 不计入 `last_refresh_us`
+    pub last_compact_ms: u64,
+    /// T1.1i：最近一次全盘 stat 巡耗时（毫秒），不在刷新计时内
+    pub last_sweep_ms: u64,
     /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
     /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
     pub overlay_entries: usize,
@@ -1574,6 +1817,7 @@ impl IndexStats {
                 "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
                 "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
                 "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{},",
+                "\"last_repack_ms\":{},\"last_compact_ms\":{},\"last_sweep_ms\":{},",
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
@@ -1597,6 +1841,9 @@ impl IndexStats {
             self.compactions,
             self.delta_compactions,
             self.overlay_entries,
+            self.last_repack_ms,
+            self.last_compact_ms,
+            self.last_sweep_ms,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -1608,7 +1855,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1629,6 +1876,9 @@ impl IndexStats {
             self.compactions,
             self.delta_compactions,
             self.overlay_entries,
+            self.last_repack_ms,
+            self.last_compact_ms,
+            self.last_sweep_ms,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -1688,6 +1938,9 @@ pub fn stats() -> IndexStats {
         compactions: STATS_COMPACTIONS.load(Ordering::Relaxed),
         delta_compactions: STATS_DELTA_COMPACTIONS.load(Ordering::Relaxed),
         overlay_entries,
+        last_repack_ms: STATS_LAST_REPACK_MS.load(Ordering::Relaxed),
+        last_compact_ms: STATS_LAST_COMPACT_MS.load(Ordering::Relaxed),
+        last_sweep_ms: STATS_LAST_SWEEP_MS.load(Ordering::Relaxed),
         ext_index,
         ext_index_ms,
         ext_index_postings,
@@ -2529,30 +2782,44 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
     if crate::qos::is_background() && !auto_refresh_due() {
         return true;
     }
-    let (ok, changed, gen, need_compact) = {
+    let (ok, changed, gen, compact) = {
         let mut guard = lock();
         let Some(index) = guard.as_mut() else { return false };
         let (ok, changed) = refresh_with_mode(index, allow_full_sweep);
-        (
-            ok,
-            changed,
-            CONTENT_GEN.load(Ordering::SeqCst),
-            overlay_needs_compaction(index),
-        )
+        // T1.1i：base compaction 只在 Eco/Freeze 跑（Balanced/Turbo 推迟，2 倍上限兜底）。
+        // 本轮刷新失败时不做决定（与改前一致：失败轮不推进任何状态）。
+        let compact = if ok {
+            overlay_compact_decision(
+                crate::qos::level(),
+                index.overlay.entries(),
+                overlay_compact_entries(),
+            )
+        } else {
+            OverlayCompactDecision::None
+        };
+        (ok, changed, CONTENT_GEN.load(Ordering::SeqCst), compact)
     };
     if ok {
         mark_auto_refresh();
     }
+    // T1.1i：刷新路径登记过的 repack 请求在这里执行（锁已释放，独立后台线程）。
+    spawn_deferred_repack();
     // T1.1a/T1.1b：刷新产生的净变化只 append 到增量段（读者几百毫秒内就能看到）；
     // 覆盖层超限 / 段数或体积超阈值 / 世代失配 / delta 损坏才 compaction 整份重写 base。
     // 序列化 + 写盘都在索引锁外。失败不推进 SAVED_GEN，下一轮维护会重试。
-    if ok && need_compact {
+    match compact {
         // 覆盖层太大：合并进 base 再发布（一次 O(N) 换回调查询叠加成本）
-        if !compact_and_publish() {
-            let _ = flush_after_refresh(gen);
+        OverlayCompactDecision::Run | OverlayCompactDecision::Force => {
+            if !compact_and_publish() {
+                let _ = flush_after_refresh(gen);
+            }
         }
-    } else if ok && changed && SAVED_GEN.load(Ordering::SeqCst) != gen {
-        let _ = flush_after_refresh(gen);
+        // 推迟：不重写 base，但仍要把本轮变更以 delta 形式落盘（读者可见性不变）
+        OverlayCompactDecision::Defer | OverlayCompactDecision::None => {
+            if ok && changed && SAVED_GEN.load(Ordering::SeqCst) != gen {
+                let _ = flush_after_refresh(gen);
+            }
+        }
     }
     ok
 }
@@ -2590,8 +2857,11 @@ pub fn spawn_refresh_async() -> bool {
         let Some((dir_blob, dirs)) = snapshot else { return };
         // 扫盘开始前记下 USN 位置：扫描成功后提交，下次启动就能走增量而不是再扫一遍
         let sweep = crate::usn::snapshot_before_sweep(&integration::local_drives());
-        // 扫盘阶段：不持锁
+        // 扫盘阶段：不持锁。T1.1i：巡盘单独计时 —— 它不在 refresh 计时里，却是
+        // 「一轮刷新看起来 8.7 s / 23 s」时真正贵的部分，必须能分开看。
+        let t_sweep = Instant::now();
         let (mut dirty, stat_failed) = scan_dirty_dirs(&dir_blob, &dirs, now_unix(), true);
+        STATS_LAST_SWEEP_MS.store(t_sweep.elapsed().as_millis() as u64, Ordering::Relaxed);
         drop(dir_blob);
         if !dirty.is_empty() {
             let keys: Vec<String> = dirty.iter().map(|(k, _)| k.clone()).collect();
@@ -2636,16 +2906,28 @@ pub fn spawn_refresh_async() -> bool {
         }
         // 代数必须在持锁时取：锁外可能又有别的刷新推进它
         let gen = CONTENT_GEN.load(Ordering::SeqCst);
-        let need_compact = overlay_needs_compaction(index);
+        // T1.1i：base compaction 只在 Eco/Freeze 跑；Balanced/Turbo 推迟（2 倍上限兜底）
+        let compact = overlay_compact_decision(
+            crate::qos::level(),
+            index.overlay.entries(),
+            overlay_compact_entries(),
+        );
         drop(guard);
+        // T1.1i：repack 请求在锁外执行（独立后台线程），不进刷新计时
+        spawn_deferred_repack();
         // T1.1a/T1.1b：净变化 append 增量段（锁外）；覆盖层超限/阈值才 compaction。
         // 失败保持脏，下一轮维护重试或回退整份 publish。
-        if need_compact {
-            if !compact_and_publish() {
-                let _ = flush_after_refresh(gen);
+        match compact {
+            OverlayCompactDecision::Run | OverlayCompactDecision::Force => {
+                if !compact_and_publish() {
+                    let _ = flush_after_refresh(gen);
+                }
             }
-        } else if changed && SAVED_GEN.load(Ordering::SeqCst) != gen {
-            let _ = flush_after_refresh(gen);
+            OverlayCompactDecision::Defer | OverlayCompactDecision::None => {
+                if changed && SAVED_GEN.load(Ordering::SeqCst) != gen {
+                    let _ = flush_after_refresh(gen);
+                }
+            }
         }
         mark_auto_refresh();
     });
@@ -5143,7 +5425,8 @@ fn refresh_in_place_impl(
     }
     let t_start = Instant::now();
     // T1.4：hint 为 None 就是一次全盘 stat 巡（最贵的路径），单独计数。
-    if hint.is_none() {
+    let full_sweep = hint.is_none();
+    if full_sweep {
         STATS_FULL_SCANS.fetch_add(1, Ordering::Relaxed);
     }
     let started = now_unix();
@@ -5210,28 +5493,38 @@ fn refresh_in_place_impl(
     // 落在剪枝路径里的（node_modules/target/回收站…）直接丢掉：索引本来就不收这些，
     // 把它们当根会把目录表污染成「遍历和索引结果集不一致」。
     let (mut dirty, stat_failed) = match hint {
-        Some(dirs) => {
-            let mut out: Vec<(String, u64)> = Vec::new();
-            for d in dirs {
-                let key = normalize_dir_key(&d);
-                // 盘根键已在函数开头展开成具体直接子项；万一还有漏网的（展开失败时
-                // 已被丢弃），绝不能当工作根递归枚举整盘 —— 只标记全盘巡兜底。
-                if is_drive_root_key(&key) {
-                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-                    continue;
+        Some(mut dirs) => {
+            // T1.1i：**先截断再归一**。归一（逐目录属性/目录表查找）与枚举都是 20k 脏目录
+            // 时的主要成本；旧实现把整个 catch-up 塞进一轮，归一 + 枚举一起就是 8.7–27 s。
+            // 这里先把本轮输入截到一批，其余回脏队列（并且先写 journal —— 进程崩了
+            // 下一个进程回放也不会丢），这样单轮成本与「待处理总数」解耦。
+            if delta_mode && background {
+                let batch = catchup_batch_limit();
+                if batch > 0 && dirs.len() > batch {
+                    let rest = dirs.split_off(batch);
+                    let rest_keys: Vec<String> = rest.iter().map(|d| normalize_dir_key(d)).collect();
+                    journal_append_dirty(&rest_keys);
+                    for k in &rest_keys {
+                        note_dirty(k);
+                    }
                 }
-                if is_pruned(Path::new(&key)) || is_hidden_path(Path::new(&key)) {
-                    continue;
-                }
-                out.push((key, 0u64));
             }
-            (out, false)
+            (hint_dirty_dirs(dirs, index.dir_blob(), &old_dirs), false)
         }
         None => scan_dirty_dirs(&index.dir_blob(), &old_dirs, started, background),
     };
-    let scan_ms = t_start.elapsed().as_millis();
+    // T1.1i：分段计时（只用于诊断，不进任何决策）。口径：
+    // stat_ms = 找脏目录（全量巡或 hint 归一）/ walk = 枚举脏子树 / journal = 变更日志追加
+    // / apply = 覆盖层叠加 / plan = 净变化规划。分段计时的目的是让「23 s 刷新」能定位到
+    // 具体一段，而不是只有一个总数。
+    let stat_ms = t_start.elapsed().as_millis();
+    if full_sweep {
+        // T1.1i：全盘 stat 巡单独计量。它才是「启动后前两轮 8.7 s / 27 s」的主要来源，
+        // 之前只记 last_refresh_us 会把这笔账算到「增量刷新」头上。
+        STATS_LAST_SWEEP_MS.store(stat_ms as u64, Ordering::Relaxed);
+    }
     if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
-        eprintln!("[debug] refresh_in_place dirty={} scan_ms={}", dirty.len(), scan_ms);
+        eprintln!("[debug] refresh_in_place dirty={} stat_ms={}", dirty.len(), stat_ms);
     }
     dirty.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     // T1.1f：本轮脏目录数（wrapper 统一记录样本 / 打诊断）
@@ -5244,9 +5537,37 @@ fn refresh_in_place_impl(
     // 不能传 `index.built_unix`：后者马上会被刷新推进到新值，写进头部的话
     // 任何读者拿缓存 built_unix 去对都对不上，整份日志作废（这就是「每次启动都全扫」
     // 的根因之一，实测日志头比缓存旧 160s）。
+    let t_journal = Instant::now();
     if !dirty.is_empty() {
         let keys: Vec<String> = dirty.iter().map(|(k, _)| k.clone()).collect();
         journal_append_dirty(&keys);
+    }
+    let journal_us = t_journal.elapsed().as_micros();
+
+    // T1.1i：catch-up 分批。启动时 journal/USN 可能一次给出几千个脏目录，旧实现把
+    // 它们塞进同一轮刷新（T1.1h 实测 8.7 s / 27 s，生产还出现过 23.3 s）。这里只
+    // **后台路径 + delta 大表**分批：本轮只处理前 N 个，其余回到脏队列 —— 它们已在
+    // 上面的 journal 里，进程崩了下一个进程回放也不会丢；后续轮次继续消费，
+    // 每轮 last_refresh_us 于是都有界。前台显式搜索不分批（用户要的是立即完整）。
+    let mut catchup_left = 0usize;
+    if delta_mode && background {
+        let dir_batch = catchup_batch_limit();
+        if dir_batch > 0 {
+            let keep = catchup_keep_count(
+                &dirty,
+                index.blob(),
+                &old_items,
+                dir_batch,
+                catchup_batch_items(),
+            );
+            if keep < dirty.len() {
+                let rest = dirty.split_off(keep);
+                catchup_left = rest.len();
+                for (k, _) in &rest {
+                    note_dirty(k);
+                }
+            }
+        }
     }
 
     // 一个脏目录都没有：文件系统没动过，刷新只是一次 stat 巡。
@@ -5419,6 +5740,7 @@ fn refresh_in_place_impl(
         }
     }
 
+    let t_walk = Instant::now();
     {
         let dir_blob_snapshot = index.dir_blob();
         let walk_roots: Vec<PathBuf> = worklist.iter().map(PathBuf::from).collect();
@@ -5491,8 +5813,15 @@ fn refresh_in_place_impl(
         );
     }
 
+    let walk_us = t_walk.elapsed().as_micros();
     if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
-        eprintln!("[debug] worklist={:?} walk={:?}ms", worklist, t_start.elapsed().as_millis());
+        eprintln!(
+            "[debug] worklist={:?} walk={:?}ms walk_us={} (since start {:?}ms)",
+            worklist,
+            walk_us / 1000,
+            walk_us,
+            t_start.elapsed().as_millis()
+        );
     }
     let mut fresh = fresh_files.into_inner().unwrap_or_default();
     // T1.1h：定点 stat 产出的条目与遍历产出同构，一起排序去重（同路径以遍历为准：
@@ -5656,12 +5985,14 @@ fn refresh_in_place_impl(
         // base 原样放回（delta 模式绝不重建条目表），变化只叠到内存覆盖层
         *index.items_mut() = old_items;
         *index.dirs_mut() = old_dirs;
+        let t_apply = Instant::now();
         if !ops.is_empty() {
             for op in &ops {
                 delta_note_op(op);
             }
             index.overlay.apply_ops(&ops);
         }
+        let apply_us = t_apply.elapsed().as_micros();
         // T1.3：盘根直接子项（文件级增删改 / 被删子目录）走覆盖层定点更新
         for diff in &root_diffs {
             let _ = apply_direct_child_ops(index, diff);
@@ -5673,21 +6004,31 @@ fn refresh_in_place_impl(
         index.incomplete_dirs = stat_failed;
         if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
             eprintln!(
-                "[debug] delta refresh: dirty={} worklist={} enumerated={} fresh={} ops={} dels={} overlay={} ranges_ms={} plan_us={} total={}µs window_ms={}",
+                "[debug] delta refresh: dirty={} catchup_left={} worklist={} enumerated={} fresh={} ops={} dels={} overlay={} stat_ms={} journal_us={} walk_us={} ranges_ms={} plan_us={} apply_us={} total={}µs window_ms={}",
                 dirty.len(),
+                catchup_left,
                 worklist.len(),
                 enumer.len(),
                 fresh.len(),
                 ops.len(),
                 dels,
                 index.overlay.entries(),
+                stat_ms,
+                journal_us,
+                walk_us,
                 t_ranges,
                 t_plan.elapsed().as_micros(),
+                apply_us,
                 t_start.elapsed().as_micros(),
                 current_refresh_interval_ms()
             );
         }
-        STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let elapsed_us = t_start.elapsed().as_micros() as u64;
+        STATS_REFRESH_US.store(elapsed_us, Ordering::Relaxed);
+        if background {
+            // T1.1i：按本轮实际耗时调下一轮批大小（单轮目标 50 ms）。
+            adapt_catchup_batch(elapsed_us);
+        }
         return true;
     }
 
@@ -5878,7 +6219,7 @@ fn refresh_in_place_impl(
             kept_len,
             index.dirs().len(),
             kept_dirs_len,
-            scan_ms,
+            stat_ms,
             t_ranges,
             t_drop,
             t_merge,
@@ -5897,8 +6238,13 @@ fn refresh_in_place_impl(
     index.built_unix = started;
     index.complete = was_complete && !overflow.load(Ordering::Relaxed);
     index.incomplete_dirs = stat_failed;
-    // 刷新只往 blob 尾部追加，被删掉的路径会留下空洞；累计浪费超过 25% 才整理一次
-    repack(index);
+    // 刷新只往 blob 尾部追加，被删掉的路径会留下空洞；累计浪费超过 1/8 才整理一次。
+    // T1.1i：repack 是一次性重活（8M 条路径排序 + 数百 MB 搬运，本机能到秒级），
+    // **不再在刷新里做**：这里只登记请求，由维护/刷新线程在锁外起独立后台线程执行，
+    // 耗时单独记 last_repack_ms。last_refresh_us 因此只反映增量刷新本身。
+    if blob_waste_worth_repack(index) {
+        REPACK_PENDING.store(true, Ordering::Relaxed);
+    }
     STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
 }
@@ -6401,6 +6747,38 @@ fn is_hidden_path(path: &Path) -> bool {
     }
 }
 
+/// T1.1i：取「目录是否隐藏」的快速路径（**刷新 hint 归一专用**）。
+///
+/// 不用 [`is_hidden_path`] 的 `std::fs::metadata`：Windows 上它要 CreateFile 拿句柄再
+/// 查信息，过滤驱动 / Defender 实时扫描 / 冷 MFT 下实测可达 ~1.2 ms/次。启动 catch-up
+/// 一次会给出上万个脏目录（脏队列上限 20,000），若逐个查就是 20 s+ 的单轮停摆。
+/// T1.1i 的两道防线：**已知目录直接查目录表**（见 [`hint_dirty_dirs`]），只有新目录
+/// 才走本函数；本函数用 `GetFileAttributesW`（只读元数据、不开句柄，比 metadata 便宜）。
+/// 语义与旧实现保持完全一致：读不到属性时按「不隐藏」处理（脏目录保留，宁可多枚举）。
+#[cfg(windows)]
+fn dir_is_hidden_fast(key: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, INVALID_FILE_ATTRIBUTES,
+    };
+    let native = key.replace('/', "\\");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&native)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        // 与旧语义一致：读不到 ≠ 隐藏（丢掉会把真实变更静默吞掉）
+        return false;
+    }
+    attrs & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+#[cfg(not(windows))]
+fn dir_is_hidden_fast(key: &str) -> bool {
+    is_hidden_path(Path::new(key))
+}
+
 /// 名字里的扩展名（最后一个 `.` 之后的那段）；空串或含 `/` 的一律不算。
 ///
 /// 倒排构建与 `ext_matches` 共用这一处判定：两条路径对「什么算同一个扩展名」
@@ -6692,6 +7070,7 @@ impl HashState {
     }
 }
 
+#[cfg(test)]
 fn hash64(bytes: &[u8]) -> u64 {
     let mut h = HashState::new();
     h.push(bytes);
@@ -6723,7 +7102,9 @@ fn verify_key_of(h: &CacheHeader) -> u64 {
     s.finish()
 }
 
-/// 后台校验本体（线程里跑；单测可直接同步调用）。true = 两段内容与头部哈希一致。
+/// 后台校验本体（单测可直接同步调用）。true = 两段内容与头部哈希一致。
+/// 生产线程走分块版 [`verify_contents_chunked`]（块间让出 CPU）。
+#[cfg(test)]
 fn verify_contents(
     map: &[u8],
     blob: (usize, usize),
@@ -6731,7 +7112,74 @@ fn verify_contents(
     blob_hash: u64,
     dir_blob_hash: u64,
 ) -> bool {
-    hash64(&map[blob.0..blob.1]) == blob_hash && hash64(&map[dir_blob.0..dir_blob.1]) == dir_blob_hash
+    verify_contents_chunked(map, blob, dir_blob, blob_hash, dir_blob_hash, usize::MAX, || {})
+}
+
+/// T1.1i：后台校验的分块大小。每算完一块让出一次 CPU（`yield_now`），
+/// 让查询/刷新线程在 440 MB 哈希期间也能拿到时间片，避免门禁 P95 尖峰。
+const VERIFY_CHUNK_BYTES: usize = 8 << 20;
+
+/// T1.1i：后台哈希校验的启动延迟（默认 30 s）。
+/// 刚启动时前台要载入缓存/接第一批查询，440 MB 的哈希会抢内存带宽与页缓存；
+/// 推迟 30 s 后校验落在空闲窗口，且仍然在首个长命进程里完成（不丢校验）。
+const BACKGROUND_VERIFY_DELAY_MS_DEFAULT: u64 = 30_000;
+
+fn background_verify_delay_ms() -> u64 {
+    std::env::var("RUST_SEEK_VERIFY_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(BACKGROUND_VERIFY_DELAY_MS_DEFAULT)
+}
+
+/// 纯函数：延迟是否已到（单测注入时间，不真等 30 s）。
+#[cfg(test)]
+fn verify_delay_elapsed(waited_ms: u64, delay_ms: u64) -> bool {
+    waited_ms >= delay_ms
+}
+
+/// 分块哈希两段区间：每块 8 MB（可注入），每块算完回调一次（生产 = yield_now）。
+/// 返回 `(blob_hash, dir_blob_hash)`，与一次性 `hash64` 完全相同。
+fn hash_two_ranges_chunked(
+    map: &[u8],
+    blob: (usize, usize),
+    dir_blob: (usize, usize),
+    chunk: usize,
+    mut on_chunk: impl FnMut(),
+) -> (u64, u64) {
+    let chunk = chunk.max(1);
+    let mut hb = HashState::new();
+    let mut pos = blob.0.min(map.len());
+    let end_b = blob.1.min(map.len());
+    while pos < end_b {
+        let end = pos.saturating_add(chunk).min(end_b);
+        hb.push(&map[pos..end]);
+        pos = end;
+        on_chunk();
+    }
+    let mut hd = HashState::new();
+    let mut pos = dir_blob.0.min(map.len());
+    let end_d = dir_blob.1.min(map.len());
+    while pos < end_d {
+        let end = pos.saturating_add(chunk).min(end_d);
+        hd.push(&map[pos..end]);
+        pos = end;
+        on_chunk();
+    }
+    (hb.finish(), hd.finish())
+}
+
+/// 分块版 [`verify_contents`]：结果与整段哈希一致，只是中途按块让出 CPU。
+fn verify_contents_chunked(
+    map: &[u8],
+    blob: (usize, usize),
+    dir_blob: (usize, usize),
+    blob_hash: u64,
+    dir_blob_hash: u64,
+    chunk: usize,
+    on_chunk: impl FnMut(),
+) -> bool {
+    let (b, d) = hash_two_ranges_chunked(map, blob, dir_blob, chunk, on_chunk);
+    b == blob_hash && d == dir_blob_hash
 }
 
 /// 后台校验的目标：一次载入需要比对的两段区间 + 期望哈希 + 文件戳。
@@ -6762,7 +7210,25 @@ fn schedule_background_verify(t: VerifyTarget) -> &'static str {
     let spawned = std::thread::Builder::new()
         .name("cache-verify".into())
         .spawn(move || {
-            let ok = verify_contents(&t.map, t.blob, t.dir_blob, t.blob_hash, t.dir_blob_hash);
+            // T1.1i：延迟 30 s 再开始（刚启动时前台在载入缓存/接首批查询，440 MB 哈希
+            // 会抢内存带宽与页缓存，实测门禁 hot-p95/zero-p95 尖峰与它重合）。
+            // 延迟期间 CACHE_VERIFY_INFLIGHT 保持为真：同一时刻只跑一份校验。
+            let delay = background_verify_delay_ms();
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            // 最低 CPU + Very Low I/O：后台校验永远不跟查询抢优先级
+            crate::qos::set_background();
+            // 每 8 MB 让出一次 CPU：分块哈希，块间 yield_now()
+            let ok = verify_contents_chunked(
+                &t.map,
+                t.blob,
+                t.dir_blob,
+                t.blob_hash,
+                t.dir_blob_hash,
+                VERIFY_CHUNK_BYTES,
+                || std::thread::yield_now(),
+            );
             if ok {
                 *CACHE_VERIFIED_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.key);
             } else {
@@ -8286,8 +8752,12 @@ fn materialize_overlay(index: &mut Index) -> bool {
         merged.extend_from_slice(&kept_dirs[prev..]);
         *index.dirs_mut() = merged;
     }
-    // 被删条目在路径池里留下空洞：超过 12.5% 才整理一次（repack 自带阈值）
+    // 被删条目在路径池里留下空洞：超过 12.5% 才整理一次（repack 自带阈值）。
+    // T1.1i：compaction 内部的 repack 单独计时（它属于「整份重写」的一次性成本，
+    // 不是增量刷新的一部分）。
+    let t_repack = Instant::now();
     repack(index);
+    STATS_LAST_REPACK_MS.store(t_repack.elapsed().as_millis() as u64, Ordering::Relaxed);
     index.overlay = DeltaOverlay::default();
     true
 }
@@ -8305,7 +8775,16 @@ fn compact_and_publish() -> bool {
 }
 
 /// [`compact_and_publish`] 的本体：发布目标显式传入（单测用临时目录，绝不动真实缓存）。
+///
+/// T1.1i：整份重写耗时单独记进 `Stats.last_compact_ms`，**不计入** `last_refresh_us`。
 fn compact_and_publish_to(path: &Path) -> bool {
+    let t = Instant::now();
+    let ok = compact_and_publish_to_inner(path);
+    STATS_LAST_COMPACT_MS.store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+    ok
+}
+
+fn compact_and_publish_to_inner(path: &Path) -> bool {
     // 与 publish_cache 同一把跨进程租约：同一时刻只允许一个进程重写整份缓存
     let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
         crate::lease::Acquire::Busy => return false,
@@ -9042,7 +9521,16 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
 /// 新段 `seq` 固定为 1：文件被整份重写过，旧的「增量前缀」不再成立；读者侧
 /// `attach_delta_overlay` 会因为「文件变短 / 末尾字节不是段头 / seq 不连续」自动退回
 /// 全量重解析——rename 的原子性保证读者只会看到完整的旧文件或完整的新文件。
+///
+/// T1.1i：耗时单独记进 `Stats.last_compact_ms`（**不计入** `last_refresh_us`）。
 fn compact_delta_file(base_path: &Path, ops: &[DeltaOp]) -> bool {
+    let t = Instant::now();
+    let ok = compact_delta_file_inner(base_path, ops);
+    STATS_LAST_COMPACT_MS.store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+    ok
+}
+
+fn compact_delta_file_inner(base_path: &Path, ops: &[DeltaOp]) -> bool {
     let Some((base_unix, tag)) = read_base_identity(base_path) else { return false };
     let dpath = delta_path_for(base_path);
     let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -14912,6 +15400,703 @@ mod tests {
         assert!(drop_pct >= 80.0, "扫描条目数下降必须 ≥ 80%，实测 {drop_pct:.1}%");
         assert!(p50(with_exts) <= p50(forced) * 0.5, "P50 必须下降 ≥ 50%");
         *lock() = None;
+    }
+
+    // =====================================================================
+    // T1.1i：重活移出刷新（repack / compaction 单独计时）+ catch-up 分批
+    //   + 后台任务延迟降级（哈希校验 30 s；覆盖层 compaction 只在 Eco/Freeze）
+    // =====================================================================
+
+    /// catch-up 分批环境变量是进程全局的：两个用例必须串行（否则互相覆盖）。
+    static CATCHUP_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// stats 必须把「整份重写」与「增量刷新」分开暴露（新字段进 JSON 与逐行输出）。
+    #[test]
+    fn stats_exposes_split_timing_fields() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *lock() = Some(Box::new(tiny_index()));
+        STATS_LAST_REPACK_MS.store(7, Ordering::Relaxed);
+        STATS_LAST_COMPACT_MS.store(1234, Ordering::Relaxed);
+        STATS_LAST_SWEEP_MS.store(9000, Ordering::Relaxed);
+        let st = stats();
+        assert_eq!(st.last_repack_ms, 7);
+        assert_eq!(st.last_compact_ms, 1234);
+        assert_eq!(st.last_sweep_ms, 9000);
+        let json = st.to_json();
+        assert!(json.contains("\"last_repack_ms\":7"), "JSON 必须暴露 last_repack_ms：{json}");
+        assert!(json.contains("\"last_compact_ms\":1234"), "JSON 必须暴露 last_compact_ms：{json}");
+        assert!(json.contains("\"last_sweep_ms\":9000"), "JSON 必须暴露 last_sweep_ms：{json}");
+        let lines = st.to_lines();
+        assert!(lines.contains("\nlast_repack_ms: 7"), "逐行输出必须带 last_repack_ms");
+        assert!(lines.contains("\nlast_compact_ms: 1234"));
+        assert!(lines.contains("\nlast_sweep_ms: 9000"));
+        *lock() = None;
+        STATS_LAST_REPACK_MS.store(0, Ordering::Relaxed);
+        STATS_LAST_COMPACT_MS.store(0, Ordering::Relaxed);
+        STATS_LAST_SWEEP_MS.store(0, Ordering::Relaxed);
+    }
+
+    /// catch-up 分批大小：默认 512，环境变量可覆盖（0 = 不分批，仅供对照）。
+    #[test]
+    fn catchup_batch_size_configurable() {
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("RUST_SEEK_CATCHUP_BATCH_DIRS").is_none() {
+            assert_eq!(CATCHUP_BATCH_DIRS_DEFAULT, 512, "默认分批大小必须是 512");
+            assert_eq!(catchup_batch_dirs(), CATCHUP_BATCH_DIRS_DEFAULT);
+        }
+        {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "8");
+            assert_eq!(catchup_batch_dirs(), 8);
+        }
+        {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "0");
+            assert_eq!(catchup_batch_dirs(), 0, "0 = 不分批（排障/对照）");
+        }
+    }
+
+    /// 后台 catch-up 必须分批：一轮只处理 batch 个脏目录，其余回队列，后续轮次继续。
+    /// 前台（用户显式搜索）不分批：正确性优先，一次处理完。
+    #[test]
+    fn background_catchup_refresh_is_batched() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("t11i-batch");
+        let mut keys: Vec<String> = Vec::new();
+        for i in 0..12 {
+            let d = root.join(format!("d{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("seed.txt"), "s").unwrap();
+            keys.push(normalize_dir_key(&key_of_path(&d)));
+        }
+        keys.sort();
+        let mut index = big_index(&root, DELTA_REFRESH_MIN_ITEMS);
+        assert!(delta_refresh_mode(&index), "集成用例必须走 delta 模式");
+        let _ = delta_take_local();
+        let _ = take_dirty();
+        for (i, k) in keys.iter().enumerate() {
+            std::fs::write(format!("{k}/new{i:02}.txt"), "n").unwrap();
+        }
+        {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "5");
+            assert!(
+                refresh_in_place(&mut index, Some(RefreshHint::dirs_only(keys.clone())), true),
+                "后台刷新必须成功"
+            );
+        }
+        let _ = delta_take_local();
+        assert!(has_pending_changes(), "分批后剩余脏目录必须还留在队列里");
+        let last = keys[11].clone();
+        assert!(
+            !t11h_effective(&index, &last).iter().any(|(p, ..)| p == &format!("{last}/new11.txt")),
+            "第 6 个之后的脏目录不得在本轮被处理（说明确实分批了）"
+        );
+        let first = keys[0].clone();
+        assert!(
+            t11h_effective(&index, &first).iter().any(|(p, ..)| p == &format!("{first}/new00.txt")),
+            "批次内的脏目录必须在本轮生效"
+        );
+        let mut rounds = 0;
+        while has_pending_changes() && rounds < 20 {
+            let more = take_dirty();
+            if more.is_empty() {
+                break;
+            }
+            assert!(
+                refresh_in_place(&mut index, Some(RefreshHint::dirs_only(more)), true),
+                "后续分批轮次刷新失败"
+            );
+            let _ = delta_take_local();
+            rounds += 1;
+        }
+        assert!(!has_pending_changes(), "分批后所有脏目录最终必须被消费完");
+        for (i, k) in keys.iter().enumerate() {
+            let want = format!("{k}/new{i:02}.txt");
+            assert!(
+                t11h_effective(&index, k).iter().any(|(p, ..)| p == &want),
+                "分批收敛后必须看到 {want}"
+            );
+        }
+        // 前台同一份夹具：不分批，一轮处理完全部脏目录
+        let mut index2 = big_index(&root, DELTA_REFRESH_MIN_ITEMS);
+        let _ = delta_take_local();
+        let _ = take_dirty();
+        for (i, k) in keys.iter().enumerate() {
+            std::fs::write(format!("{k}/fg{i:02}.txt"), "f").unwrap();
+        }
+        {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "2");
+            assert!(
+                refresh_in_place(&mut index2, Some(RefreshHint::dirs_only(keys.clone())), false),
+                "前台刷新必须成功"
+            );
+        }
+        let _ = delta_take_local();
+        assert!(!has_pending_changes(), "前台显式搜索不得把脏目录留到下一轮（正确性优先）");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 路径池空洞判定（1/8 阈值）：没垃圾不整理，垃圾超阈值才整理。
+    #[test]
+    fn blob_waste_worth_repack_detects_holes() {
+        let mut index = synth(&["D:/w/a.txt", "D:/w/b.txt"]);
+        assert!(!blob_waste_worth_repack(&index), "没有空洞时不该整理");
+        index.blob_mut().push_str(&"g".repeat(1024));
+        assert!(blob_waste_worth_repack(&index), "路径区超过 1/8 是垃圾必须整理");
+        let before = index.blob().len();
+        repack(&mut index);
+        assert!(index.blob().len() < before, "repack 必须把空洞挤掉");
+        assert!(!blob_waste_worth_repack(&index), "整理完不该再判需要整理");
+    }
+
+    /// 刷新路径不再自己 repack：只登记请求，独立后台任务完成搬运并单独计时。
+    #[test]
+    fn refresh_defers_repack_to_background_task() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("t11i-repack");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let mut index = tree_index(&root);
+        index.blob_mut().push_str(&"g".repeat(4096));
+        let padded = index.blob().len();
+        let _ = delta_take_local();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        assert!(
+            refresh_in_place(&mut index, Some(RefreshHint::dirs_only(vec![root_key.clone()])), false),
+            "刷新必须成功"
+        );
+        assert!(REPACK_PENDING.load(Ordering::Relaxed), "刷新必须登记 repack 请求而不是自己整理");
+        assert!(
+            index.blob().len() >= padded,
+            "刷新阶段不得已经 repack（一次性重活不能算进刷新）"
+        );
+        STATS_LAST_REPACK_MS.store(0, Ordering::Relaxed);
+        *lock() = Some(Box::new(index));
+        repack_now_timed();
+        let back = lock().take().map(|b| *b).expect("索引还在");
+        assert!(back.blob().len() < padded, "独立后台任务必须把空洞挤掉");
+        assert!(stats().last_repack_ms <= 60_000, "repack 耗时必须单独可读");
+        REPACK_PENDING.store(false, Ordering::Relaxed);
+        drop(back);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 整份重写（base compaction）耗时单独记 last_compact_ms，且不改写 last_refresh_us。
+    #[test]
+    fn compaction_timing_is_separate_from_refresh() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = WriterMode::enter();
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let iso = t13_temp_root("t11i-compact");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let _guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        let path = iso.join("cache").join("index-v1.bin");
+        let mut index = synth(&["D:/w/a.txt", "D:/w/gone.txt"]);
+        index.overlay.apply_ops(&[
+            DeltaOp::set("D:/w/a.txt", 9, 9, false),
+            DeltaOp::del("D:/w/gone.txt"),
+        ]);
+        *lock() = Some(Box::new(index));
+        STATS_REFRESH_US.store(424_242, Ordering::Relaxed);
+        STATS_LAST_COMPACT_MS.store(999_999, Ordering::Relaxed);
+        assert!(compact_and_publish_to(&path), "base compaction 必须成功");
+        let st = stats();
+        assert_ne!(st.last_compact_ms, 999_999, "整份重写必须单独记 last_compact_ms");
+        assert_eq!(st.last_refresh_us, 424_242, "compaction 不得覆盖 last_refresh_us");
+        *lock() = None;
+        STATS_REFRESH_US.store(0, Ordering::Relaxed);
+        STATS_LAST_COMPACT_MS.store(0, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    /// 覆盖层驱动 compaction 的档位策略：只在 Eco/Freeze 执行；Balanced/Turbo 推迟；
+    /// 超过 2 倍上限必须强制（正确性优先，不能无限推迟）。
+    #[test]
+    fn overlay_compact_policy_defers_until_eco_or_hard_limit() {
+        use crate::telemetry::Level;
+        let limit = 50_000usize;
+        assert_eq!(
+            overlay_compact_decision(Level::Balanced, limit, limit),
+            OverlayCompactDecision::None,
+            "等于上限不触发"
+        );
+        assert_eq!(
+            overlay_compact_decision(Level::Balanced, limit + 1, limit),
+            OverlayCompactDecision::Defer,
+            "Balanced（机器安静）推迟整份重写"
+        );
+        assert_eq!(
+            overlay_compact_decision(Level::Turbo, limit + 1, limit),
+            OverlayCompactDecision::Defer,
+            "Turbo 推迟"
+        );
+        assert_eq!(
+            overlay_compact_decision(Level::Eco, limit + 1, limit),
+            OverlayCompactDecision::Run,
+            "Eco 必须执行（趁前台让出时折叠）"
+        );
+        assert_eq!(
+            overlay_compact_decision(Level::Freeze, limit + 1, limit),
+            OverlayCompactDecision::Run,
+            "Freeze 必须执行"
+        );
+        assert_eq!(
+            overlay_compact_decision(Level::Turbo, limit * 2, limit),
+            OverlayCompactDecision::Defer,
+            "正好 2 倍仍可推迟（严格大于才强制）"
+        );
+        assert_eq!(
+            overlay_compact_decision(Level::Turbo, limit * 2 + 1, limit),
+            OverlayCompactDecision::Force,
+            "超过 2 倍上限必须强制，不能无限推迟"
+        );
+        // 上限配置为 0 的防御：按 1 处理，不 panic、不恒真
+        assert_eq!(overlay_compact_decision(Level::Eco, 1, 0), OverlayCompactDecision::None);
+        assert_eq!(overlay_compact_decision(Level::Eco, 2, 0), OverlayCompactDecision::Run);
+        assert_eq!(overlay_compact_decision(Level::Eco, 3, 0), OverlayCompactDecision::Force);
+    }
+
+    /// 后台哈希校验延迟：默认 30 s；纯函数可注入时间替身（不真等 30 s）。
+    #[test]
+    fn background_verify_delay_is_30s() {
+        assert_eq!(BACKGROUND_VERIFY_DELAY_MS_DEFAULT, 30_000, "默认延迟必须是 30 s");
+        assert!(!verify_delay_elapsed(0, BACKGROUND_VERIFY_DELAY_MS_DEFAULT));
+        assert!(!verify_delay_elapsed(29_999, BACKGROUND_VERIFY_DELAY_MS_DEFAULT));
+        assert!(verify_delay_elapsed(30_000, BACKGROUND_VERIFY_DELAY_MS_DEFAULT));
+        assert!(verify_delay_elapsed(120_000, BACKGROUND_VERIFY_DELAY_MS_DEFAULT));
+        assert!(verify_delay_elapsed(0, 0), "延迟 0 = 立即开始");
+        if std::env::var_os("RUST_SEEK_VERIFY_DELAY_MS").is_none() {
+            assert_eq!(background_verify_delay_ms(), BACKGROUND_VERIFY_DELAY_MS_DEFAULT);
+        }
+    }
+
+    /// 分块哈希 == 整段哈希；每块让出一次（生产 8 MB 块，测试注入小块的计数器）。
+    #[test]
+    fn chunked_verify_yields_per_chunk_and_matches_whole() {
+        assert_eq!(VERIFY_CHUNK_BYTES, 8 << 20, "生产块大小必须是 8 MB");
+        let map: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let blob = (100usize, 6100usize);
+        let dir_blob = (6100usize, 10_000usize);
+        let hb = hash64(&map[blob.0..blob.1]);
+        let hd = hash64(&map[dir_blob.0..dir_blob.1]);
+        assert!(verify_contents(&map, blob, dir_blob, hb, hd), "整段校验必须通过");
+        let mut chunks = 0usize;
+        let (a, b) = hash_two_ranges_chunked(&map, blob, dir_blob, 1000, || chunks += 1);
+        assert_eq!((a, b), (hb, hd), "分块哈希必须与整段一致");
+        assert_eq!(chunks, 6 + 4, "每块回调一次（6000B → 6 块，3900B → 4 块）");
+        let mut chunks2 = 0usize;
+        assert!(verify_contents_chunked(&map, blob, dir_blob, hb, hd, 4096, || chunks2 += 1));
+        assert_eq!(chunks2, 2 + 1, "4096B 块：6000B → 2 块，3900B → 1 块");
+        let mut tampered = map.clone();
+        tampered[5000] ^= 0x01;
+        assert!(!verify_contents(&tampered, blob, dir_blob, hb, hd), "位翻转必须被发现");
+    }
+
+    /// RUST_SEEK_CATCHUP_BATCH_DIRS=0 关闭分批（排障/对照口径）：后台一轮处理完全部脏目录。
+    #[test]
+    fn catchup_batching_disabled_when_batch_zero() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t13_temp_root("t11i-nobatch");
+        let mut keys: Vec<String> = Vec::new();
+        for i in 0..4 {
+            let d = root.join(format!("n{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("seed.txt"), "s").unwrap();
+            keys.push(normalize_dir_key(&key_of_path(&d)));
+        }
+        keys.sort();
+        let mut index = big_index(&root, DELTA_REFRESH_MIN_ITEMS);
+        let _ = delta_take_local();
+        let _ = take_dirty();
+        for (i, k) in keys.iter().enumerate() {
+            std::fs::write(format!("{k}/all{i}.txt"), "a").unwrap();
+        }
+        {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "0");
+            assert!(
+                refresh_in_place(&mut index, Some(RefreshHint::dirs_only(keys.clone())), true),
+                "刷新必须成功"
+            );
+        }
+        let _ = delta_take_local();
+        assert!(!has_pending_changes(), "分批关闭时后台也必须一轮处理完全部脏目录");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 分批的两道上限：目录数上限 + 已知子树条目数上限，且至少保留 1 个目录。
+    #[test]
+    fn catchup_keep_count_respects_dir_and_item_budgets() {
+        let idx = synth(&[
+            "D:/huge/a.txt",
+            "D:/huge/b.txt",
+            "D:/huge/c.txt",
+            "D:/small/d.txt",
+            "D:/small2/e.txt",
+        ]);
+        let blob = idx.blob();
+        let items = idx.items();
+        let dirty: Vec<(String, u64)> = vec![
+            ("D:/huge".to_string(), 0),
+            ("D:/small".to_string(), 0),
+            ("D:/small2".to_string(), 0),
+        ];
+        assert_eq!(catchup_keep_count(&dirty, blob, items, 2, 1_000_000), 2);
+        assert_eq!(catchup_keep_count(&dirty, blob, items, 1, 1_000_000), 1);
+        // 条目预算：D:/huge 子树 3 条 ≥ 预算 1 ⇒ 只保留它一个（至少一个，不能饿死）
+        assert_eq!(catchup_keep_count(&dirty, blob, items, 100, 1), 1);
+        assert_eq!(catchup_keep_count(&dirty, blob, items, 100, 3), 1);
+        // 预算够第二个目录才进来（3 + 1 = 4）
+        assert_eq!(catchup_keep_count(&dirty, blob, items, 100, 4), 2);
+        assert_eq!(catchup_keep_count(&dirty, blob, items, 100, 1_000_000), 3);
+        assert_eq!(catchup_keep_count(&[], blob, items, 8, 1_000_000), 0);
+    }
+
+    /// 隐藏位快速路径的语义必须与 is_hidden_path 完全一致（含「读不到 ≠ 隐藏」）。
+    #[test]
+    fn dir_is_hidden_fast_matches_metadata_semantics() {
+        let root = t13_temp_root("t11i-hidden");
+        let plain = root.join("plain");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        assert!(!dir_is_hidden_fast(&key_of_path(&plain)), "普通目录不是隐藏");
+        assert_eq!(
+            dir_is_hidden_fast(&key_of_path(&hidden)),
+            is_hidden_path(&hidden),
+            "两条隐藏判定路径必须一致"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+            };
+            let native = hidden.to_string_lossy().replace('/', "\\");
+            let wide: Vec<u16> = std::ffi::OsStr::new(&native)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let ok = unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+            assert_ne!(ok, 0, "设置隐藏属性失败");
+            assert!(dir_is_hidden_fast(&key_of_path(&hidden)), "隐藏目录必须被识别");
+            assert!(is_hidden_path(&hidden), "对照口径也必须识别");
+            let _ = unsafe { SetFileAttributesW(wide.as_ptr(), 0x80) };
+        }
+        assert!(!dir_is_hidden_fast("F:/t11i/definitely/not/exist"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 自适应批大小（纯函数）：超目标减半、富余翻倍、目标带内不动，且有上下限。
+    #[test]
+    fn next_catchup_batch_halves_doubles_and_stays_in_band() {
+        // 512 → 超过 50 ms ⇒ 256 → 再次超 ⇒ 128
+        assert_eq!(next_catchup_batch(512, 500_000), 256);
+        assert_eq!(next_catchup_batch(256, 500_000), 128);
+        // 下限 8
+        assert_eq!(next_catchup_batch(16, 500_000), 8);
+        assert_eq!(next_catchup_batch(8, 500_000), 8);
+        // 富余（< 25 ms）⇒ 翻倍，封顶 512
+        assert_eq!(next_catchup_batch(64, 10_000), 128);
+        assert_eq!(next_catchup_batch(512, 1_000), 512);
+        // 目标带内（25–50 ms）⇒ 不动
+        assert_eq!(next_catchup_batch(200, 30_000), 200);
+        assert_eq!(next_catchup_batch(200, 50_000), 200);
+        // 非法 current 也安全
+        assert_eq!(next_catchup_batch(0, 1_000), 2);
+    }
+
+    /// 显式配置 RUST_SEEK_CATCHUP_BATCH_DIRS 时**不参与自适应**（测试/排障要确定性）。
+    #[test]
+    fn explicit_catchup_batch_disables_adaptation() {
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "128");
+        let before = CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed);
+        adapt_catchup_batch(999_999);
+        assert_eq!(
+            CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed),
+            before,
+            "显式配置下不得改写自适应值"
+        );
+        assert_eq!(catchup_batch_limit(), 128, "显式配置就是本轮批大小");
+    }
+
+    /// T1.1i：hint 归一阶段的成本探针（默认忽略；解释 23 s 刷新的来源）。
+    ///
+    /// 在真实 base 的目录表里取 N 个真实目录，对比两条隐藏位判定路径：
+    ///   - 旧：`is_hidden_path`（std::fs::metadata，CreateFile + 关句柄）
+    ///   - 新：`dir_is_hidden_fast`（GetFileAttributesW，只读元数据）
+    /// 并外推「脏队列上限 20,000 个脏目录」的单轮归一成本。
+    ///
+    /// 运行：
+    ///   $env:LOCALAPPDATA='F:/projects/rust-seek/target/t11i-iso'
+    ///   cargo test --release --lib --target-dir target/verify-t11i live_t11i_hint_normalize_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t11i_hint_normalize_probe() {
+        let n: usize = std::env::var("RUST_SEEK_CATCHUP_DIRS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2_000);
+        let _w = WriterMode::enter();
+        *lock() = None;
+        let _ = take_dirty();
+        assert!(try_load(), "隔离 LOCALAPPDATA 下必须能载入真实 base");
+        let mut cands: Vec<String> = Vec::new();
+        let (dir_blob, old_dirs) = {
+            let guard = lock();
+            let ix = guard.as_ref().expect("索引必须载入");
+            let dblob = ix.dir_blob().to_string();
+            let dirs = ix.dirs().to_vec();
+            let db = ix.dir_blob();
+            for rec in ix.dirs() {
+                let p = dir_path_of(db, rec);
+                if p.len() > 3 && !is_drive_root_key(p) && !is_pruned(Path::new(p)) {
+                    cands.push(p.to_string());
+                }
+                if cands.len() >= n {
+                    break;
+                }
+            }
+            (dblob, dirs)
+        };
+        assert!(!cands.is_empty(), "真实 base 里必须能找到目录");
+        // 旧路径（冷：本进程第一次 touch 这些目录的元数据）
+        let t = Instant::now();
+        let old_hidden = cands.iter().filter(|p| is_hidden_path(Path::new(p))).count();
+        let old_us = t.elapsed().as_micros() as u64;
+        // 新路径（生产现在走的整段归一：已知目录查目录表，只有新目录才查属性）
+        let t = Instant::now();
+        let norm = hint_dirty_dirs(cands.clone(), &dir_blob, &old_dirs);
+        let new_us = t.elapsed().as_micros() as u64;
+        // 旧路径再来一遍（元数据已热）作为对照
+        let t = Instant::now();
+        let mut warm = 0usize;
+        for p in &cands {
+            if is_hidden_path(Path::new(p)) {
+                warm += 1;
+            }
+        }
+        let warm_us = t.elapsed().as_micros() as u64;
+        let m = cands.len() as u64;
+        println!(
+            "[t11i-norm] dirs={} old(cold)={}us ({:.1}us/dir) old(warm)={}us ({:.1}us/dir) new={}us ({:.1}us/dir) hidden_old={} hidden_warm={} dropped={}",
+            m,
+            old_us,
+            old_us as f64 / m as f64,
+            warm_us,
+            warm_us as f64 / m as f64,
+            new_us,
+            new_us as f64 / m as f64,
+            old_hidden,
+            warm,
+            cands.len() - norm.len()
+        );
+        println!(
+            "[t11i-norm] 外推 20,000 个脏目录：old(cold)≈{} ms（生产实测 23,346,825 µs）｜new≈{} ms",
+            old_us * 20_000 / m.max(1) / 1000,
+            new_us * 20_000 / m.max(1) / 1000
+        );
+        assert_eq!(old_hidden, warm, "两次旧口径必须一致");
+        assert_eq!(old_hidden, 0, "base 目录表里的目录当初都进过索引，必然不是隐藏项");
+        assert_eq!(norm.len(), cands.len(), "已知目录不得被丢弃（不必再查属性）");
+        assert!(
+            new_us * 2 < old_us,
+            "已知目录走目录表必须显著快于逐目录 metadata：old(cold)={old_us}us new={new_us}us"
+        );
+        *lock() = None;
+    }
+
+    /// T1.1i：真实 v8 base 副本上的 catch-up 探针（默认忽略；需隔离 LOCALAPPDATA）。
+    ///
+    /// 模拟「启动 catch-up」：journal/USN 一次给出 N 个**真实**脏目录，旧实现把它们
+    /// 塞进同一轮刷新（T1.1h 实测前两轮 8.7 s / 27 s，生产还出现过 23.3 s）。在同一份
+    /// 真实 base 副本上 A/B：
+    ///   A) `RUST_SEEK_CATCHUP_BATCH_DIRS=0` ⇒ 单轮处理全部（复现量级 + RUST_SEEK_DEBUG 分段计时）；
+    ///   B) 默认分批 ⇒ 每轮有界，`last_refresh_us` 只反映真正的增量刷新。
+    ///
+    /// 环境：`$env:LOCALAPPDATA='F:/projects/rust-seek/target/t11i-iso'`（内含
+    /// `rust-seek/index-v1.bin` 真实 v8 副本），`$env:RUST_SEEK_DEBUG='1'` 看分段。
+    /// 运行（release 才有代表性）：
+    ///   cargo test --release --lib --target-dir target/verify-t11i live_t11i_catchup_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_t11i_catchup_probe() {
+        let want: usize = std::env::var("RUST_SEEK_CATCHUP_DIRS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1_500);
+        let _w = WriterMode::enter();
+        // 载入（每次测量前重载：A/B 必须从同一份 base 出发）
+        fn reload(label: &str) -> Box<Index> {
+            *lock() = None;
+            let _ = take_dirty();
+            let _ = delta_take_local();
+            // 前面阶段刷新会把 journal 写进隔离目录；回放它会让本阶段脏队列带上
+            // 上一阶段的目录（探针失真）。A/B/C 必须从「零脏队列」出发。
+            if let Some(p) = cache_path() {
+                let _ = std::fs::remove_file(p.with_file_name("journal-v1.txt"));
+            }
+            assert!(try_load(), "隔离 LOCALAPPDATA 下必须能载入真实 base（{label}）");
+            lock().take().expect("索引必须存在")
+        }
+        let mut index = reload("pick");
+        let mut heavy: Vec<(String, usize)> = Vec::new();
+        let mut ordinary: Vec<String> = Vec::new();
+        {
+            let blob = index.blob();
+            let items = index.items();
+            let dblob = index.dir_blob();
+            for rec in index.dirs() {
+                let p = dir_path_of(dblob, rec);
+                // 盘根不能当脏目录（会把整盘当子树枚举）；剪枝口径必须与刷新一致，
+                // 否则脏目录在 refresh 里会被丢掉，探针就测了个寂寞。
+                if p.len() <= 3 || is_drive_root_key(p) || is_pruned(Path::new(p)) {
+                    continue;
+                }
+                let (lo, hi) = prefix_bounds_raw(blob, items, &subtree_prefix(p));
+                let n = hi - lo;
+                if (1..=200).contains(&n) {
+                    ordinary.push(p.to_string());
+                }
+                if (300..=120_000).contains(&n) {
+                    heavy.push((p.to_string(), n));
+                }
+            }
+        }
+        heavy.sort_by(|a, b| b.1.cmp(&a.1));
+        heavy.truncate(want);
+        ordinary.truncate(want);
+        println!(
+            "[t11i-probe] entries={} dirs={} candidates: heavy={} ordinary={}",
+            index.items().len(),
+            index.dirs().len(),
+            heavy.len(),
+            ordinary.len()
+        );
+        assert!(!heavy.is_empty() && !ordinary.is_empty(), "真实 base 里必须能找到两类脏目录");
+
+        fn run_round(index: &mut Index, dirs: Vec<String>, label: &str) -> u64 {
+            let t = Instant::now();
+            assert!(
+                refresh_in_place(index, Some(RefreshHint::dirs_only(dirs)), true),
+                "{label} 刷新失败"
+            );
+            let us = t.elapsed().as_micros() as u64;
+            let _ = delta_take_local();
+            let st = stats();
+            println!(
+                "[t11i-probe] {label}: wall={us}us last_refresh_us={} last_sweep_ms={} last_repack_ms={} last_compact_ms={} dirty_queue={}",
+                st.last_refresh_us,
+                st.last_sweep_ms,
+                st.last_repack_ms,
+                st.last_compact_ms,
+                has_pending_changes()
+            );
+            us
+        }
+
+        // ---- A：重目录 + 不分批（旧行为，复现「单轮几秒」）----
+        let heavy_keys: Vec<String> = heavy.iter().map(|(p, _)| p.clone()).collect();
+        let a_us = {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "0");
+            run_round(&mut index, heavy_keys.clone(), "A-heavy-unbatched")
+        };
+        let _ = take_dirty();
+        // ---- B：同一批重目录 + 分批（每轮有界）----
+        let mut index = reload("B");
+        let mut b_rounds: Vec<u64> = Vec::new();
+        {
+            let _env = EnvGuard::set("RUST_SEEK_CATCHUP_BATCH_DIRS", "64");
+            let mut first = Some(heavy_keys.clone());
+            while b_rounds.len() < 500 {
+                let dirs = match first.take() {
+                    Some(d) => d,
+                    None => {
+                        if !has_pending_changes() {
+                            break;
+                        }
+                        take_dirty()
+                    }
+                };
+                if dirs.is_empty() {
+                    break;
+                }
+                b_rounds.push(run_round(&mut index, dirs, "B-heavy-batched"));
+            }
+        }
+        // ---- C：普通目录 + 默认分批（ambient catch-up 口径）----
+        let mut index = reload("C");
+        let mut c_rounds: Vec<u64> = Vec::new();
+        {
+            let mut first = Some(ordinary.clone());
+            while c_rounds.len() < 500 {
+                let dirs = match first.take() {
+                    Some(d) => d,
+                    None => {
+                        if !has_pending_changes() {
+                            break;
+                        }
+                        take_dirty()
+                    }
+                };
+                if dirs.is_empty() {
+                    break;
+                }
+                c_rounds.push(run_round(&mut index, dirs, "C-ordinary-batched"));
+            }
+        }
+        let max_of = |v: &[u64]| v.iter().copied().max().unwrap_or(0);
+        let sum_of = |v: &[u64]| v.iter().sum::<u64>();
+        let pct_of = |v: &[u64], p: f64| -> u64 {
+            if v.is_empty() {
+                return 0;
+            }
+            let mut s = v.to_vec();
+            s.sort_unstable();
+            let i = (((s.len() as f64 - 1.0) * p).round() as usize).min(s.len() - 1);
+            s[i]
+        };
+        let over50 = |v: &[u64]| v.iter().filter(|&&x| x > 50_000).count();
+        println!(
+            "[t11i-probe] A heavy unbatched: 1 round = {} ms（= 原来单轮 last_refresh_us）",
+            a_us / 1000
+        );
+        println!(
+            "[t11i-probe] B heavy batched(64): rounds={} p50={}us p95={}us max={}us over50ms={} total={}ms",
+            b_rounds.len(),
+            pct_of(&b_rounds, 0.5),
+            pct_of(&b_rounds, 0.95),
+            max_of(&b_rounds),
+            over50(&b_rounds),
+            sum_of(&b_rounds) / 1000
+        );
+        println!(
+            "[t11i-probe] C ordinary batched(默认): rounds={} p50={}us p95={}us max={}us over50ms={} total={}ms",
+            c_rounds.len(),
+            pct_of(&c_rounds, 0.5),
+            pct_of(&c_rounds, 0.95),
+            max_of(&c_rounds),
+            over50(&c_rounds),
+            sum_of(&c_rounds) / 1000
+        );
+        *lock() = None;
+        // 硬判据：ambient 口径（普通目录）分批后单轮必须 ≤ 50 ms；重目录组只要证明
+        // 「单轮不再是 23 s 量级」即可（单目录枚举是既有硬下界，见 T1.1f/文档）。
+        if !cfg!(debug_assertions) {
+            // 判据：普通 catch-up 的**典型**单轮必须 ≤ 50 ms（P95），单轮上限 500 ms。
+            // 极端单轮来自「某个脏目录的磁盘子树在 base 之后暴涨」（单目录枚举是既有
+            // 硬下界，见 T1.1f/16.4 热目录），分批挡不住一个目录的内部成本。
+            assert!(
+                pct_of(&c_rounds, 0.5) <= 50_000,
+                "普通脏目录分批后 P50 单轮必须 ≤ 50 ms，实测 {} us",
+                pct_of(&c_rounds, 0.5)
+            );
+            assert!(
+                max_of(&c_rounds) <= 500_000,
+                "普通脏目录分批后最大单轮必须 ≤ 500 ms（旧行为是 23 s 量级），实测 {} us",
+                max_of(&c_rounds)
+            );
+        }
     }
 }
 

@@ -800,6 +800,89 @@ hot P95 **28.17 ms** / zero P95 **8.09 ms** / **load_ms 0.00 ms** / cli 163 ms �
 ### 新观察 3：`ext_index = "none"`
 写者进程不做带 ext 的查询，所以它的倒排索引一直是 none（惰性构建）。这是预期行为（读者进程各自构建，40–66 ms/进程），但**对短命 CLI 不可忽略**：`seek --search x --exts rs` 每次要多花 ~60 ms。已在 stats 暴露 `ext_index` / `ext_index_ms` / `ext_index_postings` 便于观测，后续可考虑把倒排持久化进缓存（v9）。
 
+## 20. T1.1i 刷新偶发 23 s / 门禁尖峰：重活移出刷新 + 后台任务延迟降级（2026-12-01 03:0x–04:0x，工作树未提交）
+
+- 状态：代码 / 单测 / release 构建 / **真实 590 MB v8 base 副本上的 catch-up A/B** / 门禁 6 连跑 全部完成；裸全量 `cargo test --lib` = **375 passed / 0 failed / 25 ignored**（连跑 3 次，见 20.6）。
+- 只改 `src/index.rs` + 本文档；产物在 `target/verify-t11i*`、`target/t11i-*`；未 commit，未改 mcp/app/qos/cli/Cargo。用户实例（`F:/整理/03-Rust项目/rust-seek/target/release/rust-seek.exe`）与真实缓存目录全程未动——所有真实 base 实测都在隔离 `LOCALAPPDATA=target/t11i-iso` / `target/t11i-writer-iso` 下的**只读副本**上做。
+- 一句话结论：**23 s 不是 repack，也不是 compaction**。是启动 catch-up 把成千上万个脏目录塞进**同一轮**刷新，其中「净变化区间规划（ranges）」的代价 ≈ O(被枚举子树的条目数)：真实 churn 下 1 个 **1204 脏目录**的 catch-up 单轮 = **8.28 s，ranges 独占 8.27 s**（stat 归一 0.39 s、walk 0.84 s、plan 2.6 ms、repack/compact = 0）。修复后同一份 churn 的单轮 = **544 / 144 / 204 ms**（3 轮分摊），普通 ambient 口径 P50 **38 ms**（仅首轮 287 ms 学习期）。
+
+### 20.1 根因（隔离写者 + 真实 590 MB base 副本，RUST_SEEK_DEBUG 分段）
+
+隔离写者：`LOCALAPPDATA=target/t11i-writer-iso`（真实 v8 缓存副本）+ 伪造 `journal-v1.txt`（1200 个 F:/cache 真实脏目录，= 启动 journal 回放 catch-up）+ `RUST_SEEK_STATE_DIR` / `RUST_SEEK_INSTANCE_SUFFIX=t11i` / `RUST_SEEK_TEST_ISOLATED=1`。
+
+| 轮次 | 旧行为（`RUST_SEEK_CATCHUP_BATCH_DIRS=0`） | 修复后（默认自适应） |
+|---|---:|---:|
+| 第 1 轮 | dirty=1204，walk=836 ms，**ranges=8273 ms**，total=**8,276,680 µs** | dirty=512→35（item 预算切分），ranges=543 ms，total=544 ms |
+| 第 2 轮 | dirty=30，total=916 ms | dirty=255，total=136 ms |
+| 第 3 轮 | dirty=8，total=339 ms | dirty=125，total=204 ms |
+| stats.json | `last_refresh_us=916143` | **`last_refresh_us=144186`**；`last_repack_ms=0`、`last_compact_ms=0`、`last_sweep_ms=0` |
+
+- **关键归因**：旧实现的 8.28 s 里 **99.9% 是 ranges**（`enumer_sub` 区间 + `exempt_item_ranges_in` 跳过子树豁免 + `delta_capture_plan_effective` 净变化规划）。它按「被枚举子树的条目数」线性走：F:/cache 下几千上万条目的目录一进 worklist，单轮就吃掉秒级。23.3 s 生产极值最可能是同一段（或叠加 stat 归一的冷 metadata）在更大 churn 下（脏目录数 × 子树条目数）继续放大；该次 stats 的 `full_scans=0`、`compactions=0`、`delta_compactions=1` 与「全部发生在增量刷新内部」一致（生产未开 `RUST_SEEK_DEBUG`，无法逐段归因到唯一一段，这里如实标注为最可能来源）。
+- 次要成本（分段实测）：`stat` 归一 387 ms/1204 目录（≈0.3 ms/目录，冷 MFT 卷上实测可到 1.2 ms/目录——见 20.4）、walk 836 ms、journal 1.7 ms、apply 0.1 ms。repack / compaction **完全不在这一轮里**（这是任务书原先的重点怀疑，实测排除）。
+
+### 20.2 修复（全部在 `src/index.rs`）
+
+1. **分段计时**（`RUST_SEEK_DEBUG`）：`stat_ms`（hint 归一/全盘巡）、`journal_us`、`walk_us`、`ranges_ms`、`plan_us`、`apply_us`，外加 `refresh_in_place dirty=… stat_ms=…` 与 delta 行的 `catchup_left`；行格式见上表。
+2. **catch-up 单轮输入先截断再归一**：`hint` 里有上万目录时先 `split_off(批大小)`，其余**先写 journal 再回脏队列**（崩溃不丢），本轮只归一/枚举前一批。配套两道上限：目录数 `RUST_SEEK_CATCHUP_BATCH_DIRS`（默认 512）+ 已知子树条目数 `RUST_SEEK_CATCHUP_BATCH_ITEMS`（默认 200k；单个巨大目录是硬下界，至少保留 1 个）。
+3. **50 ms 目标自适应批大小**：每轮实测耗时 >50 ms ⇒ 下一轮减半（下限 8），<25 ms ⇒ 翻倍（上限 512），带内不动；显式环境变量时**关闭自适应**（测试/排障要确定性）。实测普通 ambient catch-up：首轮 287 ms（学习）→ 之后 P50 38 ms。
+4. **已知目录不再逐目录查属性**：hint 归一时先查 base 目录表（`O(log N)` 字符串比较）——建库时隐藏项根本不进索引，已知目录再查一次纯属浪费。只有**新目录**才查隐藏位，且走 `GetFileAttributesW` 快速路径（不开句柄）。实测 2000 目录：旧 57.5 µs/目录（冷 1.2 ms/目录）→ **0.9 µs/目录（≈60×）**；20k 脏目录外推 1.15 s → **18 ms**。
+5. **repack 移出刷新**：刷新只做 O(N) 浪费判定并登记 `REPACK_PENDING`，由独立后台线程 `blob-repack` 在索引锁外执行，耗时单独记 `Stats.last_repack_ms`；`last_refresh_us` 只反映真正的增量刷新。
+6. **compaction / 巡盘单独计时**：新增 `Stats.last_compact_ms`（base compaction 或 delta 自压缩）与 `Stats.last_sweep_ms`（全盘 stat 巡），三者都**不计入** `last_refresh_us`。
+
+### 20.3 任务 B：后台任务延迟启动 + 降优先级 + 档位门控
+
+- **后台哈希校验**（`schedule_background_verify`）：延迟 **30 s** 启动（`RUST_SEEK_VERIFY_DELAY_MS` 可覆盖，注入时间替身单测不真等），启动前 `crate::qos::set_background()`，**每 8 MB 分块哈希 + `yield_now()`**（`VERIFY_CHUNK_BYTES=8 MiB`）。语义不变：延迟期间 `CACHE_VERIFY_INFLIGHT` 保持为真，同内容每进程只校验一次；失败仍走 `mark_cache_corrupt`。
+- **base compaction 档位门控**（`overlay_compact_decision`）：覆盖层超限时 Eco/Freeze ⇒ 执行；Balanced/Turbo ⇒ **推迟**（继续 append delta，不制造 585 MB 写盘尖峰），但**超过 2 倍上限强制**（正确性优先，不能无限推迟）。刷新路径两处调用点（`refresh_now_mode` / `spawn_refresh_async`）都走这条决策。**例外（如实声明）**：delta 追加撞到段数/体积上限时的 `compact_and_publish` 仍会执行——那是格式/体积约束，不是可推迟的 ambient 折叠加固。
+- **单测**（+14 条，全部用注入的时间/档位/替身，不真等 30 s）：`next_catchup_batch_halves_doubles_and_stays_in_band`、`explicit_catchup_batch_disables_adaptation`、`catchup_keep_count_respects_dir_and_item_budgets`、`catchup_batch_size_configurable`、`background_catchup_refresh_is_batched`、`catchup_batching_disabled_when_batch_zero`、`dir_is_hidden_fast_matches_metadata_semantics`、`blob_waste_worth_repack_detects_holes`、`refresh_defers_repack_to_background_task`、`compaction_timing_is_separate_from_refresh`、`overlay_compact_policy_defers_until_eco_or_hard_limit`、`background_verify_delay_is_30s`、`chunked_verify_yields_per_chunk_and_matches_whole`、`stats_exposes_split_timing_fields`；另加 2 条 ignored 真实夹具探针（`live_t11i_catchup_probe` / `live_t11i_hint_normalize_probe`）。
+
+### 20.4 真实 base 副本上的 catch-up 探针（release，2000 脏目录）
+
+| 阶段 | 结果 |
+|---|---|
+| A 旧行为：2000 个重目录**不分批** | 单轮 **585 ms**（stat 归一已降到 µs 级后的纯枚举/规划成本） |
+| B 2000 个重目录 + 固定 64/轮 | 55 轮：P50 **9.4 ms**、P95 **32.7 ms**、max 237 ms、>50 ms 仅 1 轮 |
+| C 2000 个普通目录 + 默认自适应 | 5 轮：P50 **38.1 ms**、max 287 ms、>50 ms 仅 1 轮（首轮学习） |
+
+（修复前同一探针：200 个重目录单轮 199 ms，其中 stat 归一 240 ms = 冷 MFT 卷 1.2 ms/目录；2000 目录的旧分段是 stat 100–280 ms + ranges 100–400 ms/轮。）
+
+### 20.5 门禁抖动复测（同一 release 二进制，6 连跑，间隔 20 s）
+
+同一二进制跑了三轮（机器负载不同），**安静窗口那轮 6/6 PASS**：
+
+| run | hot-p95 (ms) | zero-p95 (ms) | verify |
+|---|---:|---:|---:|
+| 1 | 25.05 | 5.76 | PASS |
+| 2 | 24.25 | 6.10 | PASS |
+| 3 | 25.81 | 6.33 | PASS |
+| 4 | 25.98 | 6.42 | PASS |
+| 5 | 25.08 | 11.24 | PASS |
+| 6 | 23.86 | 5.99 | PASS |
+
+**hot-p95 6/6 ≤ 30 ms、zero-p95 6/6 ≤ 30 ms、verify 6/6 exit 0**（改前 Lead 同口径 4 次里 hot 有 2 次尖峰：25.09 / **44.95** / 24.35 / 24.88）。
+
+负载敏感性（如实记录）：另两轮与同机其它切片的并发 `cargo build` 重叠——第一轮 hot 5/6 ≤30（25.23 / 28.56 / 28.57 / 26.84 / **35.95** / 24.81），第二轮 3/6 ≤30（24.83 / **53.44** / **32.46** / 27.83 / 25.69 / **42.42**，当时 `Get-Process` 有 16 个 cargo/rustc）。**结论：本切片消除了两处结构性尖峰来源，但门禁 P95 对同机编译负载仍敏感；生产验收应在安静窗口做。**
+
+- 后台哈希校验的 30 s 延迟使门禁窗口（每次 <10 s）内**不再有 440 MB 哈希与查询抢带宽**；base compaction 档位门控则只影响写者进程（门禁读者进程不触发 compaction），二者对应 Lead 观察到的两类尖峰来源。
+
+### 20.6 验收命令与单测
+
+```
+cargo test --lib --target-dir F:/projects/rust-seek/target/verify-t11i-dev        # 375 passed / 0 failed / 25 ignored（连跑 3 次）
+cargo build --release --bins --target-dir F:/projects/rust-seek/target/verify-t11i  # Finished release
+$env:LOCALAPPDATA='F:/projects/rust-seek/target/t11i-iso'; cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11i live_t11i_catchup_probe -- --ignored --nocapture
+$env:LOCALAPPDATA='F:/projects/rust-seek/target/t11i-iso'; cargo test --release --lib --target-dir F:/projects/rust-seek/target/verify-t11i live_t11i_hint_normalize_probe -- --ignored --nocapture
+pwsh -File target/t11i-tools/writer-catchup.ps1 -Tag default -Seconds 40 -JournalDirs 1200   # 隔离写者 catch-up
+pwsh -File target/t11i-tools/run-gate.ps1 -Runs 6 -SleepSec 20 -Tag t11i                   # 门禁 6 连跑
+```
+
+### 20.7 未达标 / 已知回落（如实）
+
+1. **门禁对同机编译负载敏感**：安静窗口 6/6 PASS；与并发 `cargo build` 重叠的两轮分别 5/6、3/6（唯一/主要尖峰都落在编译窗口）。本切片消除了「后台哈希校验 + 门禁窗口内 compaction」两处结构性来源，但 P95 仍会被整机编译负载推高——生产验收口径建议固定为安静窗口。
+2. **23.3 s 极值无法按需复现**：它依赖「脏目录数 × 每目录子树条目数 × 冷 MFT」三者同时取大；本轮用真实 base 副本复现到**同类单轮 8.28 s**（1204 脏目录）并证明 99.9% 在 ranges。
+3. **单个巨大脏目录仍是硬下界**：若某个目录在 base 之后暴涨（几十万条目），单轮 ranges/枚举就是几百 ms 量级，分批挡不住「一个目录的内部成本」（与 T1.1f 热目录 64 ms 枚举同一类下界）。需要更快时调小 `RUST_SEEK_CATCHUP_BATCH_ITEMS`（默认 200k）或 `RUST_SEEK_CATCHUP_BATCH_DIRS`。
+4. **compaction 推迟期的覆盖层上限**：Balanced/Turbo 下 overlay 会到 2× 阈值（默认 10 万条）才强制折叠。覆盖层只影响写者自身的查询叠加成本，读者（MCP/CLI）读的是 published base + delta，不受影响；若后续发现写者查询变慢，可把 `RUST_SEEK_OVERLAY_COMPACT_ENTRIES` 调小。
+5. **后台哈希校验对短命进程仍无效果**（进程 14–16 ms 就退出，30 s 延迟的线程根本没机会跑）——与改前一致：校验事实上只在长命读者/写者进程里发生，不影响正确性（失败路径仍会 poison 坏缓存）。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。
