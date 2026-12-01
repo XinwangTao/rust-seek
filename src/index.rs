@@ -468,6 +468,51 @@ static STATS_KEEPER_WAKES: AtomicU64 = AtomicU64::new(0);
 static STATS_SLOT_BUSY: AtomicU64 = AtomicU64::new(0);
 /// T1.1k：因去抖窗口未到而跳过的后台轮数。
 static STATS_REFRESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：因全局速率上限而跳过的轮数。
+static STATS_RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
+
+/// T1.1k：**刷新轮的全局速率上限**（次/秒，默认 4）。
+///
+/// 为什么必须有：预算打断让「本轮没成功」不再推进去抖戳，事件线程于是可能
+/// 「唤醒 → 刷新（被打断） → 立刻再唤醒」，实测 20 s 内涨了 1,997 轮（≈100 轮/秒），
+/// CPU/IO 与查询延迟一起被拖垮。这条上限是**所有路径的最后一道闸**：不管谁调用
+/// refresh_now_mode，整个进程每秒最多真正跑这么多次刷新。
+const MAX_ROUNDS_PER_SEC_DEFAULT: u64 = 4;
+/// 速率窗口起点（进程内毫秒）与窗口内已放行的轮数。
+static RATE_WINDOW_START_MS: AtomicU64 = AtomicU64::new(0);
+static RATE_WINDOW_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn max_rounds_per_sec() -> u64 {
+    std::env::var("RUST_SEEK_MAX_ROUNDS_PER_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(MAX_ROUNDS_PER_SEC_DEFAULT)
+}
+
+/// 纯逻辑：窗口内还能不能再放行一轮（start = 窗口起点，count = 已放行数，now = 当前）。
+/// 返回 (放行?, 新起点, 新计数)，便于单测覆盖边界。
+fn rate_window_step(start: u64, count: u64, now: u64, limit: u64) -> (bool, u64, u64) {
+    let limit = limit.max(1);
+    if start == 0 || now.saturating_sub(start) >= 1_000 {
+        return (true, now, 1);
+    }
+    if count >= limit {
+        return (false, start, count);
+    }
+    (true, start, count + 1)
+}
+
+fn rate_allow_round() -> bool {
+    let now = proc_ms();
+    let limit = max_rounds_per_sec();
+    let start = RATE_WINDOW_START_MS.load(Ordering::Relaxed);
+    let count = RATE_WINDOW_COUNT.load(Ordering::Relaxed);
+    let (ok, ns, nc) = rate_window_step(start, count, now, limit);
+    RATE_WINDOW_START_MS.store(ns, Ordering::Relaxed);
+    RATE_WINDOW_COUNT.store(nc, Ordering::Relaxed);
+    ok
+}
 /// T1.1k：其中属于「消化模式」（积压 > 一批）的轮数。
 static STATS_DRAIN_ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// T1.1k：最近一次去抖判定用的窗口（毫秒）：250 量级 = 消化窗口，5000+ = 自适应窗口。
@@ -1973,6 +2018,8 @@ pub struct IndexStats {
     pub slot_busy: u64,
     /// T1.1k：去抖窗口未到而跳过的后台轮数
     pub refresh_skipped: u64,
+    /// T1.1k：被全局速率上限（默认 4 轮/秒）挡下的轮数
+    pub rate_limited: u64,
     /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
     /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
     pub overlay_entries: usize,
@@ -1999,7 +2046,7 @@ impl IndexStats {
                 "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{},",
                 "\"last_repack_ms\":{},\"last_compact_ms\":{},\"last_sweep_ms\":{},",
                 "\"pending_dirty\":{},\"refresh_rounds\":{},\"drain_rounds\":{},\"last_window_ms\":{},",
-                "\"keeper_wakes\":{},\"slot_busy\":{},\"refresh_skipped\":{},",
+                "\"keeper_wakes\":{},\"slot_busy\":{},\"refresh_skipped\":{},\"rate_limited\":{},",
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
@@ -2033,6 +2080,7 @@ impl IndexStats {
             self.keeper_wakes,
             self.slot_busy,
             self.refresh_skipped,
+            self.rate_limited,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2044,7 +2092,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2075,6 +2123,7 @@ impl IndexStats {
             self.keeper_wakes,
             self.slot_busy,
             self.refresh_skipped,
+            self.rate_limited,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2144,6 +2193,7 @@ pub fn stats() -> IndexStats {
         keeper_wakes: STATS_KEEPER_WAKES.load(Ordering::Relaxed),
         slot_busy: STATS_SLOT_BUSY.load(Ordering::Relaxed),
         refresh_skipped: STATS_REFRESH_SKIPPED.load(Ordering::Relaxed),
+        rate_limited: STATS_RATE_LIMITED.load(Ordering::Relaxed),
         ext_index,
         ext_index_ms,
         ext_index_postings,
@@ -3032,6 +3082,12 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
         STATS_REFRESH_SKIPPED.fetch_add(1, Ordering::Relaxed);
         return true;
     }
+    // T1.1k：全局速率闸。放在去抖之后、真正开跑之前：被挡住时和「去抖未到」同语义
+    // （本轮不刷，调用方继续用当前快照），但会计数，便于线上确认限速是否真的生效。
+    if !rate_allow_round() {
+        STATS_RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     // T1.1k：可观测性 —— 这一轮真的跑了，记下它是不是消化轮（积压 > 一批）。
     STATS_REFRESH_ROUNDS.fetch_add(1, Ordering::Relaxed);
     let backlog_at_entry = pending_backlog();
@@ -3055,9 +3111,11 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
         };
         (ok, changed, CONTENT_GEN.load(Ordering::SeqCst), compact)
     };
-    if ok {
-        mark_auto_refresh();
-    }
+    // T1.1k：**无论成功还是被预算打断，都推进去抖戳**。
+    // 以前只有 ok 才推进；预算打断（ok=false）时事件线程算出的等待时间是 0，
+    // 于是「唤醒 → 打断 → 立刻再唤醒」形成紧环（实测 100 轮/秒）。去抖戳的语义是
+    // 「上一次真正尝试过的时刻」，不是「上一次成功的时刻」。
+    mark_auto_refresh();
     // T1.1i：刷新路径登记过的 repack 请求在这里执行（锁已释放，独立后台线程）。
     spawn_deferred_repack();
     // T1.1a/T1.1b：刷新产生的净变化只 append 到增量段（读者几百毫秒内就能看到）；
@@ -15823,6 +15881,21 @@ mod tests {
         STATS_LAST_SWEEP_MS.store(0, Ordering::Relaxed);
     }
 
+    /// T1.1k：全局刷新速率闸（纯函数边界）+ 计数进 stats。
+    #[test]
+    fn rate_window_caps_rounds_per_second() {
+        // 空窗口 ⇒ 放行并开窗
+        assert_eq!(rate_window_step(0, 0, 5_000, 4), (true, 5_000, 1));
+        // 窗口内未到上限 ⇒ 放行并累加
+        assert_eq!(rate_window_step(5_000, 1, 5_200, 4), (true, 5_000, 2));
+        assert_eq!(rate_window_step(5_000, 3, 5_900, 4), (true, 5_000, 4));
+        // 到上限 ⇒ 挡住（起点/计数都不动）
+        assert_eq!(rate_window_step(5_000, 4, 5_950, 4), (false, 5_000, 4));
+        // 满 1 s ⇒ 新窗口
+        assert_eq!(rate_window_step(5_000, 4, 6_000, 4), (true, 6_000, 1));
+        // limit=0 按 1 处理，至少放行一轮（别把刷新彻底饿死）
+        assert_eq!(rate_window_step(0, 0, 1_000, 0), (true, 1_000, 1));
+    }
     /// T1.1k：消化节奏必须能从 stats.json 观测（不靠日志）：积压/轮数/消化轮/窗口。
     #[test]
     fn stats_exposes_drain_observability() {
