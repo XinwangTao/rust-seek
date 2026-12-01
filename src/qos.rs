@@ -340,6 +340,8 @@ impl Machine {
 }
 
 /// 当前生效档位的无锁镜像（pace_factor 等热路径只读它）。
+/// 最近一次采样到的「系统空闲秒数」（T1.1w：刷新节奏在用户离开时自动放慢）。
+static LAST_IDLE_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LEVEL_RANK: AtomicU8 = AtomicU8::new(1); // Balanced
 /// 强制档位（RUST_SEEK_QOS_FORCE / force()）；FORCE_NONE = 自动。
 static FORCED_RANK: AtomicU8 = AtomicU8::new(FORCE_NONE);
@@ -379,6 +381,11 @@ pub fn level() -> Level {
 }
 
 /// 当前档位的稳定小写标签（turbo / balanced / eco / freeze）。
+/// T1.1w：最近一次采样到的系统空闲秒数（0 = 有人在用）。
+pub fn cached_idle_secs() -> u64 {
+    LAST_IDLE_SECS.load(Ordering::Relaxed)
+}
+
 pub fn level_label() -> &'static str {
     level().as_str()
 }
@@ -391,6 +398,7 @@ pub fn tick() -> Level {
     init_force_from_env();
     let forced = FORCED_RANK.load(Ordering::Relaxed);
     let sample = telemetry::sample();
+    LAST_IDLE_SECS.store(sample.idle_secs, Ordering::Relaxed);
     let quns_state = telemetry::notification_state();
     let now_unix = now_unix();
     let level = {
