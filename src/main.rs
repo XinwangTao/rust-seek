@@ -99,6 +99,8 @@ fn main() -> eframe::Result {
             //   Freeze         → 每 4 轮（120 s）
             // 心跳仍每 10 s 一次（下面 while 循环里），读者不会误判写者已死。
             let mut round: u64 = 0;
+            // T1.1j：积压消化的突发计数（连轮次数），消化完/超上限后归零回到常规节奏
+            let mut drain_burst: u64 = 0;
             loop {
                 integration::touch_gui_alive();
                 // T2.2：每轮「收工后」采一次整机状态（约 0.3 ms），把档位与写者侧
@@ -116,7 +118,20 @@ fn main() -> eframe::Result {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     continue;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(30));
+                // T1.1j：维护轮是唯一消化脏队列的通道。常规 30 s 一轮 × ≤几百个脏目录
+                // 追不上持续 churn（现场积压涨到 1 万+ 个脏目录，最后全砸在用户回车那一轮里，
+                // 实测 12.3 s 冻结）。有积压时改成 1 s 一轮连轮消化，突发上限由
+                // drain_burst_rounds_now() 给（按积压/批大小估，最多 12 轮），
+                // 消化完立刻回到 30 s，空闲 CPU 不受影响。
+                let burst = index::drain_burst_rounds_now();
+                let sleep_secs = if drain_burst < burst {
+                    drain_burst += 1;
+                    1
+                } else {
+                    drain_burst = 0;
+                    30
+                };
+                std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
                 let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let flag = done.clone();
                 let worker = std::thread::Builder::new()

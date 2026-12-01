@@ -596,8 +596,29 @@ fn catchup_batch_dirs() -> usize {
 }
 
 /// 本轮实际使用的批大小：显式配置优先（测试必须确定），否则取自适应值。
+///
+/// T1.1j：消化模式下给自适应值一个下限。自适应按「单轮 ≤50 ms」把批压到 8，
+/// 那个口径只对「空闲时的零星脏目录」成立；积压时 8 个/轮 × 几秒一轮的消化速度
+/// 追不上持续 churn（现场 F:/cache/temp 每分钟新增数千脏目录），积压永远不降。
 fn catchup_batch_limit() -> usize {
-    catchup_batch_env().unwrap_or_else(|| CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed).max(1))
+    catchup_batch_limit_for(pending_backlog())
+}
+
+/// 同上，但用调用方给的「待处理总量」判断是否处于消化模式。
+///
+/// 为什么不能直接用 catchup_batch_limit：刷新入口会先把脏队列整体取走（take_dirty），
+/// 进了 refresh_in_place 之后队列已经是空的 —— 那里必须用 dirty.len() 判断，
+/// 否则消化下限永远不生效（自适应会把批压到 8，追不上 churn）。
+fn catchup_batch_limit_for(backlog: usize) -> usize {
+    if let Some(n) = catchup_batch_env() {
+        return n;
+    }
+    let adaptive = CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed).max(1);
+    if backlog > adaptive {
+        adaptive.max(DRAIN_BATCH_FLOOR)
+    } else {
+        adaptive
+    }
 }
 
 /// 下一轮批大小（纯函数，便于单测）：
@@ -636,6 +657,76 @@ fn catchup_batch_items() -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(CATCHUP_BATCH_ITEMS_DEFAULT)
+}
+
+// ---------- T1.1j：前台预算 + 积压消化（「偶发超长刷新」定位后的加固） ----------
+//
+// 现场证据（2026-12-01，部署版写者，stats.json 采样）：
+//   - `live_sweep_round_probe` 在真实 base 副本上实测**一次全盘 stat 巡轮 = 20.0 s**
+//     （61.9 万目录，stat 段独占 20 s）；它被 refresh_with_mode 的兜底分支**同步**跑在
+//     前台线程里，所以「升级后第一次搜索 / 零命中」会直接冻住 20 s 量级。
+//   - 增量路径的 catch-up 分批只 gate 在 `background`：后台每轮 ≤ 自适应批大小，
+//     **前台一轮吃掉全部积压**（现场 journal 积压 10,566 个脏目录，10,173 个来自
+//     F:/cache/temp 的持续 churn；采样到的 12.3 s 轮就是这一类）。
+// 三处加固：
+//   1. 前台也给剩余目录/条目预算（超出部分回脏队列 + journal，不丢不变）；
+//   2. 前台不再同步跑全盘巡（交给后台线程 + 退避闸/租约，本轮先用当前快照作答）；
+//   3. 有积压时维护循环按短窗口快速连轮消化（有突发轮数上限，不会长期占核）。
+/// 前台一轮最多处理的脏目录数（默认 256：实测 2.3 ms/目录 ⇒ 亚秒级封顶）。
+const FG_DIR_BATCH_DEFAULT: usize = 256;
+/// 前台一轮的「已知子树条目数」预算（与后台同口径，但放宽，避免把用户搜索切得太碎）。
+const FG_ITEM_BUDGET_DEFAULT: usize = 400_000;
+/// 有积压时的去抖窗口（毫秒）：远小于正常 5–30 s，让维护轮能连起来消化。
+const DRAIN_WINDOW_MS_DEFAULT: u64 = 250;
+/// 一次唤醒最多连跑多少轮消化（防止持续 churn 把后台 CPU 永久钉住）。
+const DRAIN_BURST_ROUNDS_MAX: u64 = 12;
+/// 消化模式下每轮批大小下限：自适应会把批压到 8，那样永远追不上 churn 速度。
+const DRAIN_BATCH_FLOOR: usize = 256;
+
+fn fg_dir_batch() -> usize {
+    std::env::var("RUST_SEEK_FG_DIR_BATCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(FG_DIR_BATCH_DEFAULT)
+}
+
+fn fg_item_budget() -> usize {
+    std::env::var("RUST_SEEK_FG_ITEM_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(FG_ITEM_BUDGET_DEFAULT)
+}
+
+fn drain_window_ms() -> u64 {
+    std::env::var("RUST_SEEK_DRAIN_WINDOW_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DRAIN_WINDOW_MS_DEFAULT)
+}
+
+/// 维护循环一次唤醒最多连跑几轮消化：按积压/批大小估需要几轮，再压到突发上限。
+/// 纯函数，便于单测（0 = 不消化，回到常规 30 s 节奏）。
+fn drain_burst_rounds(backlog: usize, batch: usize) -> u64 {
+    if backlog == 0 || batch == 0 {
+        return 0;
+    }
+    let need = (backlog + batch - 1) / batch;
+    (need as u64).min(DRAIN_BURST_ROUNDS_MAX)
+}
+
+/// 维护循环用：这一轮唤醒最多连跑几轮消化（0 = 立刻回到常规 30 s 节奏）。
+pub fn drain_burst_rounds_now() -> u64 {
+    drain_burst_rounds(pending_backlog(), catchup_batch_limit())
+}
+
+/// 当前生效的去抖窗口（纯函数）：有积压且积压超过一批时用短窗口，否则用环境给定值。
+fn drain_aware_window_ms(backlog: usize, batch: usize, ambient_ms: u64) -> u64 {
+    if batch > 0 && backlog > batch {
+        drain_window_ms().min(ambient_ms.max(1))
+    } else {
+        ambient_ms
+    }
 }
 
 /// hint 脏目录归一：规范键 + 丢掉盘根/剪枝/隐藏项。
@@ -859,11 +950,11 @@ fn refresh_due(now_ms: u64, last_ms: u64, interval_ms: u64) -> bool {
 }
 
 fn auto_refresh_due() -> bool {
-    refresh_due(
-        proc_ms(),
-        LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed),
-        current_refresh_interval_ms(),
-    )
+    // T1.1j：积压时用短窗口连轮消化。自适应当前是把窗口**放大**到 5→15→30 s，
+    // 那是为「空闲时的环境噪声」省的；一旦积压（churn 超过消化能力），放大窗口只会
+    // 让积压越滚越大，最后在前台一轮里集中爆掉（实测 12.3 s）。
+    let window = drain_aware_window_ms(pending_backlog(), catchup_batch_limit(), current_refresh_interval_ms());
+    refresh_due(proc_ms(), LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed), window)
 }
 
 fn mark_auto_refresh() {
@@ -2559,6 +2650,20 @@ fn has_pending_changes() -> bool {
         .unwrap_or(false)
 }
 
+/// 还没应用的脏目录数（T1.1j：维护循环用它决定「快速连轮消化」还是「常规 30 s 节奏」）。
+/// 拿不到锁时返回 0（宁可少消化一轮，也不让读路径被维护阻塞）。
+pub fn pending_backlog() -> usize {
+    DIRTY
+        .try_lock()
+        .map(|g| g.as_ref().map_or(0, |q| q.dirs.len()))
+        .unwrap_or(0)
+}
+
+/// 当前是否处于「需要一次全盘巡」的状态（T1.1j：前台据此把它交给后台线程）。
+pub fn needs_full_scan() -> bool {
+    NEED_FULL_SCAN.load(Ordering::Relaxed)
+}
+
 /// 内存索引的年龄（秒）；没有索引时 None。
 pub fn current_age_secs() -> Option<u64> {
     let guard = lock();
@@ -2863,6 +2968,13 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
             }
         }
     }
+    // T1.1j：本轮没刷成且原因是「需要一次全盘巡」⇒ 甩给后台线程（前台已拒绝同步巡）。
+    let need_sweep = !ok && needs_full_scan();
+    // 先放掉刷新权，否则 spawn_refresh_async 抢不到 RefreshSlot 会直接返回
+    drop(_slot);
+    if need_sweep {
+        let _ = spawn_refresh_async();
+    }
     ok
 }
 
@@ -2990,6 +3102,14 @@ fn watcher_trusted() -> bool {
 /// - 监听在跑且没溢出 ⇒ 只重枚举「有变更的目录」（通常几个，耗时可忽略）
 /// - 需要全盘巡时先试 USN 增量（读变更日志，只补关机期间变过的目录，毫秒级）
 /// - USN 不可信 ⇒ 全量 stat 巡（约 17s，交给后台）
+/// T1.1j：一次同步全盘巡只允许**后台档**跑（纯函数，便于单测）。
+///
+/// 真实 base 副本实测：一轮巡 20.0 s（61.9 万目录），挂在前台就是用户回车/零命中
+/// 直接冻 20 s。前台需要巡时应该「先用当前快照作答 + 把巡甩到后台线程」。
+fn may_run_sync_sweep(allow_full_sweep: bool, background: bool) -> bool {
+    allow_full_sweep && background
+}
+
 /// `allow_full_sweep=false`：只走「便宜的」路径（脏目录 / USN 增量），
 /// 需要全盘巡时直接返回 false，交给调用方决定要不要甩到后台。
 ///
@@ -3126,6 +3246,13 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
         }
     }
     if !allow_full_sweep {
+        return (false, false);
+    }
+    // T1.1j：**前台线程绝不跑全盘巡**。真实 base 副本实测一轮巡 20.0 s（61.9 万目录，
+    // stat 段独占），挂在用户回车/零命中上就是 20 s 冻结；而巡本身是「补齐覆盖」的活，
+    // 晚几秒完成对用户无害。这里直接返回「本轮没刷成」，由 refresh_now_mode 交给
+    // spawn_refresh_async 的后台线程（带 300 s 退避闸 + 跨进程租约）。
+    if !may_run_sync_sweep(allow_full_sweep, background) {
         return (false, false);
     }
     // 全盘巡退避（与 spawn_refresh_async 共用同一道闸）：监听持续溢出时不要每轮都巡。
@@ -5540,8 +5667,14 @@ fn refresh_in_place_impl(
             // 时的主要成本；旧实现把整个 catch-up 塞进一轮，归一 + 枚举一起就是 8.7–27 s。
             // 这里先把本轮输入截到一批，其余回脏队列（并且先写 journal —— 进程崩了
             // 下一个进程回放也不会丢），这样单轮成本与「待处理总数」解耦。
-            if delta_mode && background {
-                let batch = catchup_batch_limit();
+            // T1.1j：前台也要截断。旧口径「前台不分批」= 用户回车时把整个积压
+            // （现场 10,566 个脏目录）在一轮里吃掉，实测 12.3 s 冻结；预算取前台口径。
+            if delta_mode {
+                let batch = if background {
+                    catchup_batch_limit_for(dirs.len())
+                } else {
+                    fg_dir_batch()
+                };
                 if batch > 0 && dirs.len() > batch {
                     let rest = dirs.split_off(batch);
                     let rest_keys: Vec<String> = rest.iter().map(|d| normalize_dir_key(d)).collect();
@@ -5586,21 +5719,26 @@ fn refresh_in_place_impl(
     }
     let journal_us = t_journal.elapsed().as_micros();
 
-    // T1.1i：catch-up 分批。启动时 journal/USN 可能一次给出几千个脏目录，旧实现把
-    // 它们塞进同一轮刷新（T1.1h 实测 8.7 s / 27 s，生产还出现过 23.3 s）。这里只
-    // **后台路径 + delta 大表**分批：本轮只处理前 N 个，其余回到脏队列 —— 它们已在
-    // 上面的 journal 里，进程崩了下一个进程回放也不会丢；后续轮次继续消费，
-    // 每轮 last_refresh_us 于是都有界。前台显式搜索不分批（用户要的是立即完整）。
+    // T1.1i/T1.1j：catch-up 分批。启动时 journal/USN 可能一次给出几千个脏目录，旧实现把
+    // 它们塞进同一轮刷新（T1.1h 实测 8.7 s / 27 s，生产还出现过 23.3 s）。本轮只处理前 N 个，
+    // 其余回到脏队列 —— 它们已在 journal 里，进程崩了下一个进程回放也不会丢；后续轮次继续
+    // 消费，单轮成本于是有界。**前台同样分批**（预算更宽）：不分批就等于把用户回车变成
+    // 一次 10 s 量级的停摆，而维护循环每轮都在消化，滞后窗口只有秒级。
     let mut catchup_left = 0usize;
-    if delta_mode && background {
-        let dir_batch = catchup_batch_limit();
+    if delta_mode {
+        let dir_batch = if background {
+            catchup_batch_limit_for(dirty.len())
+        } else {
+            fg_dir_batch()
+        };
+        let item_batch = if background { catchup_batch_items() } else { fg_item_budget() };
         if dir_batch > 0 {
             let keep = catchup_keep_count(
                 &dirty,
                 index.blob(),
                 &old_items,
                 dir_batch,
-                catchup_batch_items(),
+                item_batch,
             );
             if keep < dirty.len() {
                 let rest = dirty.split_off(keep);
@@ -15507,6 +15645,81 @@ mod tests {
     }
 
     /// catch-up 分批大小：默认 512，环境变量可覆盖（0 = 不分批，仅供对照）。
+    /// T1.1j：前台预算与积压消化策略（纯逻辑；环境变量口径与后台 catch-up 共用同一把锁）。
+    /// T1.1j：全盘巡只允许后台档跑 —— 前台同步巡一次实测 20.0 s，会直接冻住用户操作。
+    #[test]
+    fn sync_full_sweep_is_background_only() {
+        assert!(may_run_sync_sweep(true, true), "后台档允许巡盘（维护线程/预热线程）");
+        assert!(!may_run_sync_sweep(true, false), "前台档绝不许同步巡盘");
+        assert!(!may_run_sync_sweep(false, true), "allow_full_sweep=false 本来就不巡");
+        assert!(!may_run_sync_sweep(false, false));
+    }
+    #[test]
+    fn fg_budget_and_drain_policy() {
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(fg_dir_batch(), FG_DIR_BATCH_DEFAULT);
+        assert_eq!(fg_item_budget(), FG_ITEM_BUDGET_DEFAULT);
+        {
+            let _a = EnvGuard::set("RUST_SEEK_FG_DIR_BATCH", "7");
+            assert_eq!(fg_dir_batch(), 7);
+        }
+        {
+            let _a = EnvGuard::set("RUST_SEEK_FG_ITEM_BUDGET", "1234");
+            assert_eq!(fg_item_budget(), 1234);
+        }
+        // 前台预算存在的意义就是「不许一次吃光积压」：必须远小于现场见到的 10k 量级
+        assert!(fg_dir_batch() < 4096, "前台批量必须是一轮内可完成的量级");
+        assert!(fg_dir_batch() >= 1);
+    }
+
+    /// T1.1j：突发消化轮数 = 覆盖积压所需轮数，且封顶（不许长跑占核）。
+    /// T1.1j：消化下限必须用「本轮待处理总量」判断 —— 刷新内部队列已被取走，不能看全局积压。
+    #[test]
+    fn drain_batch_floor_uses_caller_backlog() {
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("RUST_SEEK_CATCHUP_BATCH_DIRS").is_some() {
+            return; // 显式配置优先：本用例只验证自适应口径
+        }
+        // 自适应值是全局原子（别的用例会调它），这里读实时值再断言，别写死
+        let adaptive = CATCHUP_BATCH_ADAPTIVE.load(Ordering::Relaxed).max(1);
+        assert!(adaptive >= 1);
+        assert_eq!(
+            catchup_batch_limit_for(adaptive),
+            adaptive,
+            "没超过一批 ⇒ 不改批大小"
+        );
+        assert_eq!(
+            catchup_batch_limit_for(adaptive + 1),
+            adaptive.max(DRAIN_BATCH_FLOOR),
+            "积压超过一批 ⇒ 至少抬到消化下限"
+        );
+        assert_eq!(
+            catchup_batch_limit_for(10_000),
+            adaptive.max(DRAIN_BATCH_FLOOR)
+        );
+    }
+    #[test]
+    fn drain_burst_rounds_cover_backlog_but_stay_capped() {
+        assert_eq!(drain_burst_rounds(0, 256), 0, "没积压不许连轮");
+        assert_eq!(drain_burst_rounds(1, 256), 1);
+        assert_eq!(drain_burst_rounds(256, 256), 1, "正好一批 ⇒ 一轮");
+        assert_eq!(drain_burst_rounds(257, 256), 2, "超过一批 ⇒ 两轮");
+        assert_eq!(drain_burst_rounds(10_000, 256), DRAIN_BURST_ROUNDS_MAX, "必须封顶");
+        assert_eq!(drain_burst_rounds(10, 0), 0, "批大小为 0（显式关分批）⇒ 不连轮");
+    }
+
+    /// T1.1j：只有「积压超过一批」才收紧去抖窗口；否则保持自适应窗口（空闲不额外耗 CPU）。
+    #[test]
+    fn drain_aware_window_shrinks_only_when_backlogged() {
+        let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ambient = 15_000;
+        assert_eq!(drain_aware_window_ms(0, 256, ambient), ambient);
+        assert_eq!(drain_aware_window_ms(256, 256, ambient), ambient);
+        let w = drain_aware_window_ms(257, 256, ambient);
+        assert_eq!(w, drain_window_ms().min(ambient));
+        assert!(w <= DRAIN_WINDOW_MS_DEFAULT);
+        assert!(w < ambient, "积压时必须比自适应窗口更短，否则消化速度追不上 churn");
+    }
     #[test]
     fn catchup_batch_size_configurable() {
         let _e = CATCHUP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -16172,6 +16385,152 @@ mod tests {
                 max_of(&c_rounds)
             );
         }
+    }
+
+    /// T1.1j：真实 v8 base 副本上「一次全盘 stat 巡刷新」（`hint=None`）的耗时探针。
+    ///
+    /// 动机：生产 `stats.json` 里出现过 `last_refresh_us` = 26,898 ms / 23,300 ms 的离群值。
+    /// 增量路径（脏目录 hint）在 T1.1i 之后已被证明有界（P95 几十 ms），能到 10 s 量级的只剩
+    /// **一条**路径：`NEED_FULL_SCAN=true` 时 `refresh_with_mode` 走同步全盘巡
+    /// （stat 巡 `last_sweep_ms` 十几秒 + 枚举/归并又是十几秒）。本探针把这笔账量出来：
+    /// 用真实 base 副本跑一次 `refresh_in_place(index, None, true)`，打印 wall / stat_ms /
+    /// `last_refresh_us`，从而把生产离群值归因到「全盘巡轮」而不是「增量刷新抖动」。
+    ///
+    /// 环境：`$env:LOCALAPPDATA='F:/projects/rust-seek/target/sweep-probe/lap'`（内含
+    /// `rust-seek/index-v1.bin` 真实 v8 副本，且**不要**放 journal-v1.txt —— 没有日志才需要巡）。
+    /// 运行：`cargo test --release --lib live_sweep_round_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_sweep_round_probe() {
+        let _w = WriterMode::enter();
+        *lock() = None;
+        let _ = take_dirty();
+        let _ = delta_take_local();
+        if let Some(p) = cache_path() {
+            let _ = std::fs::remove_file(p.with_file_name("journal-v1.txt"));
+        }
+        assert!(try_load(), "隔离 LOCALAPPDATA 下必须能载入真实 base");
+        let mut index = lock().take().expect("索引必须存在");
+        let entries = index.items().len();
+        let dirs = index.dirs().len();
+        let t = Instant::now();
+        let ok = refresh_in_place(&mut index, None, true);
+        let wall_us = t.elapsed().as_micros() as u64;
+        let _ = delta_take_local();
+        let st = stats();
+        println!(
+            "[sweep-probe] entries={} dirs={} ok={} wall={}ms stat_ms={} last_refresh_us={} repack_ms={} compact_ms={} needs_full_scan={}",
+            entries,
+            dirs,
+            ok,
+            wall_us / 1000,
+            st.last_sweep_ms,
+            st.last_refresh_us,
+            st.last_repack_ms,
+            st.last_compact_ms,
+            NEED_FULL_SCAN.load(Ordering::Relaxed)
+        );
+        *lock() = None;
+    }
+    /// T1.1j：复现「偶发超长增量刷新」的**分批旁路**（不是全盘巡）。
+    ///
+    /// 现场证据（2026-12-01 14:09，部署版写者）：`last_refresh_us=12,311,706`（12.3 s），
+    /// 但 `full_scans=0`、`last_sweep_ms` 未变 ⇒ 不是全盘巡，而是增量刷新轮；同一时刻
+    /// journal 积压 5,150 个脏目录。代码上 catch-up 分批只 gate 在 `delta_mode && background`
+    /// （refresh_in_place_impl 5543/5595）：后台维护轮每轮 ≤ 自适应批大小（默认 512），
+    /// **前台**（GUI 显式搜索线程，thread-local QoS = Foreground）完全不截断 —— 积压越大，
+    /// 用户回车那一刻等得越久。
+    ///
+    /// 本探针在同一份真实 base 副本上 A/B：前台一轮吃掉整批 vs 后台分批消化。
+    #[test]
+    #[ignore]
+    fn live_foreground_backlog_probe() {
+        let want: usize = std::env::var("RUST_SEEK_CATCHUP_DIRS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2_000);
+        let _w = WriterMode::enter();
+        fn reload(label: &str) -> Box<Index> {
+            *lock() = None;
+            let _ = take_dirty();
+            let _ = delta_take_local();
+            if let Some(p) = cache_path() {
+                let _ = std::fs::remove_file(p.with_file_name("journal-v1.txt"));
+            }
+            assert!(try_load(), "隔离 LOCALAPPDATA 下必须能载入真实 base（{label}）");
+            lock().take().expect("索引必须存在")
+        }
+        fn pick(index: &Index, want: usize) -> Vec<String> {
+            let blob = index.blob();
+            let items = index.items();
+            let dblob = index.dir_blob();
+            let mut heavy: Vec<(String, usize)> = Vec::new();
+            for rec in index.dirs() {
+                let p = dir_path_of(dblob, rec);
+                if p.len() <= 3 || is_drive_root_key(p) || is_pruned(Path::new(p)) {
+                    continue;
+                }
+                let (lo, hi) = prefix_bounds_raw(blob, items, &subtree_prefix(p));
+                let n = hi - lo;
+                if (300..=120_000).contains(&n) {
+                    heavy.push((p.to_string(), n));
+                }
+            }
+            heavy.sort_by(|a, b| b.1.cmp(&a.1));
+            heavy.truncate(want);
+            heavy.into_iter().map(|(p, _)| p).collect()
+        }
+        fn round(index: &mut Index, dirs: Vec<String>, background: bool, label: &str) -> u64 {
+            let n = dirs.len();
+            let t = Instant::now();
+            let ok = refresh_in_place(index, Some(RefreshHint::dirs_only(dirs)), background);
+            let us = t.elapsed().as_micros() as u64;
+            let _ = delta_take_local();
+            println!(
+                "[fg-probe] {label}: ok={} dirs={} wall={}ms last_refresh_us={} dirty_queue={}",
+                ok,
+                n,
+                us / 1000,
+                stats().last_refresh_us,
+                has_pending_changes()
+            );
+            us
+        }
+        let mut index = reload("A");
+        let dirs = pick(&index, want);
+        println!("[fg-probe] picked={} heavy dirs", dirs.len());
+        assert!(!dirs.is_empty(), "真实 base 里必须有重子树目录");
+        let a_us = round(&mut index, dirs.clone(), false, "A-foreground-unbatched");
+        let mut index = reload("B");
+        let mut first = Some(dirs);
+        let mut rounds: Vec<u64> = Vec::new();
+        while rounds.len() < 500 {
+            let batch = match first.take() {
+                Some(d) => d,
+                None => {
+                    if !has_pending_changes() {
+                        break;
+                    }
+                    take_dirty()
+                }
+            };
+            if batch.is_empty() {
+                break;
+            }
+            rounds.push(round(&mut index, batch, true, "B-background-batched"));
+        }
+        let mut sorted = rounds.clone();
+        sorted.sort_unstable();
+        let p95 = if sorted.is_empty() { 0 } else { sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)] };
+        println!(
+            "[fg-probe] A foreground 1 round = {} ms ｜ B background rounds={} max={}ms p95={}ms total={}ms",
+            a_us / 1000,
+            rounds.len(),
+            sorted.last().copied().unwrap_or(0) / 1000,
+            p95 / 1000,
+            rounds.iter().sum::<u64>() / 1000
+        );
+        *lock() = None;
     }
 }
 
