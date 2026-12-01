@@ -110,7 +110,7 @@ fn main() -> eframe::Result {
                 .spawn(|| loop {
                     let _ = qos::tick();
                     publish_state_snapshot();
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                 });
             let mut round: u64 = 0;
             // T1.1j：积压消化的突发计数（连轮次数），消化完/超上限后归零回到常规节奏
