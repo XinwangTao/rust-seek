@@ -1065,7 +1065,10 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     let stale_zero_hit = seed
         .as_ref()
         .map_or(false, |(hits, _, _, stale)| *stale && hits.is_empty());
-    let walk_budget_ms = if !budget_explicit && (seed.is_some() || fresh || is_drive_query) {
+    // include_excluded=true 会强制裸遍历（索引里没有这些目录），整盘同样走不完 10s，
+    // 与 fresh 同档放宽，避免「刚放开排除就被 budget 截断」的必然实测失败。
+    let needs_wide_budget = seed.is_some() || fresh || is_drive_query || include_excluded;
+    let walk_budget_ms = if !budget_explicit && needs_wide_budget {
         if stale_zero_hit && is_drive_query {
             20_000u128
         } else {

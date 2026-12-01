@@ -183,7 +183,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - 默认排除 `<盘>/cache/temp`、`<盘>/cache/tmp`、`<盘>/cache/.temp`（例如 `F:/cache/temp`；remotion / puppeteer 这类工具会在这里高频重写，索引它们会让写者 CPU 长期 3–14%）
 - **GUI 里可见可改**：设置（面板右下角 **⚙**）→「默认不搜的目录」：一行只读「当前生效：…（共 N 条）」+ 两个控件：
   - `索引临时/缓存目录（重启生效）` 复选框——勾上 = 恢复索引临时/缓存目录（与 `RUST_SEEK_INDEX_TEMP=1` 等价）；
-  - `额外排除路径（分号分隔）` 输入框——如 `D:\scratch;E:\build-cache`，**必须绝对路径**（相对路径不会被解析、也不会命中，GUI 不拦截，只按绝对路径做前缀匹配）；
+  - `额外排除路径（分号分隔）` 输入框——如 `D:\scratch;E:\build-cache`，**必须绝对路径**（相对路径在别的进程工作目录下含义不同，GUI 会**拒绝保存并指出是哪几条**，不会静默丢掉）；
   - 点「保存」写入 `%LOCALAPPDATA%\rust-seek\exclusion.json`（`RUST_SEEK_STATE_DIR` 可整体改状态目录），文件内容为 `{"index_temp": false, "extra": ["D:/scratch"]}`，也可直接手改；**重启 GUI 才生效**——改配置后首次启动会按新口径重建索引，期间搜索走遍历、较慢
 - **优先级（高 → 低）：环境变量 > `exclusion.json` > 内置默认**（环境变量能强制恢复/追加，不会被文件里更弱的设置压掉）：
   - `RUST_SEEK_INDEX_TEMP=1` —— 恢复索引临时/缓存目录（同勾选复选框；文件里 `index_temp` 仍是 false 也照样生效）；

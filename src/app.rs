@@ -2104,7 +2104,7 @@ impl App {
                 });
                 return;
             }
-            // T1.1q：零命中时把「有 N 个目录默认不搜，可在设置里调整」带回 UI。
+            // T1.1q：零命中时把「默认排除规则生效 N 条，可在设置里调整」带回 UI。
             // 判定与 CLI/MCP 共用 excluded_count_for_roots：roots 与排除前缀无交集就不提示
             // （否则搜 F:/projects 也会被一句无关提示打扰）。
             let excluded_hint =
@@ -2249,6 +2249,17 @@ impl App {
                 FilePlan::Syntax(_) | FilePlan::Fuzzy { .. } => None,
             };
             let seen_walk = seen.clone();
+            // T1.1q 一致性：GUI 也必须套用「显式根放宽」规则 —— 用户把某个默认不搜的目录
+            // （如 F:/cache/temp/build）选成搜索范围时，CLI/MCP 会照常搜，GUI 却 0 命中，
+            // 三端不一致比「搜不到」更糟。这里用与 mcp.rs 同一个 relax 函数按本次 roots 求快照。
+            let roots_norm: Vec<String> = walk_roots
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            let excluded_snapshot = crate::searcher::relax_excluded_for_roots(
+                crate::searcher::excluded_prefix_snapshot(false),
+                &roots_norm,
+            );
             let visited = fastwalk::walk(&walk_roots, &opts, &cancelled, |path, info| {
                 // 回收站 / 系统还原 / WinSxS，以及盘符下的 Windows、Program Files 等大头目录：
                 // 命中的是目录就整棵剪掉，否则这些目录会被逐条遍历，白白拖慢整机搜索。
@@ -2258,7 +2269,8 @@ impl App {
                 //      **不受 prune_system 影响** —— 否则用户取消勾选「剪系统目录」会顺带搜出 F:/cache/temp，
                 //      与「索引里没有这些目录」再次分叉；
                 //   2. 系统大头目录 + 噪声目录：才受 prune_system 控制。
-                let excluded_hit = info.depth > 0 && crate::searcher::is_excluded_path(path);
+                let excluded_hit = info.depth > 0
+                    && crate::searcher::path_in_excluded_prefixes(path, &excluded_snapshot);
                 let noise_hit = prune_system
                     && info.depth > 0
                     && (crate::searcher::path_in_noise_dir_ignoring_excluded(path)

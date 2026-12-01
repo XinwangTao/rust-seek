@@ -617,12 +617,24 @@ fn env_index_temp() -> bool {
 /// **不包含盘符列表**：默认前缀虽然按盘符生成，但插拔 U 盘就换指纹会让整盘索引白重建
 /// 一次——那是另一类问题，不该由本指纹承担。
 pub fn exclusion_fingerprint() -> String {
-    let cfg = if cfg!(test) {
-        ExclusionConfig::default()
-    } else {
-        load_exclusion_config()
-    };
-    compose_fingerprint(cfg.index_temp || env_index_temp(), &cfg.extra, &env_extra_prefixes())
+    exclusion_fingerprint_of(&excluded_prefix_snapshot(false))
+}
+
+/// 由**生效中的前缀快照**派生指纹（不是重新读配置文件）。
+///
+/// 为什么必须这样：建库/查询剪枝用的是 `excluded_prefixes()` 的 OnceLock 快照（进程启动时定格）。
+/// 如果指纹去实时读 `exclusion.json`，用户在 GUI 保存新配置后（文件已变、进程还在用旧快照），
+/// 恰好发生一次 base 发布（compaction / 全盘重建），stamp 就会被写成「新配置」而索引是旧口径；
+/// 下次启动 stamp 匹配 ⇒ **新配置静默不生效**（最长可拖到缓存 7 天过期）。
+/// 现在 stamp 与剪枝同源：配置一变，进程内快照仍是旧的 ⇒ stamp 仍旧 ⇒ 下次启动必然重建。
+pub fn exclusion_fingerprint_of(prefixes: &[String]) -> String {
+    let mut v: Vec<String> = prefixes
+        .iter()
+        .filter_map(|p| normalize_exclusion_prefix(p))
+        .collect();
+    v.sort();
+    v.dedup();
+    format!("exclusion-v2|{}", v.join("|"))
 }
 
 /// 纯函数：归一（空白/反斜杠/尾斜杠/大小写）+ 排序去重后的稳定指纹。
@@ -793,7 +805,7 @@ pub fn excluded_hint_for_roots(prefixes: &[String], roots: &[String]) -> Option<
 /// 面向图形界面（指向「设置」，不提 CLI 参数）。
 pub fn excluded_hint_for_roots_gui(prefixes: &[String], roots: &[String]) -> Option<String> {
     let n = excluded_count_for_roots(prefixes, roots)?;
-    Some(format!("有 {n} 个目录默认不搜，可在设置里调整"))
+    Some(format!("默认排除规则生效 {n} 条（涉及 <盘符>/cache/{{temp,tmp,.temp}} 等目录），可在设置里调整"))
 }
 
 pub fn excluded_hint(prefixes: &[String]) -> Option<String> {
@@ -801,7 +813,7 @@ pub fn excluded_hint(prefixes: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} 个目录默认不搜（<盘符>/cache/{{temp,tmp,.temp}}，另可在设置里加额外排除）；传 include_excluded=true / --include-excluded，或在设置里调整排除清单，或设 RUST_SEEK_INDEX_TEMP=1 可搜",
+        "默认排除规则生效 {} 条（<盘符>/cache/{{temp,tmp,.temp}}，另可在设置里加额外排除）；传 include_excluded=true / --include-excluded，或在设置里调整排除清单，或设 RUST_SEEK_INDEX_TEMP=1 可搜",
         prefixes.len()
     ))
 }
@@ -1213,7 +1225,7 @@ mod t11q_include_excluded_tests {
             "include_excluded=true ⇒ 不得再套用排除"
         );
         let hint = excluded_hint(&excluded_prefix_snapshot(false)).expect("排除生效时零命中应有提示");
-        assert!(hint.starts_with("1 个目录"), "提示要带目录数: {hint}");
+        assert!(hint.contains("生效 1 条"), "提示要带排除规则条数: {hint}");
         assert!(hint.contains("include_excluded=true"), "提示要给出 MCP 逃生口: {hint}");
         assert!(hint.contains("--include-excluded"), "提示要给出 CLI 逃生口: {hint}");
         assert!(hint.contains("RUST_SEEK_INDEX_TEMP=1"), "提示要给出环境变量逃生口: {hint}");
@@ -1391,7 +1403,7 @@ mod exclusion_config_tests {
         assert!(excluded_hint_for_roots(&prefixes, &unrelated).is_none());
         assert_eq!(
             excluded_hint_for_roots_gui(&prefixes, &related).as_deref(),
-            Some("有 1 个目录默认不搜，可在设置里调整")
+            Some("默认排除规则生效 1 条（涉及 <盘符>/cache/{temp,tmp,.temp} 等目录），可在设置里调整")
         );
         assert!(excluded_hint_for_roots(&prefixes, &related).is_some());
     }
