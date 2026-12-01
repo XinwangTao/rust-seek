@@ -85,3 +85,26 @@
 - **P1-3 文档部分已补**：文件顶部新增 Quick Start（含 SmartScreen 提示）+ 10 条 TOC；CLI 段补「默认只搜当前目录（整机要 `--machine` / `--roots`）」；正则默认与 `--syntax` / `--literal` 提示纠正（说明错误文案里的 `regex:false` 是 MCP 参数名）。
 - **P0-1 文档侧已补**：新增「默认排除口径与逃生口」段，写明 `RUST_SEEK_INDEX_TEMP` / `RUST_SEEK_EXCLUDE` 与单次查询开关 `--include-excluded` / `include_excluded: true`（开关代码由另一路同时实现）。
 - 本轮只改文档（README.md + 本文件），未改代码、测试、CI；GUI 零命中提示与 `--stats` 排除字段（P1-1）不在本轮范围。
+## 修复记录（2026-12-01，三方复核后）
+
+### 已修并实测（提交 6871e65 + 后续）
+
+| 问题 | 修复 | 实测 |
+|---|---|---|
+| P0-1 索引/遍历口径不一致 | `mcp.rs` 抽出 `walk_prune_step()`，`search_files`/`search_text`/`recent_modified_files` 统一走同一排除口径 | 同一文件：index=0、fresh=0（**修前 fresh=1**）、`--include-excluded`=1 |
+| 逃生口缺失 | CLI `--include-excluded`、MCP `include_excluded`（三工具 schema 均有） | 真机 4 条路径一致 |
+| 零命中无提示 | 加性字段 `excluded_hint`（`schema_version` 仍 3），且**只在 roots 与排除前缀有交集时**出现 | 机器范围=true；`F:/projects/...` 无关根=false |
+| 显式根被误剪 | `relax_excluded_for_roots()`：把被排除目录**本身**当根时该前缀对本次搜索失效 | 显式根=1、祖先根 `F:/cache`=0 |
+| `--no-prune` 顺带放开临时目录 | 两层策略解耦（系统目录受 `prune_system`；临时/缓存受 `include_excluded`） | `--no-prune` 仍=0 |
+| 自启降级不可见 | `AutostartMode` + 状态栏橙色可点击警示 + 失败时给 cmd/PowerShell 两套正确命令 | 本机 LegacyRun ⇒ 警示条件成立；`schtasks` 探测确认任务不存在 |
+| README 6 处不符 + 无 Quick Start | 全部修正 + Quick Start/TOC + 排除口径章节 | 逐条对代码核实 |
+
+### 仍未闭环（需用户/管理员动作，非代码问题）
+
+- 本机自启仍是 `HKCU\Run`（普通权限）。**建 `/RL HIGHEST` 计划任务需要管理员**：实测非提权 `schtasks /Create` → `ERROR: Access is denied.`。GUI 现在会显示警示并给出可复制的命令，需要用户以管理员身份执行一次。
+- 自启修复的 PowerShell 版命令已单独生成（cmd 版的 `\"` 转义在 PS 里会被再分词）；两版未做「自动化实跑验证」，因为都需要管理员。
+
+### 测试与门禁
+
+- `cargo test --lib` **401 passed / 0 failed**（修复前 385；新增 16 条覆盖一致性/逃生口/hint 作用域/自启分类/命令引号）。
+- release 构建无 warning；部署 sha `96e70cbe…`；门禁 ×3 **4/4 PASS**（hot 20.16 / 16.94 / 15.60 ms、zero 20.28 / 8.69 / 7.64 ms）。

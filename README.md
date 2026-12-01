@@ -186,7 +186,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - **单次查询放开**：CLI 加 `--include-excluded`，MCP 传 `include_excluded: true`（只影响本次查询，不改全局配置）
 - 排除清单只有一份（`searcher.rs` 的 `excluded_prefixes`）：索引与遍历都按它剪枝，单次查询开关也只对这一份清单生效
 
-> 排除目录不参与「索引不完整」判定，零命中时也不会专门提示；搜不到时先确认目标不在排除清单里，需要就临时用上面的逃生口。
+> 零命中且本次 `roots` 与排除前缀有交集时，JSON 会带一条加性字段 `excluded_hint`（`schema_version` 仍为 3），CLI 纯文本模式则在 stderr 打一行提示；命中或有结果时不会出现。`--no-prune` 只关「系统大头目录」剪枝，**不会**顺带放开临时/缓存排除（那是 `--include-excluded` 的职责）。
 
 ---
 

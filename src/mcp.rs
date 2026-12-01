@@ -549,9 +549,9 @@ fn finish_files(
     head.insert("timed_out".to_string(), json!(timed_out));
     head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
     if entries.is_empty() {
-        // 零命中 + 本次确有目录被默认排除 ⇒ 追加加性字段（既有字段含义不变，schema_version 仍 3）。
-        // 这是「看起来权威地不存在」的补救：调用方能看到还有哪些目录没搜。
-        if let Some(hint) = crate::searcher::excluded_hint(excluded) {
+        // 零命中 + 本次 roots 确实可能被排除影响 ⇒ 追加加性字段（既有字段含义不变，schema_version 仍 3）。
+        // 只在「roots 与排除前缀有交集」时提示：搜 F:/projects 这种与排除目录无关的路径不该被噪音打扰。
+        if let Some(hint) = crate::searcher::excluded_hint_for_roots(excluded, roots) {
             head.insert("excluded_hint".to_string(), json!(hint));
         }
     }
@@ -589,9 +589,9 @@ fn finish_text(
     head.insert("timed_out".to_string(), json!(timed_out));
     head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
     if entries.is_empty() {
-        // 零命中 + 本次确有目录被默认排除 ⇒ 追加加性字段（既有字段含义不变，schema_version 仍 3）。
-        // 这是「看起来权威地不存在」的补救：调用方能看到还有哪些目录没搜。
-        if let Some(hint) = crate::searcher::excluded_hint(excluded) {
+        // 零命中 + 本次 roots 确实可能被排除影响 ⇒ 追加加性字段（既有字段含义不变，schema_version 仍 3）。
+        // 只在「roots 与排除前缀有交集」时提示：搜 F:/projects 这种与排除目录无关的路径不该被噪音打扰。
+        if let Some(hint) = crate::searcher::excluded_hint_for_roots(excluded, roots) {
             head.insert("excluded_hint".to_string(), json!(hint));
         }
     }
@@ -798,7 +798,12 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     // 逃生口：include_excluded=true ⇒ 本次遍历与索引查询都不套用「默认不搜」排除。
     // 快照在这里取一次，遍历回调按值使用（不读全局状态），避免同一趟遍历前后口径不一。
     let include_excluded = arg_bool(args, "include_excluded", false);
-    let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(include_excluded);
+    // 显式把被排除目录本身当根 ⇒ 该前缀对本次搜索失效（与系统目录的 relax 同一道理），
+    // 否则会出现「我指定了 F:/cache/temp/build 却 0 命中」这种最困惑的形态。
+    let excluded_prefixes = crate::searcher::relax_excluded_for_roots(
+        crate::searcher::excluded_prefix_snapshot(include_excluded),
+        &roots,
+    );
     let extra_skip = args
         .get("skip_dirs")
         .and_then(Value::as_array)
@@ -1210,7 +1215,12 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
     // 逃生口：include_excluded=true ⇒ 遍历与索引候选都不套用「默认不搜」排除。
     let include_excluded = arg_bool(args, "include_excluded", false);
-    let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(include_excluded);
+    // 显式把被排除目录本身当根 ⇒ 该前缀对本次搜索失效（与系统目录的 relax 同一道理），
+    // 否则会出现「我指定了 F:/cache/temp/build 却 0 命中」这种最困惑的形态。
+    let excluded_prefixes = crate::searcher::relax_excluded_for_roots(
+        crate::searcher::excluded_prefix_snapshot(include_excluded),
+        &roots,
+    );
     // 存在但读不了的根：内容遍历会静默 0 条，必须如实上报
     let unreadable_roots: Vec<String> = roots
         .iter()
@@ -1674,7 +1684,12 @@ fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
     let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
     // 逃生口：include_excluded=true ⇒ 不套用「默认不搜」排除（索引里没有这些目录，只能遍历）。
     let include_excluded = arg_bool(args, "include_excluded", false);
-    let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(include_excluded);
+    // 显式把被排除目录本身当根 ⇒ 该前缀对本次搜索失效（与系统目录的 relax 同一道理），
+    // 否则会出现「我指定了 F:/cache/temp/build 却 0 命中」这种最困惑的形态。
+    let excluded_prefixes = crate::searcher::relax_excluded_for_roots(
+        crate::searcher::excluded_prefix_snapshot(include_excluded),
+        &roots,
+    );
     let unreadable_roots: Vec<String> = roots
         .iter()
         .filter(|r| std::fs::read_dir(r.as_str()).is_err())
@@ -1951,9 +1966,15 @@ fn walk_prune_step(
     if depth == 0 {
         return None;
     }
-    let prune = prune_system
-        && (path_is_system_root(path) || crate::searcher::path_in_excluded_prefixes(path, excluded));
-    if prune {
+    // 两层策略**解耦**：
+    //   1. prune_system：盘符下的系统大头目录（Windows / Program Files / $Recycle.Bin…），由
+    //      `prune_system` 参数控制（--no-prune 只关这一层，帮助/schema 是这么承诺的）；
+    //   2. 临时/缓存排除前缀：由 `include_excluded`（或 RUST_SEEK_INDEX_TEMP）控制，
+    //      **不**受 prune_system 影响 —— 否则 --no-prune 会顺带搜出 F:/cache/temp，
+    //      让「索引/遍历同一口径」再次分叉。
+    let system_hit = prune_system && path_is_system_root(path);
+    let excluded_hit = crate::searcher::path_in_excluded_prefixes(path, excluded);
+    if system_hit || excluded_hit {
         Some(if is_dir { Step::Skip } else { Step::Continue })
     } else {
         None
@@ -2714,9 +2735,18 @@ mod tests {
             walk_prune_step(Path::new("F:/cache/temp/a.txt"), 0, false, true, &ex).is_none(),
             "roots 自身不剪"
         );
+        // T1.1q 修正：排除前缀与 prune_system **解耦** —— --no-prune 只关系统大头目录，
+        // 不能再顺带把临时/缓存目录搜出来（否则索引与遍历口径又分叉）。
         assert!(
-            walk_prune_step(Path::new("F:/cache/temp/a.txt"), 1, false, false, &ex).is_none(),
-            "prune_system=false ⇒ 不剪"
+            matches!(
+                walk_prune_step(Path::new("F:/cache/temp/a.txt"), 1, false, false, &ex),
+                Some(Step::Continue)
+            ),
+            "prune_system=false 时排除前缀仍然生效（只关系统目录剪枝）"
+        );
+        assert!(
+            walk_prune_step(Path::new("C:/Windows/a.txt"), 1, false, false, &ex).is_none(),
+            "prune_system=false ⇒ 系统目录不剪"
         );
         assert!(
             walk_prune_step(Path::new("F:/cache/temp2/a.txt"), 1, false, true, &ex).is_none(),

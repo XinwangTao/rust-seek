@@ -4,7 +4,7 @@ use crate::index;
 use crate::integration;
 use crate::qos;
 use crate::searcher::{
-    clean_pattern, looks_like_path, path_in_noise_dir, path_is_system_root, search_file,
+    clean_pattern, looks_like_path, path_is_system_root, search_file,
     search_filename_meta_path, search_filename_with, SearchResult,
 };
 use eframe::egui;
@@ -1534,10 +1534,13 @@ impl App {
     /// 自启修复失败：错误原因 + 两条可执行做法，并把等价命令放进剪贴板。
     /// 展示位与 hotkey_error 同类（设置面板里的小号橙色文字）。
     fn record_autostart_failure(&mut self, ctx: &egui::Context, err: &std::io::Error) {
+        // 只复制 **cmd 版**：它的转义在 cmd 里已验证正确；PowerShell 需要另一套引号，
+        // 混着贴会建出错误任务（实测 /TR 被拆成多段）。两条都给，但剪贴板只放 cmd 版。
         let cmd = integration::autostart_repair_command();
+        let ps = integration::autostart_repair_command_powershell();
         ctx.copy_text(cmd.clone());
         self.autostart_error = Some(format!(
-            "开机自启修复失败（需要管理员权限）：{err}\n做法 1：右键 rust-seek.exe → 以管理员身份运行，再点此修复。\n做法 2：把已复制的命令粘贴到「管理员」cmd 或 PowerShell 执行：\n{cmd}"
+            "开机自启修复失败（需要管理员权限）：{err}\n做法 1：右键 rust-seek.exe → 以管理员身份运行，再点此修复。\n做法 2：把已复制的命令粘到「管理员 cmd」执行：\n{cmd}\n（若用 PowerShell，改为：\n{ps}）"
         ));
         self.status = "自启修复失败（需要管理员）：修复步骤见设置窗口，命令已复制到剪贴板".to_string();
         // 失败必须让用户看到怎么修：直接把设置窗口打开（里面是完整原因 + 两条做法）。
@@ -2220,10 +2223,17 @@ impl App {
                 // 回收站 / 系统还原 / WinSxS，以及盘符下的 Windows、Program Files 等大头目录：
                 // 命中的是目录就整棵剪掉，否则这些目录会被逐条遍历，白白拖慢整机搜索。
                 // depth == 0 是用户给的根，不剪。
-                if prune_system
+                // T1.1q 之后的**两层解耦**（与 MCP 侧 walk_prune_step 同口径）：
+                //   1. 临时/缓存排除前缀：由 include_excluded（本 GUI 恒为 false）/ RUST_SEEK_INDEX_TEMP 控制，
+                //      **不受 prune_system 影响** —— 否则用户取消勾选「剪系统目录」会顺带搜出 F:/cache/temp，
+                //      与「索引里没有这些目录」再次分叉；
+                //   2. 系统大头目录 + 噪声目录：才受 prune_system 控制。
+                let excluded_hit = info.depth > 0 && crate::searcher::is_excluded_path(path);
+                let noise_hit = prune_system
                     && info.depth > 0
-                    && (path_in_noise_dir(path) || path_is_system_root(path))
-                {
+                    && (crate::searcher::path_in_noise_dir_ignoring_excluded(path)
+                        || path_is_system_root(path));
+                if excluded_hit || noise_hit {
                     return if info.is_dir { Step::Skip } else { Step::Continue };
                 }
                 // 类型/后缀预筛：在读取文件之前剪枝，整机搜索才不会白读全盘

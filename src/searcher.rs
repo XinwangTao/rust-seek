@@ -521,6 +521,55 @@ pub fn path_in_excluded_prefixes(path: &Path, prefixes: &[String]) -> bool {
 ///
 /// 不给提示的三种情况：有命中（不需要解释）、include_excluded=true（用户已显式要搜）、
 /// 排除列表为空（RUST_SEEK_INDEX_TEMP=1 或单测环境）。
+/// 显式把某个被排除目录当作搜索根时，**该前缀对这一趟搜索失效**。
+///
+/// 道理与 `relax_for_explicit_roots`（系统目录）一致：用户/Agent 明确指定了
+/// `--roots F:/cache/temp/build`，就是想搜这里，不该再被「默认不搜」拦一次
+/// （否则会出现「我指定了目录还 0 命中」这种最令人困惑的形态）。
+/// 只对「root 落在该前缀内部」生效；root 是前缀的祖先时仍然排除（`F:/cache` 里的 temp 照旧不搜）。
+pub fn relax_excluded_for_roots(prefixes: Vec<String>, roots: &[String]) -> Vec<String> {
+    if prefixes.is_empty() || roots.is_empty() {
+        return prefixes;
+    }
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let roots_n: Vec<String> = roots.iter().map(|r| norm(r)).collect();
+    prefixes
+        .into_iter()
+        .filter(|p| {
+            let pl = norm(p);
+            !roots_n
+                .iter()
+                .any(|r| !r.is_empty() && (r == &pl || r.starts_with(&(pl.clone() + "/"))))
+        })
+        .collect()
+}
+
+/// 零命中提示：**只有当本次搜索的 roots 与排除前缀有交集时才提示**。
+///
+/// 早期实现「前缀非空就提示」，导致搜 `F:/projects`（与排除目录毫无关系）也会说
+/// 「12 个目录默认不搜」，属于噪音。这里要求 roots 里存在一个与某前缀「相等/祖先/后代」
+/// 的路径，才认为这次搜索**可能**被排除影响。
+pub fn excluded_hint_for_roots(prefixes: &[String], roots: &[String]) -> Option<String> {
+    if prefixes.is_empty() || roots.is_empty() {
+        return None;
+    }
+    let affected = roots.iter().any(|r| {
+        let rl = r.replace('\\', "/").to_ascii_lowercase();
+        let rl = rl.trim_end_matches('/');
+        prefixes.iter().any(|p| {
+            let pl = p.to_ascii_lowercase();
+            rl == pl
+                || rl.starts_with(&(pl.to_string() + "/"))
+                || pl.starts_with(&(rl.to_string() + "/"))
+                || rl.is_empty()
+        })
+    });
+    if !affected {
+        return None;
+    }
+    excluded_hint(prefixes)
+}
+
 pub fn excluded_hint(prefixes: &[String]) -> Option<String> {
     if prefixes.is_empty() {
         return None;
@@ -575,6 +624,21 @@ pub(crate) fn set_test_excluded_prefixes(prefixes: &[&str]) -> ExcludedPrefixGua
 ///
 /// 口径必须与索引建库（`index::is_pruned`）一致：否则同一台机器的文件名搜索，
 /// 走索引和走遍历会返回不同结果集。
+/// 同 [`path_in_noise_dir`]，但**不套用「临时/缓存排除前缀」**（T1.1q 那一层）。
+///
+/// 存在的理由：`prune_system` 开关的语义只是「盘符下的系统大头目录剪不剪」，
+/// 而临时/缓存排除是独立的一层策略（由 `include_excluded` / `RUST_SEEK_INDEX_TEMP` 控制）。
+/// 两者混在一个判断里会让 `--no-prune` 顺带把临时目录也搜出来，与文档/帮助不符。
+pub fn path_in_noise_dir_ignoring_excluded(path: &Path) -> bool {
+    path_is_user_library_noise(path)
+        || path.components().any(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map_or(false, |n| {
+                is_noise_dir_name(n) || SKIP_DIRS.iter().any(|d| n.eq_ignore_ascii_case(d))
+            }),
+            _ => false,
+        })
+}
+
 pub fn path_in_noise_dir(path: &Path) -> bool {
     // T1.1q：临时/缓存子树（持续 churn 源）默认不索引、不搜索
     if in_excluded_prefix(path) {

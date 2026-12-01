@@ -847,6 +847,22 @@ fn repair_command(exe: &str) -> String {
     )
 }
 
+/// 同一件事的 **PowerShell 版**写法。
+///
+/// 为什么必须单独给：上面的 cmd 版用的是 `\"...\"` 转义，PowerShell 会把 `\` 当字面量
+/// 再去分词，`/TR` 被拆成多段（实测 `\` `C:\Program` `Files\Rust` …）从而建出错误的命令。
+/// PowerShell 里要改用单引号包住内层：/TR '"C:\path\x.exe" --hidden'。
+pub fn autostart_repair_command_powershell() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "rust-seek.exe".to_string());
+    repair_command_powershell(&exe)
+}
+
+fn repair_command_powershell(exe: &str) -> String {
+    format!("schtasks /Create /TN {TASK_NAME} /TR '\"{exe}\" --hidden' /SC ONLOGON /RL HIGHEST /F")
+}
+
 /// 创建「登录时触发、最高权限」的计划任务。抽出来是为了让实机探针能用临时任务名验证参数转义。
 fn create_task(name: &str, exe: &std::path::Path) -> std::io::Result<()> {
     let out = run_quiet(
@@ -1058,6 +1074,20 @@ mod tests {
     }
 
     #[test]
+/// PowerShell 版必须换一套引号：cmd 的 `\"` 在 PS 里会被再分词，/TR 被拆成多段。
+    #[test]
+    fn repair_command_powershell_uses_single_quotes_around_tr() {
+        let exe = r"C:\Program Files\Rust Seek\rust-seek.exe";
+        let ps = repair_command_powershell(exe);
+        assert!(ps.contains("/TR '"), "PS 版 /TR 必须以单引号开头：{ps}");
+        assert!(
+            ps.contains(&format!("\"{exe}\" --hidden")),
+            "PS 版必须保留内层双引号：{ps}"
+        );
+        assert!(ps.ends_with("/SC ONLOGON /RL HIGHEST /F"), "参数顺序：{ps}");
+        // 两版必须互不相同（同一串不可能同时被 cmd 与 PS 正确解析）
+        assert_ne!(ps, repair_command(exe));
+    }
     fn repair_command_quotes_exe_and_requests_highest() {
         // 用户要在「管理员」cmd 里原样粘贴：exe 路径整体带上引号后再放进 /TR 的引号里，
         // 即 /TR "\"C:\path\exe\" --hidden"（cmd 解析后 schtasks 只收到一个 /TR 值）。
