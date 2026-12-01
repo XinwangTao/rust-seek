@@ -423,46 +423,261 @@ pub fn path_is_user_library_noise(_path: &Path) -> bool {
 }
 
 
-/// T1.1q：**持续 churn 的临时/缓存子树默认不索引**。
+// ---------- T1.1q 排除清单：文件化配置（<state_dir>/exclusion.json） ----------
+//
+// 现场：`F:/cache/temp` 被 remotion/puppeteer 反复重写（9k+ 目录/分钟），索引它会让
+// 写者 CPU 长期 3–14%、journal 涨到十几 MB、读者回放变慢，且这些文件从来不是搜索目标。
+// 默认只排除「盘根下 cache/temp、cache/tmp、cache/.temp」；用户可在 GUI 设置里关掉默认规则
+// （index_temp）或追加任意绝对路径（extra），环境变量仍可覆盖。
+//
+// 配置从「只能靠环境变量」升级成「文件 + 环境变量」两层：
+//   <state_dir>/exclusion.json = {"index_temp": false, "extra": ["D:/scratch"]}
+// index_temp=true 等价于 RUST_SEEK_INDEX_TEMP=1（整体关掉默认规则，临时目录也索引）；
+// extra 是用户额外排除的绝对路径（前缀语义，含后代）；环境变量 RUST_SEEK_EXCLUDE
+// 仍然生效且优先级最高（追加在最后，不受 index_temp 影响）。
+//
+// **改了这个文件需要重启进程才生效**：排除前缀在进程内用 OnceLock 缓存（索引建库、
+// 索引查询与遍历读同一份），文件只在启动时读一次。
+//
+// 重启后索引会按新清单重建：写者每次发布索引缓存（index-v1.bin）时把本进程的
+// 排除清单指纹写进缓存同目录的 exclusion-stamp（见 index.rs），下次启动发现指纹
+// 不符 ⇒ 旧缓存作废，重新建库/遍历。否则放宽排除（index_temp=true）会持续缺文件、
+// 收紧排除会继续搜出旧口径的目录，两者都是「设置看起来没生效」的假象。
+
+/// <state_dir>/exclusion.json 的结构。
 ///
-/// 现场：`F:/cache/temp` 被 remotion/puppeteer 反复重写（9k+ 目录/分钟），索引它会让
-/// 写者 CPU 长期 3–14%、journal 涨到十几 MB、读者回放变慢，且这些文件从来不是搜索目标。
-/// 这里按「盘根下 cache/temp、cache/tmp」+ 系统临时目录两类前缀排除，
-/// `RUST_SEEK_INDEX_TEMP=1` 可整体关掉（需要搜临时文件的人仍能开）。
+/// 缺省 / 文件不存在 / JSON 损坏 一律视为 { index_temp: false, extra: [] }：
+/// 配置坏了继续按默认清单排除（最多是搜不到临时文件），绝不能变成整机乱搜。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExclusionConfig {
+    /// true = 关掉「盘根 cache/{temp,tmp,.temp}」这条默认排除（= RUST_SEEK_INDEX_TEMP=1）。
+    #[serde(default)]
+    pub index_temp: bool,
+    /// 用户额外排除的绝对路径（/ 分隔、去尾斜杠后做前缀匹配，含后代）。
+    #[serde(default)]
+    pub extra: Vec<String>,
+}
+/// 排除清单的状态目录：RUST_SEEK_STATE_DIR > %LOCALAPPDATA%/rust-seek > 系统本地数据目录。
+///
+/// 与 app.rs 的 prefs.json、main.rs 的 qos.json / stats.json 同一套解析规则：
+/// 用户/验收只需要认一个 RUST_SEEK_STATE_DIR 就能整体搬家。
+pub fn state_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("RUST_SEEK_STATE_DIR") {
+        let p = std::path::PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::data_local_dir)?;
+    Some(base.join("rust-seek"))
+}
+
+/// <state_dir>/exclusion.json 的完整路径。
+///
+/// 隔离验收实例（RUST_SEEK_TEST_ISOLATED=1）与 prefs.json 同约定：绝不读写真实用户配置，
+/// 否则「清空配置看默认行为」这种验收会污染用户机器。
+pub fn exclusion_config_path() -> Option<std::path::PathBuf> {
+    if crate::integration::test_isolated() {
+        let dir = std::env::var_os("RUST_SEEK_STATE_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("rust-seek-test-{}", std::process::id()))
+            });
+        return Some(dir.join("exclusion.json"));
+    }
+    Some(state_dir()?.join("exclusion.json"))
+}
+
+/// 读当前生效的排除配置（文件缺失 / 半截 / 非法 JSON ⇒ 默认值，不报错）。
+///
+/// 进程启动后只在 excluded_prefixes 初始化时读一次；GUI 设置面板打开时另读一次
+/// （读文件值填控件，不是每帧 IO）。
+pub fn load_exclusion_config() -> ExclusionConfig {
+    exclusion_config_path()
+        .map(|p| load_exclusion_config_from(&p))
+        .unwrap_or_default()
+}
+
+/// 从显式路径读（单测用临时目录，绝不碰真实 %LOCALAPPDATA%）。
+pub fn load_exclusion_config_from(path: &Path) -> ExclusionConfig {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 原子写回 exclusion.json（半截 JSON 等于用户配置丢失，与 prefs.json 同处理）。
+pub fn save_exclusion_config(cfg: &ExclusionConfig) -> std::io::Result<()> {
+    let path = exclusion_config_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "找不到状态目录"))?;
+    save_exclusion_config_to(&path, cfg)
+}
+
+/// 写到显式路径（单测用临时目录；目录不存在会自动建）。
+pub fn save_exclusion_config_to(path: &Path, cfg: &ExclusionConfig) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let s = serde_json::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, s)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 归一化单条排除前缀：去首尾空白、反斜杠转正斜杠、去尾斜杠；空串返回 None。
+///
+/// 不做大小写归一（匹配时双方都 lowercase），也**不解析相对路径**——相对路径无法与
+/// 绝对搜索路径比较，调用方（GUI / 文档）应要求填绝对路径。
+pub fn normalize_exclusion_prefix(raw: &str) -> Option<String> {
+    let p = raw.trim().replace('\\', "/");
+    let p = p.trim_end_matches('/');
+    if p.is_empty() {
+        return None;
+    }
+    // 只接受绝对路径：相对路径（`scratch`、`./tmp`）在不同进程的 CWD 下含义不同，
+    // 静默无效比报错更糟 —— GUI 会把它标红并拒绝保存。
+    let is_abs = p.len() >= 2 && p.as_bytes()[1] == b':'  // Windows 盘符
+        || p.starts_with('/');                            // Unix
+    if !is_abs {
+        return None;
+    }
+    Some(p.to_string())
+}
+
+/// 纯函数：按「默认规则 → index_temp 关掉默认 → extra → env」的顺序拼出排除前缀。
+///
+/// - index_temp = true：不生成盘根 cache/{temp,tmp,.temp}（= 临时目录也索引）；
+/// - extra：exclusion.json 里的用户额外排除（绝对路径）；
+/// - env_extra：RUST_SEEK_EXCLUDE 拆出来的列表，**最后追加**（优先级最高）；
+/// - drives：盘符列表（如 ["C:", "F:"]；Unix 为 ["/"]），由调用方传入，
+///   因此单测不依赖真实机器盘符 / 真实 %LOCALAPPDATA%。
+///
+/// 结果按大小写不敏感去重（保留首次出现的写法），保证同一输入永远得到同一列表。
+pub fn compose_prefixes(
+    index_temp: bool,
+    extra: &[String],
+    env_extra: &[String],
+    drives: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |s: String| {
+        if seen.insert(s.to_ascii_lowercase()) {
+            out.push(s);
+        }
+    };
+    if !index_temp {
+        // 盘根下的 cache/{temp,tmp,.temp}（remotion / puppeteer 这类工具的落点）
+        for drive in drives {
+            let d = drive.trim_end_matches(|c| c == '/' || c == '\\');
+            for name in ["temp", "tmp", ".temp"] {
+                push(format!("{d}/cache/{name}"));
+            }
+        }
+    }
+    for raw in extra.iter().chain(env_extra.iter()) {
+        if let Some(p) = normalize_exclusion_prefix(raw) {
+            push(p);
+        }
+    }
+    out
+}
+
+/// 环境变量 RUST_SEEK_EXCLUDE（分号分隔的绝对路径）拆成列表；空项丢掉。
+fn env_extra_prefixes() -> Vec<String> {
+    std::env::var_os("RUST_SEEK_EXCLUDE")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| {
+            s.split(';')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 环境变量 RUST_SEEK_INDEX_TEMP=1（与 exclusion.json 的 index_temp 等价）。
+fn env_index_temp() -> bool {
+    std::env::var_os("RUST_SEEK_INDEX_TEMP").is_some_and(|v| v == "1")
+}
+
+/// 当前进程生效的排除清单**语义指纹**（供索引缓存一致性判定）。
+///
+/// 只把「配置输入」（index_temp / exclusion.json 的 extra / RUST_SEEK_EXCLUDE）算进去，
+/// **不包含盘符列表**：默认前缀虽然按盘符生成，但插拔 U 盘就换指纹会让整盘索引白重建
+/// 一次——那是另一类问题，不该由本指纹承担。
+pub fn exclusion_fingerprint() -> String {
+    let cfg = if cfg!(test) {
+        ExclusionConfig::default()
+    } else {
+        load_exclusion_config()
+    };
+    compose_fingerprint(cfg.index_temp || env_index_temp(), &cfg.extra, &env_extra_prefixes())
+}
+
+/// 纯函数：归一（空白/反斜杠/尾斜杠/大小写）+ 排序去重后的稳定指纹。
+///
+/// 同一语义必须永远得到同一串：配置项顺序、大小写、尾斜杠都不算「变了」。
+pub fn compose_fingerprint(index_temp: bool, extra: &[String], env_extra: &[String]) -> String {
+    fn norm_list(items: &[String]) -> String {
+        let mut v: Vec<String> = items
+            .iter()
+            .filter_map(|s| normalize_exclusion_prefix(s))
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        v.sort();
+        v.dedup();
+        // 0x1f（单元分隔符）避免「a,b」与「a」+「,b」拼接歧义
+        v.join("\u{1f}")
+    }
+    format!(
+        "exclusion-v1|index_temp={}|extra={}|env={}",
+        index_temp,
+        norm_list(extra),
+        norm_list(env_extra)
+    )
+}
+
+/// T1.1q：**持续 churn 的临时/缓存子树默认不索引**（进程级 OnceLock，改配置需重启）。
+///
+/// 构造顺序见 compose_prefixes：默认规则 → index_temp 关掉默认 → exclusion.json
+/// 的 extra → 环境变量 RUST_SEEK_EXCLUDE（最高优先级）。
 fn excluded_prefixes() -> &'static Vec<String> {
     static PREFIXES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     PREFIXES.get_or_init(|| {
-        let mut out: Vec<String> = Vec::new();
-        // 单测的临时目录就在 `%TEMP%`（本机 = F:/cache/temp）：测试环境默认不排除，
+        // 单测的临时目录就在 %TEMP%（本机 = F:/cache/temp）：测试环境默认不排除，
         // 否则 19 个用临时目录搭夹具的用例全被剪掉。需要验证排除逻辑的用例显式设
-        // RUST_SEEK_EXCLUDE/RUST_SEEK_INDEX_TEMP。
+        // RUST_SEEK_EXCLUDE/RUST_SEEK_INDEX_TEMP（或走 thread_local 覆盖）。
+        // 护栏必须在读 exclusion.json 之前：单测绝不读真实用户配置。
         if cfg!(test) && std::env::var_os("RUST_SEEK_EXCLUDE").is_none() {
-            return out;
+            return Vec::new();
         }
-        let keep_temp = std::env::var_os("RUST_SEEK_INDEX_TEMP").is_some_and(|v| v == "1");
-        if !keep_temp {
-            // 盘根下的 cache/temp 与 cache/tmp（remotion / puppeteer 这类工具的落点）
-            for drive in crate::integration::local_drives() {
-                let d = drive.trim_end_matches('/');
-                out.push(format!("{d}/cache/temp"));
-                out.push(format!("{d}/cache/tmp"));
-                out.push(format!("{d}/cache/.temp"));
-            }
-        }
-        // 用户显式追加（分号分隔，绝对路径）
-        if let Some(extra) = std::env::var_os("RUST_SEEK_EXCLUDE") {
-            if let Some(s) = extra.to_str() {
-                for part in s.split(';') {
-                    let p = part.trim();
-                    if !p.is_empty() {
-                        out.push(p.replace('\\', "/").trim_end_matches('/').to_string());
-                    }
-                }
-            }
-        }
-        out
+        // 单测里显式设了 RUST_SEEK_EXCLUDE 的用例也只测 env 层：不读真实用户配置，保证确定性。
+        let cfg = if cfg!(test) {
+            ExclusionConfig::default()
+        } else {
+            load_exclusion_config()
+        };
+        let index_temp = cfg.index_temp || env_index_temp();
+        compose_prefixes(
+            index_temp,
+            &cfg.extra,
+            &env_extra_prefixes(),
+            &crate::integration::local_drives(),
+        )
     })
 }
+
 
 /// T1.1q：这个路径是否属于「默认不索引」的临时/缓存子树（走遍历时同样剪掉，口径一致）。
 pub fn is_excluded_path(path: &Path) -> bool {
@@ -544,12 +759,13 @@ pub fn relax_excluded_for_roots(prefixes: Vec<String>, roots: &[String]) -> Vec<
         .collect()
 }
 
-/// 零命中提示：**只有当本次搜索的 roots 与排除前缀有交集时才提示**。
+/// 零命中提示的「受影响判定」：本次搜索的 roots 与排除前缀有交集时返回前缀条数。
 ///
 /// 早期实现「前缀非空就提示」，导致搜 `F:/projects`（与排除目录毫无关系）也会说
 /// 「12 个目录默认不搜」，属于噪音。这里要求 roots 里存在一个与某前缀「相等/祖先/后代」
-/// 的路径，才认为这次搜索**可能**被排除影响。
-pub fn excluded_hint_for_roots(prefixes: &[String], roots: &[String]) -> Option<String> {
+/// 的路径，才认为这次搜索**可能**被排除影响（[excluded_hint_for_roots] 与 GUI 的
+/// [excluded_hint_for_roots_gui] 共用这一份判定，避免两处文案用不同口径）。
+pub fn excluded_count_for_roots(prefixes: &[String], roots: &[String]) -> Option<usize> {
     if prefixes.is_empty() || roots.is_empty() {
         return None;
     }
@@ -564,10 +780,20 @@ pub fn excluded_hint_for_roots(prefixes: &[String], roots: &[String]) -> Option<
                 || rl.is_empty()
         })
     });
-    if !affected {
-        return None;
-    }
+    affected.then_some(prefixes.len())
+}
+
+/// 零命中提示（CLI / MCP 文案）：判定见 [excluded_count_for_roots]。
+pub fn excluded_hint_for_roots(prefixes: &[String], roots: &[String]) -> Option<String> {
+    excluded_count_for_roots(prefixes, roots)?;
     excluded_hint(prefixes)
+}
+
+/// 零命中提示（GUI 状态栏短文案）：与 [excluded_hint_for_roots] 同一判定，只是措辞
+/// 面向图形界面（指向「设置」，不提 CLI 参数）。
+pub fn excluded_hint_for_roots_gui(prefixes: &[String], roots: &[String]) -> Option<String> {
+    let n = excluded_count_for_roots(prefixes, roots)?;
+    Some(format!("有 {n} 个目录默认不搜，可在设置里调整"))
 }
 
 pub fn excluded_hint(prefixes: &[String]) -> Option<String> {
@@ -575,7 +801,7 @@ pub fn excluded_hint(prefixes: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} 个目录默认不搜（<盘符>/cache/{{temp,tmp,.temp}} 与系统临时目录）；传 include_excluded=true / --include-excluded，或设 RUST_SEEK_INDEX_TEMP=1 可搜",
+        "{} 个目录默认不搜（<盘符>/cache/{{temp,tmp,.temp}}，另可在设置里加额外排除）；传 include_excluded=true / --include-excluded，或在设置里调整排除清单，或设 RUST_SEEK_INDEX_TEMP=1 可搜",
         prefixes.len()
     ))
 }
@@ -1024,5 +1250,149 @@ mod t11q_include_excluded_tests {
         let snapshot = excluded_prefix_snapshot(false);
         assert!(snapshot.is_empty(), "单测环境默认不排除: {snapshot:?}");
         assert!(excluded_hint(&snapshot).is_none());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_config_tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 默认规则：每个盘符三条 <盘>/cache/{temp,tmp,.temp}，顺序稳定可预期。
+    #[test]
+    fn compose_default_prefixes_per_drive() {
+        assert_eq!(
+            compose_prefixes(false, &[], &[], &v(&["C:", "F:"])),
+            v(&[
+                "C:/cache/temp",
+                "C:/cache/tmp",
+                "C:/cache/.temp",
+                "F:/cache/temp",
+                "F:/cache/tmp",
+                "F:/cache/.temp",
+            ])
+        );
+    }
+
+    /// index_temp=true：默认规则整体消失（临时目录也索引），但 extra / env 照旧生效。
+    #[test]
+    fn compose_index_temp_drops_only_defaults() {
+        assert_eq!(
+            compose_prefixes(true, &v(&["D:/scratch"]), &v(&["E:/build"]), &v(&["C:"])),
+            v(&["D:/scratch", "E:/build"])
+        );
+        assert!(
+            compose_prefixes(true, &[], &[], &v(&["C:"])).is_empty(),
+            "index_temp=true ⇒ 不得再生成默认排除"
+        );
+    }
+
+    /// 顺序 = 默认 → extra → env：env 最高优先级，追加在最后且不受 index_temp 影响。
+    #[test]
+    fn compose_order_is_default_extra_env() {
+        let out = compose_prefixes(false, &v(&["D:/scratch"]), &v(&["E:/build"]), &v(&["C:"]));
+        assert_eq!(
+            out,
+            v(&[
+                "C:/cache/temp",
+                "C:/cache/tmp",
+                "C:/cache/.temp",
+                "D:/scratch",
+                "E:/build",
+            ])
+        );
+        assert_eq!(out.last().map(String::as_str), Some("E:/build"), "env 必须最后追加");
+    }
+
+    /// 归一：首尾空白、反斜杠、尾斜杠、空项、大小写不敏感去重。
+    #[test]
+    fn compose_normalizes_and_dedupes() {
+        let out = compose_prefixes(
+            true,
+            &v(&["  D:\\scratch\\  ", "", "   "]),
+            &v(&["d:/SCRATCH", "E:/build/"]),
+            &[],
+        );
+        assert_eq!(
+            out,
+            v(&["D:/scratch", "E:/build"]),
+            "要归一 + 大小写不敏感去重: {out:?}"
+        );
+        assert_eq!(normalize_exclusion_prefix("  "), None);
+        assert_eq!(normalize_exclusion_prefix("F:\\"), Some("F:".to_string()));
+    }
+
+    /// 拼出来的前缀与遍历/索引共用同一套匹配口径（整段、大小写不敏感）。
+    #[test]
+    fn composed_prefixes_match_same_way_as_walk() {
+        let out = compose_prefixes(false, &[], &[], &v(&["F:"]));
+        assert!(path_in_excluded_prefixes(Path::new("F:/cache/TEMP/x.txt"), &out));
+        assert!(path_in_excluded_prefixes(Path::new("F:\\cache\\tmp"), &out));
+        assert!(!path_in_excluded_prefixes(Path::new("F:/cache/temp2/x"), &out), "同名前缀不许误吃");
+        assert!(!path_in_excluded_prefixes(Path::new("F:/projects/x"), &out));
+    }
+
+    /// exclusion.json 往返：写出去能原样读回；缺失 / 损坏一律退回默认（宁多排不少排）。
+    #[test]
+    fn exclusion_config_roundtrip_missing_and_corrupt_default() {
+        let dir = std::env::temp_dir().join(format!("rust-seek-excl-{}", std::process::id()));
+        let path = dir.join("exclusion.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            load_exclusion_config_from(&path),
+            ExclusionConfig::default(),
+            "文件缺失必须退回默认"
+        );
+
+        let cfg = ExclusionConfig {
+            index_temp: true,
+            extra: v(&["D:/scratch", "E:/build"]),
+        };
+        save_exclusion_config_to(&path, &cfg).expect("写 exclusion.json 应成功");
+        assert_eq!(load_exclusion_config_from(&path), cfg, "写入后可原样读回");
+
+        std::fs::write(&path, "{ 半截 json").unwrap();
+        assert_eq!(
+            load_exclusion_config_from(&path),
+            ExclusionConfig::default(),
+            "损坏配置必须退回默认"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 指纹只随「配置语义」变化：顺序/大小写/尾斜杠/反斜杠不算变，index_temp 与 extra 算变。
+    #[test]
+    fn exclusion_fingerprint_is_normalized_and_stable() {
+        let a = compose_fingerprint(false, &v(&["D:/scratch", "E:/build"]), &v(&["F:/x/"]));
+        let b = compose_fingerprint(false, &v(&["e:\\BUILD", " d:/scratch\\ "]), &v(&["F:/X"]));
+        assert_eq!(a, b, "同一语义必须同一指纹: {a} vs {b}");
+        assert_ne!(a, compose_fingerprint(true, &v(&["D:/scratch", "E:/build"]), &v(&["F:/x"])));
+        assert_ne!(a, compose_fingerprint(false, &v(&["D:/scratch"]), &v(&["F:/x"])));
+        assert_ne!(a, compose_fingerprint(false, &v(&["D:/scratch", "E:/build"]), &[]));
+        // 不同 split 组合不能拼出同一个串
+        assert_ne!(
+            compose_fingerprint(false, &v(&["D:/a", "D:/b"]), &[]),
+            compose_fingerprint(false, &v(&["D:/a", "D:/b,D:/c"]), &[])
+        );
+    }
+
+    /// GUI 短提示与 CLI 长提示同源：roots 与排除目录无交集时都不提示。
+    #[test]
+    fn gui_and_cli_hints_share_the_same_affected_check() {
+        let prefixes = v(&["f:/cache/temp"]);
+        let unrelated = v(&["F:/projects"]);
+        let related = v(&["F:/cache"]);
+        assert!(excluded_hint_for_roots_gui(&prefixes, &unrelated).is_none());
+        assert!(excluded_hint_for_roots(&prefixes, &unrelated).is_none());
+        assert_eq!(
+            excluded_hint_for_roots_gui(&prefixes, &related).as_deref(),
+            Some("有 1 个目录默认不搜，可在设置里调整")
+        );
+        assert!(excluded_hint_for_roots(&prefixes, &related).is_some());
     }
 }

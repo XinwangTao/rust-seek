@@ -45,7 +45,7 @@
 - GUI 只在 `incomplete_dirs` 为真时提示「部分目录未同步」，**排除目录不会置该标志**（index.rs:6043 附近）。
 - 排除清单只在 README:96 一句，GUI/CLI 都没有可视化或 `--stats` 字段暴露（`--stats` 39 个字段里无相关项，我逐个核过）。
 
-**建议**：零结果文案区分「确实没有」与「有目录默认不搜」；`--stats` 加 `excluded_prefixes`；GUI 设置页给只读展示 + 开关。
+**建议**：零结果文案区分「确实没有」与「有目录默认不搜」；`--stats` 加 `excluded_prefixes`；GUI 设置页给只读展示 + 开关。**（零结果文案 + GUI 设置页已在 P2 收尾轮实现；`--stats` 字段仍未做）**
 
 ## P1-2 README 与实现不符（我逐条核实）
 
@@ -67,7 +67,7 @@
 
 ## P2 建议（不阻塞）
 
-- `RUST_SEEK_INDEX_TEMP` / `RUST_SEEK_EXCLUDE` 只有环境变量入口：Windows 用户要 `setx` + 重启 GUI，建议进 GUI 设置页并落到 prefs.json。
+- `RUST_SEEK_INDEX_TEMP` / `RUST_SEEK_EXCLUDE` 只有环境变量入口：Windows 用户要 `setx` + 重启 GUI，建议进 GUI 设置页并落到 prefs.json。**（P2 收尾轮已实现：GUI 设置面板可改 + `exclusion.json` 文件化，见下方「修复记录」表）**
 - 自动更新已能正确识别 v6.1.0（update.log: `已是最新（本地 v6.1.0，远端 v6.1.0）`）。
 - `--install-mcp --dry-run` 在本机 4 个客户端全部「未找到配置文件」，exit=2 是既有设计（README:64 有说明，但文案可以更明确）。
 
@@ -84,7 +84,7 @@
 - **P1-2 全部 6 条 README 事实错误已改**：`.gitignore` 口径（改为内置跳过名单、明确不读 .gitignore）、首次建索引耗时（Quick Start + Features 各补一句）、`--install-mcp` 无客户端返回 2 的退出码说明、架构树补齐 24 个模块（按职责分组表）、`ripgrep` 表述（同款 regex 引擎 + 自研并行遍历）、开机自启改计划任务口径（`schtasks /SC ONLOGON /RL HIGHEST`，并说明读 USN 需管理员）。
 - **P1-3 文档部分已补**：文件顶部新增 Quick Start（含 SmartScreen 提示）+ 10 条 TOC；CLI 段补「默认只搜当前目录（整机要 `--machine` / `--roots`）」；正则默认与 `--syntax` / `--literal` 提示纠正（说明错误文案里的 `regex:false` 是 MCP 参数名）。
 - **P0-1 文档侧已补**：新增「默认排除口径与逃生口」段，写明 `RUST_SEEK_INDEX_TEMP` / `RUST_SEEK_EXCLUDE` 与单次查询开关 `--include-excluded` / `include_excluded: true`（开关代码由另一路同时实现）。
-- 本轮只改文档（README.md + 本文件），未改代码、测试、CI；GUI 零命中提示与 `--stats` 排除字段（P1-1）不在本轮范围。
+- 本轮只改文档（README.md + 本文件），未改代码、测试、CI；GUI 零命中提示已在后续 P2 收尾轮补上（见下方「修复记录」表），`--stats` 排除字段（P1-1）仍未做。
 ## 修复记录（2026-12-01，三方复核后）
 
 ### 已修并实测（提交 6871e65 + 后续）
@@ -98,6 +98,7 @@
 | `--no-prune` 顺带放开临时目录 | 两层策略解耦（系统目录受 `prune_system`；临时/缓存受 `include_excluded`） | `--no-prune` 仍=0 |
 | 自启降级不可见 | `AutostartMode` + 状态栏橙色可点击警示 + 失败时给 cmd/PowerShell 两套正确命令 | 本机 LegacyRun ⇒ 警示条件成立；`schtasks` 探测确认任务不存在 |
 | README 6 处不符 + 无 Quick Start | 全部修正 + Quick Start/TOC + 排除口径章节 | 逐条对代码核实 |
+| P2 逃生口只有 env（GUI 看不到也改不了） | 文件化配置 `%LOCALAPPDATA%\rust-seek\exclusion.json`（`index_temp` + `extra`）+ GUI 设置面板三个控件（只读清单 / `索引临时/缓存目录（重启生效）` 复选框 / `额外排除路径（分号分隔）` 输入框 + 保存）；优先级 **env > `exclusion.json` > 内置默认** | 逐条对 `searcher.rs` / `app.rs` / `index.rs` 实现核对（只读清单取 `excluded_prefix_snapshot`、保存走 `save_exclusion_config` 原子写；索引侧 `exclusion-stamp` 指纹不符即作废旧缓存、重启后按新清单重建）；cargo 测试与 UI 实跑不在本切片 |
 
 ### 仍未闭环（需用户/管理员动作，非代码问题）
 

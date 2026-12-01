@@ -38,8 +38,15 @@ enum SearchMsg {
     Result(SearchResult),
     /// 中途状态提示（如「索引零命中，正在深度扫描」）
     Status(String),
-    /// 结束：耗时、遍历到的条目数、实际搜索范围（便于看清整机到底搜了哪些盘）
-    Done { ms: u128, visited: u64, scope: String },
+    /// 结束：耗时、遍历到的条目数、实际搜索范围（便于看清整机到底搜了哪些盘），
+    /// 以及零命中时的「有目录默认不搜」提示（T1.1q：与 CLI/MCP 同一判定，GUI 只在
+    /// 零命中且本次 roots 与排除前缀确有交集时显示）。
+    Done {
+        ms: u128,
+        visited: u64,
+        scope: String,
+        excluded_hint: Option<String>,
+    },
 }
 
 /// 主面板视图：文件搜索 / 剪切板历史（Ctrl+Shift+V 直接进入后者）
@@ -974,6 +981,13 @@ pub struct App {
     /// 自启修复失败的详细原因 + 可执行步骤（与 hotkey_error 同类的错误展示位，在设置面板显示）
     autostart_error: Option<String>,
     show_settings: bool,
+    // —— T1.1q 排除清单（exclusion.json）GUI 编辑态 ——
+    /// 「索引临时/缓存目录」勾选值（= exclusion.json 的 index_temp；勾选=索引，不排除）
+    exclusion_index_temp: bool,
+    /// 「额外排除路径（分号分隔）」输入框原文
+    exclusion_extra: String,
+    /// 本次打开设置面板是否已从 exclusion.json 读过值（防止每帧文件 IO）
+    exclusion_loaded: bool,
     explorer_confirm: bool,
     /// 当前面板视图（搜索 / 剪切板历史）
     view: PanelView,
@@ -1185,6 +1199,9 @@ impl App {
             autostart_mode,
             autostart_error: None,
             show_settings: false,
+            exclusion_index_temp: false,
+            exclusion_extra: String::new(),
+            exclusion_loaded: false,
             explorer_confirm: false,
             view: PanelView::Search,
             clip,
@@ -2063,6 +2080,9 @@ impl App {
             roots.iter().map(std::path::PathBuf::from).collect();
         // 实时输入（边打字边搜）不在搜索路径上刷新索引：先出结果，变更交给后台补。
         let realtime = !record_history;
+        // T1.1q：本次搜索的排除前缀快照（OnceLock 只读）。UI 线程取好传进工作线程，
+        // 建库与查询/遍历因此始终是同一份口径；也用于零命中提示的判定。
+        let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(false);
 
         thread::spawn(move || {
             let start = Instant::now();
@@ -2080,9 +2100,16 @@ impl App {
                     ms: start.elapsed().as_millis(),
                     visited: 0,
                     scope: scope_label.clone(),
+                    excluded_hint: None,
                 });
                 return;
             }
+            // T1.1q：零命中时把「有 N 个目录默认不搜，可在设置里调整」带回 UI。
+            // 判定与 CLI/MCP 共用 excluded_count_for_roots：roots 与排除前缀无交集就不提示
+            // （否则搜 F:/projects 也会被一句无关提示打扰）。
+            let excluded_hint =
+                crate::searcher::excluded_hint_for_roots_gui(&excluded_prefixes, &roots);
+
             // 索引命中已发出的路径：索引不完整时下面遍历补齐要去重
             let seen: Arc<std::sync::Mutex<HashSet<String>>> =
                 Arc::new(std::sync::Mutex::new(HashSet::new()));
@@ -2145,6 +2172,7 @@ impl App {
                             ms: start.elapsed().as_millis(),
                             visited: hits.len() as u64,
                             scope: format!("{scope_label} · {suffix}"),
+                            excluded_hint: excluded_hint.clone(),
                         });
                         return;
                     }
@@ -2183,6 +2211,7 @@ impl App {
                                     ms: start.elapsed().as_millis(),
                                     visited: hits.len() as u64,
                                     scope: format!("{scope_label} · 索引+变更日志"),
+                                    excluded_hint: excluded_hint.clone(),
                                 });
                                 return;
                             }
@@ -2194,6 +2223,7 @@ impl App {
                                 ms: start.elapsed().as_millis(),
                                 visited: hits.len() as u64,
                                 scope: format!("{scope_label} · 索引快照"),
+                                excluded_hint: excluded_hint.clone(),
                             });
                             return;
                         }
@@ -2279,6 +2309,7 @@ impl App {
                 ms: start.elapsed().as_millis(),
                 visited,
                 scope: scope_label,
+                excluded_hint,
             });
         });
     }
@@ -2426,7 +2457,7 @@ impl App {
                     Ok(SearchMsg::Status(s)) => {
                         self.status = s;
                     }
-                    Ok(SearchMsg::Done { ms, visited, scope }) => {
+                    Ok(SearchMsg::Done { ms, visited, scope, excluded_hint }) => {
                         if self.pending_clear {
                             self.reset_results();
                             self.pending_clear = false;
@@ -2440,7 +2471,16 @@ impl App {
                         }
                         self.total_matches = self.live_matches; // already incremental
                         self.status = if self.results.is_empty() {
-                            format!("未找到结果（{}ms，扫描 {} 项）· 范围 {}", ms, visited, scope)
+                            // 零命中可能是「有目录默认不搜」造成的：提示只在本轮 roots 与
+                            // 排除前缀确有交集时出现，拼在状态栏末尾（避免无关噪音）。
+                            let base = format!(
+                                "未找到结果（{}ms，扫描 {} 项）· 范围 {}",
+                                ms, visited, scope
+                            );
+                            match excluded_hint {
+                                Some(h) if !h.is_empty() => format!("{base} · {h}"),
+                                _ => base,
+                            }
                         } else if self.mode == SearchMode::Filename {
                             if self.result_capped {
                                 format!("找到 {}+ 个文件（已截断）({}ms) · 范围 {}", MAX_RESULTS, ms, scope)
@@ -3997,6 +4037,14 @@ impl App {
         if !self.show_settings {
             return;
         }
+        // T1.1q：打开设置面板时从 exclusion.json 读一次当前值填控件（不是每帧 IO）。
+        // 进程内真正生效的前缀仍是启动时的 OnceLock 快照：保存后要重启才生效。
+        if !self.exclusion_loaded {
+            let cfg = crate::searcher::load_exclusion_config();
+            self.exclusion_index_temp = cfg.index_temp;
+            self.exclusion_extra = cfg.extra.join("; ");
+            self.exclusion_loaded = true;
+        }
         let hotkey_label = self.hotkey_label();
         // Window::open 持有 bool 的可变借用，需用局部变量中转，避免与内部闭包冲突
         let mut settings_open = self.show_settings;
@@ -4177,6 +4225,87 @@ impl App {
 
                 ui.separator();
 
+                // T1.1q：默认不搜的目录（exclusion.json；GUI 可见、可改，重启生效）
+                ui.label(RichText::new("默认不搜的目录").strong().small());
+                // 列出当前进程实际生效的前缀（启动时快照）：改了文件要重启才会变。
+                let prefixes = crate::searcher::excluded_prefix_snapshot(false);
+                let total = prefixes.len();
+                let head: Vec<&str> = prefixes.iter().take(4).map(String::as_str).collect();
+                let list_text = if total == 0 {
+                    "当前生效：无（临时/缓存目录也会被索引）".to_string()
+                } else if total > head.len() {
+                    format!("当前生效：{} … 共 {total} 条", head.join("、"))
+                } else {
+                    format!("当前生效：{}（共 {total} 条）", head.join("、"))
+                };
+                ui.label(RichText::new(list_text).weak().small());
+                ui.checkbox(
+                    &mut self.exclusion_index_temp,
+                    "索引临时/缓存目录（重启生效）",
+                )
+                .on_hover_text(
+                    "默认不索引 <盘>/cache/{temp,tmp,.temp}；勾选后连这些目录一起索引（持续写入会更慢、更耗电）",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("额外排除路径（分号分隔）:");
+                    ui.add(
+                        TextEdit::singleline(&mut self.exclusion_extra)
+                            .desired_width(320.0)
+                            .hint_text("D:/scratch;F:/cache/tmp"),
+                    );
+                    if ui
+                        .button("保存")
+                        .on_hover_text("写入 exclusion.json；重启后生效（索引会按新清单重建）")
+                        .clicked()
+                    {
+                        // 逐条校验：**只接受绝对路径**。
+                        // 相对路径在别的进程 CWD 下含义不同（静默不生效比报错更糟），所以拒绝保存并
+                        // 明确指出是哪几条，避免用户以为「已经排除了」而实际没生效。
+                        let raw: Vec<String> = self
+                            .exclusion_extra
+                            .split(';')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let mut extra: Vec<String> = Vec::with_capacity(raw.len());
+                        let mut bad: Vec<String> = Vec::new();
+                        for item in &raw {
+                            match crate::searcher::normalize_exclusion_prefix(item) {
+                                Some(p) => extra.push(p),
+                                None => bad.push(item.clone()),
+                            }
+                        }
+                        if !bad.is_empty() {
+                            self.status = format!(
+                                "未保存：这些不是绝对路径（请写成 D:/xxx 或 /xxx）：{}",
+                                bad.join("、")
+                            );
+                        } else {
+                        let cfg = crate::searcher::ExclusionConfig {
+                            index_temp: self.exclusion_index_temp,
+                            extra,
+                        };
+                        // 无变化就不写盘：写文件会刷新 mtime，让下次启动白重建一次整盘索引。
+                        if crate::searcher::load_exclusion_config() == cfg {
+                            self.status =
+                                "排除清单没有变化（未写盘，索引不会因此重建）".to_string();
+                        } else {
+                            self.status = match crate::searcher::save_exclusion_config(&cfg) {
+                                Ok(()) => {
+                                    "已保存，重启生效（索引会按新清单重建）".to_string()
+                                }
+                                Err(e) => format!("保存排除清单失败：{e}"),
+                            };
+                        }
+                        }
+                    }
+                });
+                ui.label(RichText::new(
+                    "默认排除 <盘>/cache/{temp,tmp,.temp}：这些目录持续被写入，收进索引会拖慢建库、增加耗电。改动写入 exclusion.json，重启后生效（索引会按新清单重建，首次整机搜索可能较慢）；额外路径请填绝对路径（分号分隔）；环境变量 RUST_SEEK_EXCLUDE / RUST_SEEK_INDEX_TEMP=1 仍然优先。")
+                    .weak().small());
+
+                ui.separator();
+
                 if ui.checkbox(&mut self.prefs.dock_bottom,
                     "系统式面板（停靠屏幕底部、无边框、不进任务栏，失焦自动收起）").changed()
                 {
@@ -4336,6 +4465,10 @@ impl App {
                     });
             });
         self.show_settings = settings_open;
+        if !settings_open {
+            // 下次打开重新读文件：用户可能在外部改了 exclusion.json
+            self.exclusion_loaded = false;
+        }
     }
 }
 

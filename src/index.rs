@@ -8121,6 +8121,68 @@ fn parse_dirs(raw: &[u8], blob: &str) -> Option<Vec<DirRec>> {
     Some(dirs)
 }
 
+// ---------- T1.1q 排除清单与索引缓存的一致性 ----------
+//
+// 背景：exclusion.json 的排除前缀在进程内是启动时固定的 OnceLock 快照，索引建库按它
+// 剪枝。只凭「缓存文件存在」就复用，会让改完配置重启的进程继续用旧口径的索引：
+// 放宽排除（index_temp=true / 删掉 extra）持续少文件，收紧排除继续搜出「默认不搜」
+// 的目录——用户看到的都是「设置没生效」。
+//
+// 做法：写者每次成功发布 base 缓存后，把本进程的排除清单指纹写进缓存同目录的
+// exclusion-stamp；载入前比对当前指纹，不符就把缓存当作不存在（调用方会遍历/
+// 后台重建，重建后落新指纹）。
+// 不升缓存 MAGIC：一次配置改动只让缓存失效一次，不值得让 600MB 格式整体作废。
+
+/// 与 index-v1.bin 同目录的排除清单指纹文件。
+fn exclusion_stamp_path(cache: &Path) -> PathBuf {
+    cache.with_file_name("exclusion-stamp")
+}
+
+/// 纯逻辑：已有指纹是否仍与当前排除清单一致。
+///
+/// 没有指纹（本次改动之前建的缓存）时：只有当当前也没有 exclusion.json 才认定仍是
+/// 默认口径；有配置文件就必须按新口径重建一次（否则首次使用配置不生效）。
+fn exclusion_stamp_matches(recorded: Option<&str>, current: &str, config_exists: bool) -> bool {
+    match recorded {
+        Some(s) => s.trim() == current.trim(),
+        None => !config_exists,
+    }
+}
+
+/// 这份 base 缓存是否由「与当前进程同一份排除清单」建立；false ⇒ 必须作废重建。
+///
+/// 只对正式缓存路径生效：单测/隔离脚本用临时路径，绝不能被真实用户配置干扰。
+fn cache_matches_exclusion_config(cache: &Path) -> bool {
+    if cfg!(test) || crate::integration::test_isolated() || cache_path().as_deref() != Some(cache) {
+        return true;
+    }
+    let recorded = std::fs::read_to_string(exclusion_stamp_path(cache)).ok();
+    let current = crate::searcher::exclusion_fingerprint();
+    let config_exists = crate::searcher::exclusion_config_path().is_some_and(|p| p.exists());
+    exclusion_stamp_matches(recorded.as_deref(), &current, config_exists)
+}
+
+/// 发布成功后落指纹（失败只影响「下次启动多重建一次」，不算发布失败）。
+fn write_exclusion_stamp(cache: &Path) {
+    if cfg!(test) || crate::integration::test_isolated() || cache_path().as_deref() != Some(cache) {
+        return;
+    }
+    write_exclusion_stamp_to(cache, &crate::searcher::exclusion_fingerprint());
+}
+
+/// 原子写指纹（临时文件 + rename）：单测用临时路径直接覆盖这条 IO 逻辑。
+fn write_exclusion_stamp_to(cache: &Path, fingerprint: &str) {
+    let stamp = exclusion_stamp_path(cache);
+    let tmp = stamp.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, fingerprint).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &stamp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn load_cache() -> Option<Index> {
     load_cache_from(&cache_path()?)
 }
@@ -8144,6 +8206,13 @@ fn load_cache_from_mode(path: &Path) -> Option<(Index, &'static str)> {
     let meta = std::fs::metadata(path).ok()?;
     let len = meta.len();
     if len < HDR as u64 + MAGIC.len() as u64 || len > 4_000_000_000 {
+        return None;
+    }
+    // T1.1q：排除清单指纹不符 ⇒ 这是旧口径建立的缓存，当作不存在（调用方重建）。
+    if !cache_matches_exclusion_config(path) {
+        if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+            eprintln!("[debug] cache: 排除清单指纹不符，缓存作废 path={}", path.display());
+        }
         return None;
     }
     let stamp = file_stamp(&meta);
@@ -8754,6 +8823,8 @@ fn publish_to(path: &Path) -> bool {
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
+    // T1.1q：缓存已换代 ⇒ 记录本次发布用的排除清单指纹（排除范围变了，下次启动作废旧缓存）。
+    write_exclusion_stamp(path);
     // 单调推进：即使有更旧的写迟到，也不能把「已保存代数」拉回去
     SAVED_GEN.fetch_max(snapshot_gen, Ordering::SeqCst);
     STATS_PUBLISH_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -10615,6 +10686,41 @@ mod tests {
     //!   2) `prefix_bounds` 给出的区间 == 线性筛出的子树（不漏不多）
     //! 以后改存储格式（目录/名字分离、mmap）时，这些用例必须原样通过。
     use super::*;
+
+    /// T1.1q：排除清单指纹与缓存一致性判定（老缓存没有指纹时的兼容规则）。
+    #[test]
+    fn exclusion_stamp_matches_rules() {
+        let cur = crate::searcher::compose_fingerprint(false, &[], &[]);
+        assert!(exclusion_stamp_matches(Some(&cur), &cur, false));
+        assert!(
+            exclusion_stamp_matches(Some(&cur), &cur, true),
+            "有配置但指纹一致 ⇒ 缓存仍可信"
+        );
+        assert!(!exclusion_stamp_matches(Some("old"), &cur, false), "指纹不符必须作废");
+        assert!(
+            exclusion_stamp_matches(None, &cur, false),
+            "老缓存 + 没有配置文件 ⇒ 仍是默认口径，不必白重建"
+        );
+        assert!(
+            !exclusion_stamp_matches(None, &cur, true),
+            "老缓存 + 有配置文件 ⇒ 必须按新口径重建一次"
+        );
+
+        // 指纹落盘：写进临时目录（不碰正式缓存路径），读回必须一致且无 .tmp 残留
+        let dir = std::env::temp_dir().join(format!("rust-seek-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("index-v1.bin");
+        write_exclusion_stamp_to(&cache, &cur);
+        let back = std::fs::read_to_string(dir.join("exclusion-stamp")).expect("指纹必须写出来");
+        assert_eq!(back, cur, "指纹必须可原样读回");
+        let tmp_left = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!tmp_left, "临时文件必须 rename 掉，不留 .tmp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 实机探针（默认忽略）：水位必须能从缓存文件里读出来，且能直接续增量。
     /// 这是「索引内容与水位的原子性」的验证点——不再有独立的 usn-state.json。

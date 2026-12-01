@@ -40,13 +40,14 @@ pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP �
   --machine           搜索所有本地盘
   --exts rs,toml      只保留这些扩展名
   --max N             最多返回 N 条（默认 100，上限 2000）
-  --budget MS         墙钟预算毫秒（默认 10000，0 = 不限）
+  --budget MS         墙钟预算毫秒（默认 10000；--include-excluded 时默认 30000，0 = 不限）
   --fresh             跳过索引，直接遍历（永远最新，整盘约 20-40s）
   --use-index         子目录查询也走索引
   --hidden            包含隐藏项
   --no-prune          不剪系统目录（Windows/Program Files…）
   --include-excluded  连默认跳过的临时/缓存目录一起搜
-                      （<盘>/cache/{temp,tmp,.temp} 与系统临时目录；较慢）
+                      （默认只有 <盘>/cache/{temp,tmp,.temp}；可另在设置里加排除。
+                      会强制裸遍历、较慢，所以 --budget 默认值在该选项下从 10000 提到 30000）
   --json              输出完整 JSON（含索引可信度字段）
   --count             只输出命中数
 
@@ -297,6 +298,23 @@ fn emit(payload: &str, format: Format) -> i32 {
     }
 }
 
+/// 默认墙钟预算（毫秒）。
+const DEFAULT_BUDGET_MS: u128 = 10_000;
+
+/// --include-excluded 时的默认墙钟预算：它强制走裸遍历（索引里没有这些目录，
+/// 无法用索引快路径），整盘 10s 必然 timed_out，所以默认放宽到 30s。
+/// 用户显式给了 --budget 时一律以用户为准（含 0 = 不限）。
+const INCLUDE_EXCLUDED_BUDGET_MS: u128 = 30_000;
+
+/// 纯函数：默认预算 = 基础值，include_excluded 时提高；显式给值则原样采用。
+fn effective_budget_ms(include_excluded: bool, explicit: Option<u128>) -> u128 {
+    explicit.unwrap_or(if include_excluded {
+        INCLUDE_EXCLUDED_BUDGET_MS
+    } else {
+        DEFAULT_BUDGET_MS
+    })
+}
+
 fn parse_args(args: &[String]) -> Option<Cli> {
     let mut cli = Cli {
         mode: Mode::Help,
@@ -308,7 +326,7 @@ fn parse_args(args: &[String]) -> Option<Cli> {
         machine: false,
         exts: Vec::new(),
         max: 100,
-        budget_ms: 10_000,
+        budget_ms: DEFAULT_BUDGET_MS,
         fresh: false,
         use_index: false,
         include_hidden: false,
@@ -320,6 +338,8 @@ fn parse_args(args: &[String]) -> Option<Cli> {
         install_exe: None,
     };
     let mut i = 0usize;
+    // 只有用户显式 --budget 才覆盖「按选项抬高默认值」的规则（与参数顺序无关）。
+    let mut explicit_budget: Option<u128> = None;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
@@ -371,7 +391,9 @@ fn parse_args(args: &[String]) -> Option<Cli> {
             }
             "--budget" => {
                 i += 1;
-                cli.budget_ms = args.get(i)?.parse().ok()?;
+                let ms: u128 = args.get(i)?.parse().ok()?;
+                explicit_budget = Some(ms);
+                cli.budget_ms = ms;
             }
             other if other.starts_with('-') => {
                 eprintln!("未知选项: {other}");
@@ -394,6 +416,8 @@ fn parse_args(args: &[String]) -> Option<Cli> {
     if matches!(cli.mode, Mode::Search | Mode::Grep) && cli.pattern.is_empty() {
         return None;
     }
+    // 所有选项解析完再定预算：与 --budget / --include-excluded 的先后顺序无关。
+    cli.budget_ms = effective_budget_ms(cli.include_excluded, explicit_budget);
     Some(cli)
 }
 
@@ -797,5 +821,33 @@ mod tests {
         assert_eq!(search_args_json(&on, &roots)["include_excluded"], json!(true));
         let off = parse_args(&argv(&["--search", "x"])).expect("参数应可解析");
         assert_eq!(search_args_json(&off, &roots)["include_excluded"], json!(false));
+    }
+
+    /// include_excluded 强制裸遍历：默认预算必须 10s → 30s；显式 --budget 一律以用户为准。
+    #[test]
+    fn include_excluded_raises_default_budget_only_when_not_explicit() {
+        assert_eq!(effective_budget_ms(false, None), 10_000);
+        assert_eq!(effective_budget_ms(true, None), 30_000);
+        assert_eq!(effective_budget_ms(true, Some(0)), 0, "0 = 不限，也以用户为准");
+
+        let dflt = parse_args(&argv(&["--search", "x"])).expect("参数应可解析");
+        assert_eq!(dflt.budget_ms, 10_000);
+
+        let inc =
+            parse_args(&argv(&["--search", "x", "--include-excluded"])).expect("参数应可解析");
+        assert_eq!(inc.budget_ms, 30_000, "include_excluded 必须抬高默认预算");
+
+        let explicit =
+            parse_args(&argv(&["--search", "x", "--include-excluded", "--budget", "5000"]))
+                .expect("参数应可解析");
+        assert_eq!(explicit.budget_ms, 5_000, "显式 --budget 必须优先");
+
+        // 参数顺序不影响结果（--budget 先写也不能被默认值覆盖）
+        let reversed =
+            parse_args(&argv(&["--search", "x", "--budget", "5000", "--include-excluded"]))
+                .expect("参数应可解析");
+        assert_eq!(reversed.budget_ms, 5_000);
+
+        assert!(USAGE.contains("30000"), "--help 要写明 include-excluded 的默认预算");
     }
 }

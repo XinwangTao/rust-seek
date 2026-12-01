@@ -116,7 +116,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 
 - **刷新路径**：墙钟预算（前台 300 ms / 后台 80 ms，连续打断指数放大）+ 单目录进展保证，杜绝「每轮被打断零进展」空转；全盘巡默认 30 分钟一次、分片（20k 目录/片、2 线程、片间 500 ms 让路）、启动后 120 s 宽限期内不巡。
 - **事件摄取**：批量入队（一次加锁/唤醒）、排除目录在入口直接丢弃、脏队列长度改无锁镜像。
-- **覆盖率口径**：默认不索引 `<盘>/cache/{temp,tmp,.temp}`（`RUST_SEEK_INDEX_TEMP=1` 可恢复），可用 `RUST_SEEK_EXCLUDE=<分号分隔路径>` 追加自定义排除。这是「覆盖完整度 vs 功耗」的显式取舍，见 `docs/optimization/FINAL-ACCEPTANCE.md` §30/§36。
+- **覆盖率口径**：默认不索引 `<盘>/cache/{temp,tmp,.temp}`（`RUST_SEEK_INDEX_TEMP=1` 可恢复），可用 `RUST_SEEK_EXCLUDE=<分号分隔路径>` 追加自定义排除（后续已改为 GUI 设置里也能改、落到 `exclusion.json`，见「默认排除口径与逃生口」）。这是「覆盖完整度 vs 功耗」的显式取舍，见 `docs/optimization/FINAL-ACCEPTANCE.md` §30/§36。
 - **可观测性**：`--stats` / MCP `index_stats` 新增 `pending_dirty`、`refresh_rounds`、`drain_rounds`、`last_window_ms`、`keeper_wakes`、`slot_busy`、`refresh_skipped`、`rate_limited`、`churn_cooling`、`sweeps_deferred`、`query_lock_us`、`query_lock_max_us`。
 - **QoS**：采样与维护节奏解耦（1 s 采样），高负载降档 / 恢复升档进入秒级。
 
@@ -173,7 +173,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 ### Interface
 - **Folder picker** — click 📁 to browse for a directory, or type the path directly
 - **Press Enter to search** — no need to reach for the mouse
-- **Status bar** — shows total matches, files searched, and time elapsed
+- **Status bar** — shows total matches, files searched, and time elapsed；零命中且可能有目录被默认排除时，多一句提示告诉你怎么放开
 - **Resizable window** — drag to any size that fits your workflow
 
 ### 默认排除口径与逃生口
@@ -181,12 +181,17 @@ Most search tools are either too slow, too complex, or require a runtime environ
 为控制功耗，**临时/缓存子树默认既不建索引、也不参与搜索**（GUI / CLI / MCP 同一份口径）：
 
 - 默认排除 `<盘>/cache/temp`、`<盘>/cache/tmp`、`<盘>/cache/.temp`（例如 `F:/cache/temp`；remotion / puppeteer 这类工具会在这里高频重写，索引它们会让写者 CPU 长期 3–14%）
-- **全局恢复**：设环境变量 `RUST_SEEK_INDEX_TEMP=1` 后重启 GUI（恢复索引临时/缓存目录）
-- **追加排除**：`RUST_SEEK_EXCLUDE=D:\scratch;E:\build-cache`（分号分隔，绝对路径）
+- **GUI 里可见可改**：设置（面板右下角 **⚙**）→「默认不搜的目录」：一行只读「当前生效：…（共 N 条）」+ 两个控件：
+  - `索引临时/缓存目录（重启生效）` 复选框——勾上 = 恢复索引临时/缓存目录（与 `RUST_SEEK_INDEX_TEMP=1` 等价）；
+  - `额外排除路径（分号分隔）` 输入框——如 `D:\scratch;E:\build-cache`，**必须绝对路径**（相对路径不会被解析、也不会命中，GUI 不拦截，只按绝对路径做前缀匹配）；
+  - 点「保存」写入 `%LOCALAPPDATA%\rust-seek\exclusion.json`（`RUST_SEEK_STATE_DIR` 可整体改状态目录），文件内容为 `{"index_temp": false, "extra": ["D:/scratch"]}`，也可直接手改；**重启 GUI 才生效**——改配置后首次启动会按新口径重建索引，期间搜索走遍历、较慢
+- **优先级（高 → 低）：环境变量 > `exclusion.json` > 内置默认**（环境变量能强制恢复/追加，不会被文件里更弱的设置压掉）：
+  - `RUST_SEEK_INDEX_TEMP=1` —— 恢复索引临时/缓存目录（同勾选复选框；文件里 `index_temp` 仍是 false 也照样生效）；
+  - `RUST_SEEK_EXCLUDE=D:\scratch;E:\build-cache` —— 额外排除清单（分号分隔，绝对路径），与 GUI 里填的额外排除**取并集**，不是替换。
 - **单次查询放开**：CLI 加 `--include-excluded`，MCP 传 `include_excluded: true`（只影响本次查询，不改全局配置）
 - 排除清单只有一份（`searcher.rs` 的 `excluded_prefixes`）：索引与遍历都按它剪枝，单次查询开关也只对这一份清单生效
 
-> 零命中且本次 `roots` 与排除前缀有交集时，JSON 会带一条加性字段 `excluded_hint`（`schema_version` 仍为 3），CLI 纯文本模式则在 stderr 打一行提示；命中或有结果时不会出现。`--no-prune` 只关「系统大头目录」剪枝，**不会**顺带放开临时/缓存排除（那是 `--include-excluded` 的职责）。
+> **零命中提示**（同一判断的三种形态）：① GUI 状态栏在「未找到结果…」后追加一句「有 N 个目录默认不搜，可在设置里调整」；② CLI 纯文本模式在 stderr 打一行「提示: N 个目录默认不搜（…）」；③ MCP / `--json` 结果带一条加性字段 `excluded_hint`（`schema_version` 仍为 3）。只在「零命中且本次 `roots` 与排除前缀有交集」时出现，命中或有结果时不会出现。`--no-prune` 只关「系统大头目录」剪枝，**不会**顺带放开临时/缓存排除（那是 `--include-excluded` 的职责）。
 
 ---
 
@@ -207,7 +212,7 @@ Rust Seek 把系统底栏（任务栏）的搜索接管过来，以「系统式�
 > 说明：Windows 不允许第三方替换任务栏搜索框本身的 UI（SearchHost 为闭源组件，无搜索提供程序接口），
 > 热键接管 + 原生框隐藏 + 无边框面板是系统层面的极限做法，最终体验与系统搜索一致。
 
-设置入口：面板右下角 **⚙**。隐藏搜索框需重启资源管理器（设置里有按钮）生效。
+设置入口：面板右下角 **⚙**。隐藏搜索框需重启资源管理器（设置里有按钮）生效；排除清单也在设置里改，重启后生效。
 
 ---
 
@@ -266,7 +271,8 @@ claude mcp add rust-seek -- "F:\path\to\rust-seek.exe" --mcp
 `roots` 省略时搜索 MCP server 的工作目录（客户端通常把它设成当前项目），
 传 `["C:/","D:/",…]` 才是整盘；`pattern` 默认按正则解释，`regex: false` 走纯文本子串。
 默认排除 `<盘>/cache/{temp,tmp,.temp}`；单次查询要放开传 `include_excluded: true`
-（对应 CLI 的 `--include-excluded`），全局口径见[默认排除口径与逃生口](#-默认排除口径与逃生口)。
+（对应 CLI 的 `--include-excluded`）。全局开关在 GUI 设置里改（落 `exclusion.json`，重启生效），
+优先级与细节见[默认排除口径与逃生口](#-默认排除口径与逃生口)。
 
 `pattern` 的处理跟 GUI 完全一致：先去掉 BOM / 零宽字符 / 首尾空白；
 含 `/` 或 `\` 时**按完整路径匹配**（否则只比文件名）。
@@ -487,7 +493,7 @@ seek --machine --search "*.mp4" --syntax --json
   `index_stale` / `index_complete` 等可信度字段完全一致。
 - **默认只搜当前目录**：`--search` / `--grep` 不传 `--roots` 和 `--machine` 时，搜索根就是进程的工作目录；要整机加 `--machine`，要指定范围加 `--roots F:/projects,D:/work`。
 - 默认按**正则**解释 pattern；`*.mp4`、`报告?.docx` 这类通配符要加 `--syntax`（Everything 语法）或 `--literal`，否则会报 `invalid regex`（错误提示里的 `regex:false` 是 MCP 参数名，CLI 对应 `--literal`）。
-- 默认排除口径见[默认排除口径与逃生口](#-默认排除口径与逃生口)；单次查询要搜被排除的目录，加 `--include-excluded`。
+- 默认排除口径见[默认排除口径与逃生口](#-默认排除口径与逃生口)；单次查询要搜被排除的目录，加 `--include-excluded`。该开关**强制走遍历**（索引里没有这些目录），比索引慢，所以没显式传 `--budget` 时默认预算自动从 10 s 放宽到 **30 s**；需要更久再加 `--budget <毫秒>`。
 - 退出码：**0 = 有结果 / 成功，1 = 无结果，2 = 用法或搜索错误**。注意 **`--install-mcp` 在没有可用客户端配置时同样返回 2**（表示「没有可写目标」，不是搜索失败），脚本不要把 2 一律当成执行出错。
 - 默认输出一行一个路径（可管道）；`--json` 输出完整 payload；`--count` 只输出数量。
 - CLI 进程**只读**（`RUST_SEEK_READONLY`）：绝不会变成索引写者、不会在退出时留下
