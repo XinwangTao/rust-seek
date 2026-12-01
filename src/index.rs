@@ -727,6 +727,34 @@ fn fg_round_budget_us() -> u64 {
         .unwrap_or(FG_ROUND_BUDGET_US_DEFAULT)
 }
 
+/// 后台一轮刷新的墙钟预算（微秒，默认 150 ms）。
+///
+/// 后台轮同样会**持索引锁**，所以它也是查询延迟的直接来源：现场实测（2026-12-01 15:2x）
+/// 积压 5,222 + 消化模式连轮时，单轮 1.2 s 持有索引锁 ⇒ 热查询 P95 从 22 ms 掉到
+/// 40–56 ms。查询延迟优先于消化速度：后台轮也按时间封顶，靠「多轮」而不是「长轮」消化。
+const BG_ROUND_BUDGET_US_DEFAULT: u64 = 150_000;
+
+fn bg_round_budget_us() -> u64 {
+    std::env::var("RUST_SEEK_BG_BUDGET_US")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(BG_ROUND_BUDGET_US_DEFAULT)
+}
+
+/// 连续被预算打断的轮数（0..=3）：预算按 2^streak 放大，保证「单个巨大目录」迟早做完，
+/// 不会因为每轮都被 150 ms 打断而永远索引不到（否则就是活锁）。
+static ROUND_ABORT_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn round_budget_us(background: bool) -> u64 {
+    let base = if background {
+        bg_round_budget_us()
+    } else {
+        fg_round_budget_us()
+    };
+    base.saturating_mul(1u64 << ROUND_ABORT_STREAK.load(Ordering::Relaxed).min(3))
+}
+
 fn drain_window_ms() -> u64 {
     std::env::var("RUST_SEEK_DRAIN_WINDOW_MS")
         .ok()
@@ -2727,10 +2755,7 @@ fn has_pending_changes() -> bool {
 /// 还没应用的脏目录数（T1.1j：维护循环用它决定「快速连轮消化」还是「常规 30 s 节奏」）。
 /// 拿不到锁时返回 0（宁可少消化一轮，也不让读路径被维护阻塞）。
 pub fn pending_backlog() -> usize {
-    DIRTY
-        .try_lock()
-        .map(|g| g.as_ref().map_or(0, |q| q.dirs.len()))
-        .unwrap_or(0)
+    DIRTY_LEN.load(Ordering::Relaxed)
 }
 
 /// 当前是否处于「需要一次全盘巡」的状态（T1.1j：前台据此把它交给后台线程）。
@@ -3446,11 +3471,22 @@ const DIRTY_NAMES_TOTAL_MAX: usize = 100_000;
 
 static DIRTY: Mutex<Option<DirtyQueues>> = Mutex::new(None);
 
+/// T1.1k：脏队列长度的无锁镜像（由 dirty_with 在锁内更新）。
+/// 读侧（维护循环 / stats）绝不能去抢 DIRTY 锁，否则 churn 时读不到、被误判成「没积压」。
+static DIRTY_LEN: AtomicUsize = AtomicUsize::new(0);
+
 /// 在单一锁内操作三条脏队列，避免 `dirs` / `names` / `full` 分成三把锁时出现
 /// 「名字已入队、目录还没入队」这类半截状态（那会让定点路径漏掉整目录原因）。
 fn dirty_with<T>(f: impl FnOnce(&mut DirtyQueues) -> T) -> T {
     let mut g = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(DirtyQueues::default))
+    let q = g.get_or_insert_with(DirtyQueues::default);
+    let out = f(q);
+    // T1.1k：把队列长度镜像到原子量。维护循环/统计只看这个值 ——
+    // 以前用 DIRTY.try_lock() 读，churn 猛时 watcher 一直在锁里，
+    // try_lock 频繁失败被当成「没积压」⇒ 消化连轮永远不启动（现场 pending 涨到 1.2 万
+    // 而 keeper 仍按 30 s 一轮跑）。
+    DIRTY_LEN.store(q.dirs.len(), Ordering::Relaxed);
+    out
 }
 
 /// 事件名能否安全地拼回路径：不能无损往返的一律回退整目录（否则会拼出错误路径，
@@ -6018,14 +6054,12 @@ fn refresh_in_place_impl(
         }
     }
 
-    // T1.1k：前台墙钟预算（后台 None = 必须做完）。见 fg_round_budget_us 的注释。
-    let fg_deadline = if background {
-        None
-    } else {
-        Some(Instant::now() + Duration::from_micros(fg_round_budget_us()))
-    };
-    let fg_aborted = AtomicBool::new(false);
-    let fg_ticks = std::sync::atomic::AtomicUsize::new(0);
+    // T1.1k：墙钟预算（前台 300 ms / 后台 150 ms，连续被打断时指数放大）。
+    // 见 fg_round_budget_us / bg_round_budget_us 的注释：预算的意义是**不许长持索引锁**。
+    let budget_us = round_budget_us(background);
+    let budget_deadline = Some(Instant::now() + Duration::from_micros(budget_us));
+    let budget_aborted = AtomicBool::new(false);
+    let budget_ticks = std::sync::atomic::AtomicUsize::new(0);
     let t_walk = Instant::now();
     {
         let dir_blob_snapshot = index.dir_blob();
@@ -6041,10 +6075,11 @@ fn refresh_in_place_impl(
             |path, info| {
                 // T1.1k：前台墙钟预算 —— 每 256 次回调看一次表，超时就置 cancel 让遍历收尾
                 // （fastwalk 在每个目录边界检查 cancel）。整轮结果会被作废，绝不半套应用。
-                if let Some(deadline) = fg_deadline {
-                    if fg_ticks.fetch_add(1, Ordering::Relaxed) % 256 == 0 && Instant::now() > deadline
+                if let Some(deadline) = budget_deadline {
+                    if budget_ticks.fetch_add(1, Ordering::Relaxed) % 256 == 0
+                        && Instant::now() > deadline
                     {
-                        fg_aborted.store(true, Ordering::Relaxed);
+                        budget_aborted.store(true, Ordering::Relaxed);
                         cancel.store(true, Ordering::Relaxed);
                     }
                 }
@@ -6109,7 +6144,13 @@ fn refresh_in_place_impl(
     }
 
     let walk_us = t_walk.elapsed().as_micros();
-    if fg_aborted.load(Ordering::Relaxed) {
+    if !budget_aborted.load(Ordering::Relaxed) {
+        // 没被打断：说明预算够用，把「连续打断」计数清零
+        ROUND_ABORT_STREAK.store(0, Ordering::Relaxed);
+    }
+    if budget_aborted.load(Ordering::Relaxed) {
+        // 预算耗尽：整轮作废（下一轮预算按 2^streak 放大，保证巨大目录迟早做完）
+        ROUND_ABORT_STREAK.fetch_add(1, Ordering::Relaxed);
         // 前台预算耗尽：**整轮作废**（绝不把半个子树的枚举结果当成「其余都删了」）。
         // 本轮脏目录原样回队列（journal 里也有一份，崩溃不丢），旧索引继续服务；
         // 后台维护轮没有预算，会把这批真正做完。
@@ -6122,10 +6163,12 @@ fn refresh_in_place_impl(
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
             eprintln!(
-                "[debug] foreground refresh aborted by budget: dirty={} walked_us={} budget_us={}",
+                "[debug] refresh aborted by budget: background={} dirty={} walked_us={} budget_us={} streak={}",
+                background,
                 dirty.len(),
                 walk_us,
-                fg_round_budget_us()
+                budget_us,
+                ROUND_ABORT_STREAK.load(Ordering::Relaxed)
             );
         }
         return false;

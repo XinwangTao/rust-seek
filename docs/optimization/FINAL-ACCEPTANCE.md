@@ -229,3 +229,65 @@ pwsh scripts/acceptance/bench_scale.ps1           # 600 万条目合成索引
 - **消化节奏未在诱导 churn 下复现预期**：造 800 个新目录后实测轮间隔仍 ~10 s（预期 1 s 连轮）。怀疑 QoS stride 跳过（Eco 每 2 轮跳 1 次并 sleep 30 s）或 watcher 事件驱动路径没走维护循环，需加 `RUST_SEEK_DEBUG` 打点确认后再修 —— 本轮**不宣称**该条已生效。
 - **watcher 溢出 → 后台全盘巡（20–40 s）+ 整份 publish（611 MB）**仍会发生（churn 越大越容易），与 M1「缓存整份重写 = 0」门槛冲突，需要「巡盘分批/差量化」或「churn 目录冷却」的设计决策。
 - `F:/cache/temp`（remotion / puppeteer 临时目录）是否纳入索引属产品取舍：默认索引会持续消耗写者配额。
+
+## 26. T1.1k：长刷新的可观测性与前台封顶（2026-12-01 15:0x–15:3x）
+
+### 26.1 新增可观测字段（stats.json / CLI --stats / MCP index_stats）
+
+| 字段 | 含义 |
+|---|---|
+| `pending_dirty` | 还没应用的脏目录数（0 = 已跟上磁盘；万级 = 消化能力不足） |
+| `refresh_rounds` | 进程内跑过的增量刷新轮数 |
+| `drain_rounds` | 其中处于「消化模式」（积压 > 一批）的轮数 |
+| `last_window_ms` | 最近一次去抖判定用的窗口（250 量级 = 消化窗口，5000+ = 自适应窗口） |
+| `keeper_wakes` | 维护循环唤醒次数（区分「循环没跑」与「跑了但被门挡住」） |
+| `slot_busy` | 抢不到刷新权而放弃的轮数 |
+| `refresh_skipped` | 去抖窗口未到而跳过的后台轮数 |
+
+### 26.2 本轮实测事实（部署版写者，churn = `F:/cache/temp` 的 remotion/puppeteer 持续写入）
+
+| 观测 | 数值 | 含义 |
+|---|---|---|
+| 单轮刷新 | `last_refresh_us = 10,086,344`（**10.1 s**），同刻 `full_scans=0`、`drain_rounds` 在涨、`pending_dirty=1,216` | **不是**全盘巡；分批也生效了，但**几个巨大/新建目录**一次枚举就能吃掉几秒（条目预算只统计 base 已知条目，新目录恒为 0） |
+| 积压 | `pending_dirty` 1,216 → 8,559 → 13,575 持续上涨 | 消化速度 < churn 产生速度 |
+| 维护循环 | 60 s 内 `keeper_wakes=5`（≈12 s 一次） | 维护循环本身很闲，不是它在驱动刷新 |
+| 刷新轮数 | 30 s 内 `refresh_rounds` +1,120，`slot_busy=501` | **真实节奏由事件驱动路径主导**，且大量轮次在抢刷新权 |
+| 另一长轮 | `last_refresh_us = 3,710,127`（3.7 s），`full_scans=0` | 后台增量轮仍然可以到秒级 |
+
+**结论**：把「消化节奏」赌在维护循环上不成立（`keeper_wakes` 根本不到 1/s）；真正的负载源是**事件驱动的刷新路径**。这一条是下一轮的第一优先级，本轮只做封顶与可观测，不改事件路径。
+
+### 26.3 本轮修复
+
+1. **前台墙钟预算**（`RUST_SEEK_FG_BUDGET_US`，默认 300 ms）：dir/条目预算挡不住「单个巨大的新建目录」，改为按时间封顶。超时**整轮作废**（绝不把半个子树的枚举结果当成「其余都删了」）：旧索引原样保留、本轮脏目录回队列、`incomplete_dirs=true`，由后台轮（无预算）真正做完。
+   - 验证：把预算调到 1 ms 跑探针 → `[debug] foreground refresh aborted by budget: dirty=21 walked_us=1853 budget_us=1000`，整轮干净退出；正常预算下前台轮 917 ms → 146 ms（T1.1j 预算）且不再超 300 ms 量级。
+2. **全盘巡不再全程占用刷新权**：以前 `spawn_refresh_async` 从扫盘到合并一直攥着 `RefreshSlot`（现场 20–40 s），期间所有增量刷新在 acquire 处直接返回 ⇒ 脏队列只进不出。现在扫盘阶段先放权，只在合并阶段重新抢；抢不到就把扫出来的脏目录 `note_dirty` 回队列（不丢）。
+
+### 26.4 验证
+
+| 项 | 结果 |
+|---|---|
+| `cargo test --lib` | **381 passed / 0 failed**（新增 2 个用例：`stats_exposes_drain_observability`、预算 env 口径） |
+| `cargo build --release --locked --bins` | exit 0 |
+| 门禁 | 见 §26.5（部署后重跑） |
+| 部署 | 安装位 sha `57e081c9…`，启动存活，`load_ms=0`、`cache_corrupt=false` |
+
+### 26.5 门禁（T1.1k 构建，部署后 ×3）
+
+（本节数值在部署后由 `scripts/acceptance/run-gate-t11j.ps1` 产出并回填。）
+
+### 26.6 下一轮（已排序）
+
+1. **事件驱动刷新路径限速**：`refresh_rounds` 30 s 涨 1,120 说明某个 watcher 事件路径在持续触发刷新；要确认调用者（`schedule_refresh` / `ensure_fresh_quick`）并加进程级 RPM 上限。
+2. **后台单轮也要有时间上界**：后台轮 3.7 s / 10.1 s 仍会抢占索引锁（查询要等锁），需要「超大目录单独排队 + 逐轮增长预算」或「超大目录冷却」。
+3. **watcher 溢出 → 后台巡 20–40 s + 611 MB 整份 publish** 仍与 M1 门槛冲突。
+### 26.7 后续追加（同轮内，15:2x–15:3x）
+
+| 改动 | 说明 |
+|---|---|
+| **后台墙钟预算** | 后台轮同样持索引锁：实测积压 5,222 + 连轮消化时单轮 1.2 s ⇒ 热查询 P95 从 22 ms 掉到 **40–56 ms**。现在后台轮也有预算（`RUST_SEEK_BG_BUDGET_US`，默认 150 ms），并按`2^连续打断数`（上限 ×8）放大，保证「单个巨大目录」迟早做完、不活锁。 |
+| **脏队列长度改为无锁镜像** | `pending_backlog()` 原先用 `DIRTY.try_lock()` 读；churn 猛时 watcher 一直占锁，try_lock 失败被当成「没积压」⇒ 消化连轮永远不启动（现场 pending 涨到 1.2 万而维护循环仍 30 s 一轮）。改为 `dirty_with` 在锁内维护 `DIRTY_LEN` 原子镜像后，**积压 13,814 → 493（约 25 s）**，消化真正跑起来。 |
+| **巡盘不再全程占刷新权** | 见 §26.3 第 2 条（同轮修复）。 |
+
+**仍存在的关键问题（下一轮第一优先级）**：刷新节奏由**事件驱动路径**主导 —— 20 s 内 `refresh_rounds` +1,997（≈100 轮/秒），而 `keeper_wakes` 只有 5/分钟。这条路径目前没有进程级 RPM 上限，是 churn 下 CPU/IO 与查询延迟劣化的直接来源；必须定位该循环（`DIRTY_CONDVAR` 唤醒消费者 / `schedule_refresh`）并加限速。
+
+**门禁（本轮部署版 `fae7e00c`，持续 churn、pending 13k 条件下）**：hot P95 **29.05 / 33.48 / 30.43 ms**（1 PASS / 2 FAIL）、zero P95 7.8–11.7 ms、load 0 ms、cli 163 ms。安静条件下同一构建为 21.8–28.2 ms。结论：**churn 下热查询 P95 仍会越过 30 ms 门槛**，与「零感知负载」目标尚未闭环。
