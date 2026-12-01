@@ -4416,6 +4416,8 @@ fn note_dirty_batch(items: Vec<(String, Option<String>)>) {
 ///
 /// `note_dirty` 与它的先后顺序不影响结果：full 单调优先（一旦整目录重枚举，
 /// 后来再多的名字也不会把口径降级）。
+/// 单事件版本（T1.1v 起监听走批量口；这里保留给「非监听」的一次性调用场景与单测）。
+#[cfg_attr(not(test), allow(dead_code))]
 fn note_dirty_named(dir: &str, name: &str) {
     let dir = normalize_dir_key(dir);
     // T1.1r：同 note_dirty —— 排除目录的事件在入口丢弃。
@@ -6122,7 +6124,7 @@ fn refresh_in_place_impl(
     // hint=Some 时是「监听推过来的脏目录」，不需要全量 stat 巡。
     // 落在剪枝路径里的（node_modules/target/回收站…）直接丢掉：索引本来就不收这些，
     // 把它们当根会把目录表污染成「遍历和索引结果集不一致」。
-    let (mut dirty, stat_failed) = match hint {
+    let (dirty, stat_failed) = match hint {
         Some(mut dirs) => {
             // T1.1i：**先截断再归一**。归一（逐目录属性/目录表查找）与枚举都是 20k 脏目录
             // 时的主要成本；旧实现把整个 catch-up 塞进一轮，归一 + 枚举一起就是 8.7–27 s。

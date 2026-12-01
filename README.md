@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-6.0.1-brightgreen)
+![Version](https://img.shields.io/badge/version-6.1.0-brightgreen)
 
 ---
 
@@ -72,6 +72,32 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - 两处墙钟硬断言导致的测试偶发失败（并发测试会写全局统计、并行构建会拖长墙钟）。
 
 无兼容性变更：v8 缓存格式与 6.0.0 完全一致，可原地升级。
+
+### v6.1.0（2026-12-01，21 轮自迭代累积）
+
+以「零感知负载 + 稳定低延迟」为目标的一轮系统性加固。**兼容性：v8 缓存格式不变，可原地升级（无需重建索引）。**
+
+| 指标 | v6.0.1 | **v6.1.0** |
+|---|---:|---:|
+| 热查询 P95（真实写入环境） | 26–31 ms | **16–27 ms（门禁 4/4 PASS ×3）** |
+| 零命中 P95 | 6–12 ms | **6–21 ms** |
+| 热查询 P95（600 万条目） | 14.85 ms | **10.01 ms** |
+| 零命中 P95（600 万条目） | 17.55 ms | **11.85 ms** |
+| 索引条目 / 缓存 | 3.77M / 617 MB | **2.53M / 389 MB（−33% / −37%）** |
+| 写者空闲 CPU | 2.6–6%（随 churn 大幅摆动） | **2.06–2.9%（安静）**，随外部写入量上升 |
+| 单轮刷新 | 12–800 ms（偶发） | **~50 ms**（预算封顶） |
+| 全盘巡 | 7.6–25 s 打满盘（巡盘期 q_max 478 ms） | **30 分钟一次 + 分片低线程（q_max 54 ms）** |
+| QoS 降档 / 升档 | 18.8 s / >20 s | **3.1 s / 6.6 s** |
+
+**主要改动**
+
+- **刷新路径**：墙钟预算（前台 300 ms / 后台 80 ms，连续打断指数放大）+ 单目录进展保证，杜绝「每轮被打断零进展」空转；全盘巡默认 30 分钟一次、分片（20k 目录/片、2 线程、片间 500 ms 让路）、启动后 120 s 宽限期内不巡。
+- **事件摄取**：批量入队（一次加锁/唤醒）、排除目录在入口直接丢弃、脏队列长度改无锁镜像。
+- **覆盖率口径**：默认不索引 `<盘>/cache/{temp,tmp,.temp}`（`RUST_SEEK_INDEX_TEMP=1` 可恢复），可用 `RUST_SEEK_EXCLUDE=<分号分隔路径>` 追加自定义排除。这是「覆盖完整度 vs 功耗」的显式取舍，见 `docs/optimization/FINAL-ACCEPTANCE.md` §30/§36。
+- **可观测性**：`--stats` / MCP `index_stats` 新增 `pending_dirty`、`refresh_rounds`、`drain_rounds`、`last_window_ms`、`keeper_wakes`、`slot_busy`、`refresh_skipped`、`rate_limited`、`churn_cooling`、`sweeps_deferred`、`query_lock_us`、`query_lock_max_us`。
+- **QoS**：采样与维护节奏解耦（1 s 采样），高负载降档 / 恢复升档进入秒级。
+
+**已知取舍**：写者 CPU 与外部真实写入量成正比（索引实时性的固有成本）；临时/缓存子树默认不可搜。
 
 ---
 
