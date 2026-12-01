@@ -6312,6 +6312,11 @@ fn refresh_in_place_impl(
                         cancel.store(true, Ordering::Relaxed);
                     }
                 }
+                // T1.1q：临时/缓存 churn 子树（如 F:/cache/temp）默认不索引。
+                // 这里用整条路径判前缀；逐条成本很低（几个 prefix 比较）。
+                if crate::searcher::is_excluded_path(path) {
+                    return if info.is_dir { Step::Skip } else { Step::Continue };
+                }
                 // T1.1f：只看最后一段（祖先链在进遍历前/下行时已判定不剪枝），
                 // 语义与 is_pruned 等价但省掉「整条路径 × 全部噪声目录」的重复比较。
                 if is_pruned_entry(path) {

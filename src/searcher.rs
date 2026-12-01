@@ -422,12 +422,77 @@ pub fn path_is_user_library_noise(_path: &Path) -> bool {
     false
 }
 
+
+/// T1.1q：**持续 churn 的临时/缓存子树默认不索引**。
+///
+/// 现场：`F:/cache/temp` 被 remotion/puppeteer 反复重写（9k+ 目录/分钟），索引它会让
+/// 写者 CPU 长期 3–14%、journal 涨到十几 MB、读者回放变慢，且这些文件从来不是搜索目标。
+/// 这里按「盘根下 cache/temp、cache/tmp」+ 系统临时目录两类前缀排除，
+/// `RUST_SEEK_INDEX_TEMP=1` 可整体关掉（需要搜临时文件的人仍能开）。
+fn excluded_prefixes() -> &'static Vec<String> {
+    static PREFIXES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        let mut out: Vec<String> = Vec::new();
+        // 单测的临时目录就在 `%TEMP%`（本机 = F:/cache/temp）：测试环境默认不排除，
+        // 否则 19 个用临时目录搭夹具的用例全被剪掉。需要验证排除逻辑的用例显式设
+        // RUST_SEEK_EXCLUDE/RUST_SEEK_INDEX_TEMP。
+        if cfg!(test) && std::env::var_os("RUST_SEEK_EXCLUDE").is_none() {
+            return out;
+        }
+        let keep_temp = std::env::var_os("RUST_SEEK_INDEX_TEMP").is_some_and(|v| v == "1");
+        if !keep_temp {
+            // 盘根下的 cache/temp 与 cache/tmp（remotion / puppeteer 这类工具的落点）
+            for drive in crate::integration::local_drives() {
+                let d = drive.trim_end_matches('/');
+                out.push(format!("{d}/cache/temp"));
+                out.push(format!("{d}/cache/tmp"));
+                out.push(format!("{d}/cache/.temp"));
+            }
+        }
+        // 用户显式追加（分号分隔，绝对路径）
+        if let Some(extra) = std::env::var_os("RUST_SEEK_EXCLUDE") {
+            if let Some(s) = extra.to_str() {
+                for part in s.split(';') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        out.push(p.replace('\\', "/").trim_end_matches('/').to_string());
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// T1.1q：这个路径是否属于「默认不索引」的临时/缓存子树（走遍历时同样剪掉，口径一致）。
+pub fn is_excluded_path(path: &Path) -> bool {
+    in_excluded_prefix(path)
+}
+
+/// 路径是否落在「不索引前缀」里（大小写不敏感的前缀比较；调用方传的是 `/` 分隔路径）。
+fn in_excluded_prefix(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    path_matches_prefixes(&s.replace('\\', "/").to_ascii_lowercase(), excluded_prefixes())
+}
+
+/// 纯逻辑：`/` 分隔、小写化的路径是否命中任一前缀（自身或后代，大小写不敏感）。
+fn path_matches_prefixes(path_lower: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|p| {
+        let pl = p.to_ascii_lowercase();
+        !pl.is_empty() && (path_lower == pl || path_lower.starts_with(&(pl + "/")))
+    })
+}
+
 /// 路径中任意一段是整机噪声目录：回收站/系统还原/WinSxS，以及 node_modules、
 /// .git、target 等常见构建/依赖目录；macOS 另加 `~/Library` 的抖动目录。
 ///
 /// 口径必须与索引建库（`index::is_pruned`）一致：否则同一台机器的文件名搜索，
 /// 走索引和走遍历会返回不同结果集。
 pub fn path_in_noise_dir(path: &Path) -> bool {
+    // T1.1q：临时/缓存子树（持续 churn 源）默认不索引、不搜索
+    if in_excluded_prefix(path) {
+        return true;
+    }
     path_is_user_library_noise(path)
         || path.components().any(|c| match c {
             std::path::Component::Normal(s) => s.to_str().map_or(false, |n| {
@@ -734,5 +799,21 @@ mod tests {
         let ms = collect_matches(&content, &re);
         assert!(ms.len() <= MAX_MATCHES_PER_FILE, "单文件匹配条数没有上限");
         assert_eq!(ms.len(), MAX_MATCHES_PER_FILE);
+    }
+}
+#[cfg(test)]
+mod t11q_tests {
+    use super::*;
+
+    /// T1.1q：不索引前缀只按「整段路径前缀」匹配，绝不吃掉同名前缀（temp2 不能被 temp 吃掉）。
+    #[test]
+    fn excluded_prefix_matches_whole_path_segment_only() {
+        let p = vec!["f:/cache/temp".to_string()];
+        assert!(path_matches_prefixes("f:/cache/temp", &p), "自身要命中");
+        assert!(path_matches_prefixes("f:/cache/temp/a/b", &p), "后代要命中");
+        assert!(!path_matches_prefixes("f:/cache/temp2", &p), "同名前缀不许误吃");
+        assert!(!path_matches_prefixes("f:/cache/tempfile/x", &p));
+        assert!(!path_matches_prefixes("g:/cache/temp/x", &p));
+        assert!(!path_matches_prefixes("f:/cache/temp", &[]));
     }
 }
