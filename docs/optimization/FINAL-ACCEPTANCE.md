@@ -329,3 +329,30 @@ pwsh scripts/acceptance/bench_scale.ps1           # 600 万条目合成索引
    冷却中的目录只做 map 查找（近乎零成本），到期再真正枚举；`incomplete_dirs` 置真如实告知。
    这样 churn 目录 1–2 分钟才索引一次，单轮变便宜，查询不再被长轮堵住。
 2. **默认排除临时/缓存目录**（`*/cache/temp`、`%TEMP%`、`$Recycle.Bin` 等）：最彻底，但改变搜索覆盖面，需用户确认。
+## 28. T1.1m/n：churn 冷却、极端积压背压、churn 期间推迟全盘巡（2026-12-01 15:5x–16:0x，第 3 轮）
+
+### 28.1 三个新机制
+
+| 机制 | 参数 | 作用 |
+|---|---|---|
+| **churn 目录冷却** | `RUST_SEEK_CHURN_COOLDOWN_SECS`=15（15/30/60/120 s 退避）、`RUST_SEEK_CHURN_STRIKE_SECS`=120 | 同一目录窗口内反复被处理 ⇒ 冷却；冷却期只做 map 查找；到期自动重新播种（不会永久漏）；冷却数进 `incomplete_dirs` 与新字段 `churn_cooling` |
+| **极端积压背压** | `BACKPRESSURE_BACKLOG`=4,000、`BACKPRESSURE_TRICKLE`=32 目录/轮 | 积压超阈值时降到涓流消化，保证单轮持锁时间短（不再 0.8 s）；churn 退了自动恢复全速 |
+| **churn 期间推迟全盘巡** | `SWEEP_DEFER_BACKLOG`=1,000（新字段 `sweeps_deferred`） | 巡盘只为覆盖完整性、不紧急，但要 20–92 s + 611 MB 写盘；churn 期间一律推迟（`NEED_FULL_SCAN` 保持置位，退churn 后补巡） |
+
+新增 stats 字段：`churn_cooling`、`sweeps_deferred`。
+
+### 28.2 实测（部署 sha `e9b15e42…`，持续 churn）
+
+| 观测 | 结果 |
+|---|---|
+| 单轮刷新耗时 | 0.8 s（调优前）→ **53 ms**（后台预算 80 ms + 涓流 32 目录） |
+| 全盘巡 | 29.8 s 巡盘 → **`last_sweep_ms=0`**（推迟生效） |
+| 积压 | 19k 量级下不再拖跨查询；`churn_cooling` 有值（冷却开始生效） |
+| 测试 | **384 passed / 0 failed** |
+| 门禁 ×3 | hot P95 **27.52 / 26.85 / 31.57 ms**（2 PASS / 1 FAIL）、zero 7.7–8.9 ms、load 0 ms、cli 163 ms |
+
+### 28.3 诚实结论
+
+- 与前几轮相比这是**质的改善**：长轮（0.8 s）与整机巡（29.8 s）都已被压掉，热 P95 从 36–47 ms 回到 26–32 ms。
+- 仍未稳定达标：本机存在**外部持续 churn**（`F:/cache/temp` 下 remotion/puppeteer 反复重写），churn 峰值窗口内第三跑仍会到 31.6 ms。
+- 下一轮候选：① 对「churn 峰值」再做一次自适应（按 `pending_dirty` 动态收紧涓流到 8–16 目录/轮）；② 给查询侧加「刷新持锁预算」（超时让查询先返回上一代快照，避免任何长等待）。

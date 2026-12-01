@@ -777,7 +777,7 @@ fn fg_round_budget_us() -> u64 {
 /// 后台轮同样会**持索引锁**，所以它也是查询延迟的直接来源：现场实测（2026-12-01 15:2x）
 /// 积压 5,222 + 消化模式连轮时，单轮 1.2 s 持有索引锁 ⇒ 热查询 P95 从 22 ms 掉到
 /// 40–56 ms。查询延迟优先于消化速度：后台轮也按时间封顶，靠「多轮」而不是「长轮」消化。
-const BG_ROUND_BUDGET_US_DEFAULT: u64 = 150_000;
+const BG_ROUND_BUDGET_US_DEFAULT: u64 = 80_000;
 
 fn bg_round_budget_us() -> u64 {
     std::env::var("RUST_SEEK_BG_BUDGET_US")
@@ -2020,6 +2020,10 @@ pub struct IndexStats {
     pub refresh_skipped: u64,
     /// T1.1k：被全局速率上限（默认 4 轮/秒）挡下的轮数
     pub rate_limited: u64,
+    /// T1.1m：当前处于 churn 冷却期的目录数（>0 表示这部分目录的索引在滞后）
+    pub churn_cooling: usize,
+    /// T1.1n：因 churn 积压过高而推迟的全盘巡次数（推迟不会丢，等 churn 退了再巡）
+    pub sweeps_deferred: u64,
     /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
     /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
     pub overlay_entries: usize,
@@ -2047,6 +2051,7 @@ impl IndexStats {
                 "\"last_repack_ms\":{},\"last_compact_ms\":{},\"last_sweep_ms\":{},",
                 "\"pending_dirty\":{},\"refresh_rounds\":{},\"drain_rounds\":{},\"last_window_ms\":{},",
                 "\"keeper_wakes\":{},\"slot_busy\":{},\"refresh_skipped\":{},\"rate_limited\":{},",
+                "\"churn_cooling\":{},\"sweeps_deferred\":{},",
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
@@ -2081,6 +2086,8 @@ impl IndexStats {
             self.slot_busy,
             self.refresh_skipped,
             self.rate_limited,
+            self.churn_cooling,
+            self.sweeps_deferred,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2092,7 +2099,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2124,6 +2131,8 @@ impl IndexStats {
             self.slot_busy,
             self.refresh_skipped,
             self.rate_limited,
+            self.churn_cooling,
+            self.sweeps_deferred,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2194,6 +2203,8 @@ pub fn stats() -> IndexStats {
         slot_busy: STATS_SLOT_BUSY.load(Ordering::Relaxed),
         refresh_skipped: STATS_REFRESH_SKIPPED.load(Ordering::Relaxed),
         rate_limited: STATS_RATE_LIMITED.load(Ordering::Relaxed),
+        churn_cooling: CHURN_COOLING.load(Ordering::Relaxed),
+        sweeps_deferred: STATS_SWEEPS_DEFERRED.load(Ordering::Relaxed),
         ext_index,
         ext_index_ms,
         ext_index_postings,
@@ -3155,6 +3166,18 @@ pub fn spawn_refresh_async() -> bool {
     if now_unix().saturating_sub(LAST_FULL_SWEEP_UNIX.load(Ordering::Relaxed)) < full_sweep_min_interval() {
         return false;
     }
+    // T1.1n：churn 期间**不做全盘巡**。
+    //
+    // 巡一次实测 20–92 s（61.9 万目录 stat + 611 MB 整份 publish），期间查询被 IO 与合并锁拖到
+    // 30–47 ms 甚至更高。而 churn 恰恰最容易触发 watcher 溢出 ⇒ NEED_FULL_SCAN ⇒ 巡，形成
+    // 「越忙越巡、越巡越慢」的恶性循环。这里改成：积压超阈值就先不巡（NEED_FULL_SCAN 保持置位），
+    // 等 churn 退下去再补巡；期间零命中由 incomplete 兜底遍历保证不假阴性。
+    // 阈值刻意比刷新背压更低：巡盘只为「覆盖完整性」，晚几十秒没有正确性代价，
+    // 但它要 20–92 s 机器时间 + 611 MB 写盘，churn 期间一律推迟。
+    if pending_backlog() > SWEEP_DEFER_BACKLOG {
+        STATS_SWEEPS_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let Some(slot) = RefreshSlot::acquire() else { return false };
     // 先占下「这一轮巡盘」的时间戳，让同进程后续调用也立刻被退避挡住
     LAST_FULL_SWEEP_UNIX.store(now_unix(), Ordering::Relaxed);
@@ -3209,7 +3232,8 @@ pub fn spawn_refresh_async() -> bool {
         let Some(index) = guard.as_mut() else { return };
         if dirty.is_empty() {
             index.built_unix = now_unix();
-            index.incomplete_dirs = stat_failed;
+            index.incomplete_dirs =
+            stat_failed || CHURN_COOLING.load(Ordering::Relaxed) > 0;
             NEED_FULL_SCAN.store(false, Ordering::Relaxed);
             // 这条路径不写缓存：水位不能单独推进（它会和旧缓存对不上），
             // 保持旧水位，下次从旧位置重放这批变更即可（幂等）。
@@ -3529,6 +3553,118 @@ const DIRTY_NAMES_TOTAL_MAX: usize = 100_000;
 
 static DIRTY: Mutex<Option<DirtyQueues>> = Mutex::new(None);
 
+// ---------- T1.1m：churn 目录冷却 ----------
+// 同一个目录在窗口内被反复处理 ⇒ 按 15/30/60/120 s 退避，冷却期只做 map 查找。
+struct ChurnEntry {
+    count: u32,
+    last_unix: u64,
+    until_unix: u64,
+}
+
+static CHURN: Mutex<Option<HashMap<String, ChurnEntry>>> = Mutex::new(None);
+static CHURN_COOLING: AtomicUsize = AtomicUsize::new(0);
+/// T1.1n：churn 期间被推迟的全盘巡次数。
+static STATS_SWEEPS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+const CHURN_MAX_ENTRIES: usize = 20_000;
+const CHURN_RESEED_MAX: usize = 512;
+
+fn churn_cooldown_base_secs() -> u64 {
+    std::env::var("RUST_SEEK_CHURN_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(15)
+}
+
+fn churn_strike_window_secs() -> u64 {
+    std::env::var("RUST_SEEK_CHURN_STRIKE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(120)
+}
+
+fn churn_next(prev: Option<(u32, u64, u64)>, now: u64, base: u64, window: u64) -> (u32, u64, u64) {
+    let count = match prev {
+        Some((c, last, _)) if now.saturating_sub(last) <= window && c < 1_000 => c + 1,
+        _ => 1,
+    };
+    let strikes = count.saturating_sub(2);
+    let until = if strikes > 0 {
+        now.saturating_add(base.saturating_mul(1u64 << (strikes - 1).min(3)))
+    } else {
+        0
+    };
+    (count, now, until)
+}
+// ---------- T1.1n：极端 churn 背压 ----------
+//
+// 实测：`F:/cache/temp` 里 1.9 万个目录被 remotion/puppeteer 反复重写，产生速度远超消化速度；
+// 每轮处理 256 个目录仍要 0.8 s 持锁 ⇒ 热查询 P95 被拖到 30–36 ms。
+// 结论：churn 极端时不追全量，**主动降速到涓流**（每轮 ≤64 个目录 + incomplete_dirs=true），
+// 保证查询不被长轮堵死；churn 一停、积压降到阈值以下，自动恢复全速消化（最终仍会补齐）。
+const BACKPRESSURE_BACKLOG: usize = 4_000;
+/// 巡盘推迟阈值：只要有可见的 churn 积压就不巡（巡不紧急，但极贵）。
+const SWEEP_DEFER_BACKLOG: usize = 1_000;
+const BACKPRESSURE_TRICKLE: usize = 32;
+
+/// 纯函数：积压超过阈值时返回涓流批大小（否则 None = 不限速）。
+fn backpressure_limit(backlog: usize) -> Option<usize> {
+    if backlog > BACKPRESSURE_BACKLOG {
+        Some(BACKPRESSURE_TRICKLE)
+    } else {
+        None
+    }
+}
+/// 摘掉处于冷却期的脏目录（纯 map 查找），并把「冷却到期」的目录重新播种回来。
+/// 返回可立即处理的目录；冷却中数量落到 CHURN_COOLING（incomplete_dirs 要用）。
+fn churn_partition(dirty: Vec<(String, u64)>, now: u64) -> Vec<(String, u64)> {
+    let mut guard = CHURN.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.get_or_insert_with(HashMap::new);
+    let mut ready: Vec<(String, u64)> = Vec::with_capacity(dirty.len());
+    let mut cooling = 0usize;
+    for (k, mt) in dirty {
+        match m.get(&k) {
+            Some(e) if e.until_unix > now => cooling += 1,
+            _ => ready.push((k, mt)),
+        }
+    }
+    // 冷却到期 ⇒ 重新播种（否则「冷却中停止变化」的目录会永久漏掉）
+    if ready.len() < CHURN_RESEED_MAX {
+        let budget = CHURN_RESEED_MAX - ready.len();
+        let expired: Vec<String> = m
+            .iter()
+            .filter(|(_, e)| e.until_unix > 0 && e.until_unix <= now)
+            .take(budget)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            ready.push((k, 0u64));
+        }
+    }
+    m.retain(|_, e| e.until_unix > now || now.saturating_sub(e.last_unix) < 600);
+    CHURN_COOLING.store(cooling, Ordering::Relaxed);
+    ready
+}
+
+/// 记录本轮真正处理过的目录（在截断之后调用；被打断的轮也会记，下轮自然更快退避）。
+fn churn_note(processed: &[(String, u64)], now: u64) {
+    if processed.is_empty() {
+        return;
+    }
+    let base = churn_cooldown_base_secs();
+    let window = churn_strike_window_secs();
+    let mut guard = CHURN.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.get_or_insert_with(HashMap::new);
+    if m.len() > CHURN_MAX_ENTRIES {
+        m.clear();
+    }
+    for (k, _) in processed {
+        let prev = m.get(k).map(|e| (e.count, e.last_unix, e.until_unix));
+        let (c, last, until) = churn_next(prev, now, base, window);
+        m.insert(k.clone(), ChurnEntry { count: c, last_unix: last, until_unix: until });
+    }
+}
 /// T1.1k：脏队列长度的无锁镜像（由 dirty_with 在锁内更新）。
 /// 读侧（维护循环 / stats）绝不能去抢 DIRTY 锁，否则 churn 时读不到、被误判成「没积压」。
 static DIRTY_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -5880,6 +6016,9 @@ fn refresh_in_place_impl(
         }
         None => scan_dirty_dirs(&index.dir_blob(), &old_dirs, started, background),
     };
+    // T1.1m：先把「还在冷却期」的 churn 目录摘掉（纯 map 查找，近乎零成本），
+    // 它们的变更靠新事件或到期重新播种回来；冷却数进 incomplete_dirs。
+    let mut dirty = churn_partition(dirty, now_unix());
     // T1.1i：分段计时（只用于诊断，不进任何决策）。口径：
     // stat_ms = 找脏目录（全量巡或 hint 归一）/ walk = 枚举脏子树 / journal = 变更日志追加
     // / apply = 覆盖层叠加 / plan = 净变化规划。分段计时的目的是让「23 s 刷新」能定位到
@@ -5918,11 +6057,15 @@ fn refresh_in_place_impl(
     // 一次 10 s 量级的停摆，而维护循环每轮都在消化，滞后窗口只有秒级。
     let mut catchup_left = 0usize;
     if delta_mode {
-        let dir_batch = if background {
+        let mut dir_batch = if background {
             catchup_batch_limit_for(dirty.len())
         } else {
             fg_dir_batch()
         };
+        // T1.1n：极端 churn 背压 —— 积压超阈值时降到涓流，别用长轮堵死查询。
+        if let Some(trickle) = backpressure_limit(pending_backlog()) {
+            dir_batch = dir_batch.min(trickle);
+        }
         let item_batch = if background { catchup_batch_items() } else { fg_item_budget() };
         if dir_batch > 0 {
             let keep = catchup_keep_count(
@@ -5942,6 +6085,10 @@ fn refresh_in_place_impl(
         }
     }
 
+    // T1.1m：登记本轮真正要处理的目录（用于 churn 冷却档位）。
+    if delta_mode {
+        churn_note(&dirty, now_unix());
+    }
     // 一个脏目录都没有：文件系统没动过，刷新只是一次 stat 巡。
     if dirty.is_empty() {
         *index.items_mut() = old_items;
@@ -5951,7 +6098,8 @@ fn refresh_in_place_impl(
         if delta_mode {
             index.fresh_unix = now_unix();
         }
-        index.incomplete_dirs = stat_failed;
+        index.incomplete_dirs =
+            stat_failed || CHURN_COOLING.load(Ordering::Relaxed) > 0;
         // 盘根对账只发现「直接文件增删改」时没有脏目录要枚举，定点更新在这里做。
         for diff in &root_diffs {
             if !apply_direct_child_ops(index, diff) {
@@ -6418,7 +6566,8 @@ fn refresh_in_place_impl(
         // 查询用新鲜度戳：有覆盖层时不要拿旧的 base built_unix 当年龄
         index.fresh_unix = now_unix();
         index.complete = was_complete && !overflow.load(Ordering::Relaxed);
-        index.incomplete_dirs = stat_failed;
+        index.incomplete_dirs =
+            stat_failed || CHURN_COOLING.load(Ordering::Relaxed) > 0;
         if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
             eprintln!(
                 "[debug] delta refresh: dirty={} catchup_left={} worklist={} enumerated={} fresh={} ops={} dels={} overlay={} stat_ms={} journal_us={} walk_us={} ranges_ms={} plan_us={} apply_us={} total={}µs window_ms={}",
@@ -15881,6 +16030,34 @@ mod tests {
         STATS_LAST_SWEEP_MS.store(0, Ordering::Relaxed);
     }
 
+    /// T1.1n：极端 churn 背压（纯函数）：只有积压超阈值才降到涓流。
+    #[test]
+    fn backpressure_only_kicks_in_for_extreme_churn() {
+        assert_eq!(backpressure_limit(0), None);
+        assert_eq!(backpressure_limit(BACKPRESSURE_BACKLOG), None);
+        assert_eq!(
+            backpressure_limit(BACKPRESSURE_BACKLOG + 1),
+            Some(BACKPRESSURE_TRICKLE)
+        );
+        assert_eq!(backpressure_limit(50_000), Some(BACKPRESSURE_TRICKLE));
+        assert!(BACKPRESSURE_TRICKLE < 512, "涓流必须远小于常规批大小");
+    }
+    /// T1.1m：churn 冷却档位（纯函数）：窗口内前两次不冷却，第 3 次起 15/30/60/120 s 封顶。
+    #[test]
+    fn churn_cooldown_escalates_only_for_repeat_offenders() {
+        assert_eq!(churn_next(None, 1_000, 15, 120), (1, 1_000, 0), "首次不冷却");
+        assert_eq!(churn_next(Some((1, 1_000, 0)), 1_010, 15, 120), (2, 1_010, 0), "第二次仍不冷却");
+        assert_eq!(
+            churn_next(Some((2, 1_010, 0)), 1_020, 15, 120),
+            (3, 1_020, 1_035),
+            "第三次起冷却 15 s"
+        );
+        assert_eq!(churn_next(Some((3, 1_020, 1_035)), 1_040, 15, 120).2, 1_070, "30 s");
+        assert_eq!(churn_next(Some((4, 1_040, 1_070)), 1_080, 15, 120).2, 1_140, "60 s");
+        assert_eq!(churn_next(Some((9, 1_080, 1_140)), 1_100, 15, 120).2, 1_220, "120 s 封顶");
+        // 距上次超过窗口 ⇒ 视为新的一段，不冷却
+        assert_eq!(churn_next(Some((9, 1_000, 1_220)), 2_000, 15, 120), (1, 2_000, 0));
+    }
     /// T1.1k：全局刷新速率闸（纯函数边界）+ 计数进 stats。
     #[test]
     fn rate_window_caps_rounds_per_second() {
