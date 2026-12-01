@@ -1192,18 +1192,38 @@ impl Index {
 
     fn name(&self, item: &Item) -> &str {
         let b = self.blob();
-        &b[item.name_off as usize..(item.name_off + item.name_len) as usize]
+        let start = item.name_off as usize;
+        let end = start.saturating_add(item.name_len as usize);
+        // 同 path_of：损坏索引上直接切片会 panic，退化空串更安全。
+        if end > b.len() || !b.is_char_boundary(start) || !b.is_char_boundary(end) {
+            return "";
+        }
+        &b[start..end]
     }
 }
 
 /// 条目的路径文本。独立成自由函数：增量刷新会先把旧条目表 take 出去，
 /// 只剩 `blob` 可借，此时还能照旧读路径。
 fn path_of<'a>(blob: &'a str, item: &Item) -> &'a str {
-    &blob[item.path_off as usize..(item.path_off + item.path_len) as usize]
+    // 安全切片：缓存损坏（单字节翻转 / 半截写入）时 offset/len 可能越界或落在 UTF-8
+    // 字符中间。原来直接 `&blob[a..b]` 会 panic（CLI 直接退出 101，GUI 走 Disconnected
+    // 分支静默零结果且永不重建）。这里退化成空串：宁可少一条脏记录，也不能让整个进程崩。
+    let start = item.path_off as usize;
+    let end = start.saturating_add(item.path_len as usize);
+    if end > blob.len() || !blob.is_char_boundary(start) || !blob.is_char_boundary(end) {
+        return "";
+    }
+    &blob[start..end]
 }
 
 fn dir_path_of<'a>(dir_blob: &'a str, rec: &DirRec) -> &'a str {
-    &dir_blob[rec.path_off as usize..(rec.path_off + rec.path_len) as usize]
+    let start = rec.path_off as usize;
+    let end = start.saturating_add(rec.path_len as usize);
+    if end > dir_blob.len() || !dir_blob.is_char_boundary(start) || !dir_blob.is_char_boundary(end)
+    {
+        return "";
+    }
+    &dir_blob[start..end]
 }
 
 fn unix_secs(t: Option<std::time::SystemTime>) -> u64 {
@@ -3008,6 +3028,13 @@ fn spawn_build(slot: BuildSlot) {
 /// 冷启动同步建索引（一趟遍历，阻塞当前线程），返回是否成功。
 /// 用于首次整盘内容搜索：先把索引建好再走 [`candidates`]，避免后台建索引与兜底遍历并发抢 I/O。
 pub fn build_sync() -> bool {
+    // 只读进程（CLI / MCP 读者）绝不建库：
+    // 现场实测过「只读 CLI 冷启动查询 32.4 s 并写 388 MB 缓存 + 抢 HEAVY 租约」，
+    // 与 `cli.rs` 的自述（短命进程不写盘）直接矛盾，而且会把 GUI 写者的租约抢走。
+    // 调用方拿到 false 会退回普通遍历，行为正确（只是慢一点）。
+    if reader_mode() {
+        return false;
+    }
     let Some(_slot) = BuildSlot::acquire() else {
         return false;
     };
@@ -3048,6 +3075,10 @@ pub fn build_and_match(
     max: usize,
     match_path: bool,
 ) -> Option<(Vec<Hit>, u64, bool)> {
+    // 同 build_sync：只读进程不建库、不落盘（见那里的注释）。
+    if reader_mode() {
+        return None;
+    }
     let _slot = BuildSlot::acquire()?;
     // 有人在等这次结果 → 礼貌档（CPU 让出，I/O 正常），线程数走半前台档
     crate::qos::set_polite();

@@ -636,13 +636,44 @@ pub fn exclusion_fingerprint() -> String {
 /// 下次启动 stamp 匹配 ⇒ **新配置静默不生效**（最长可拖到缓存 7 天过期）。
 /// 现在 stamp 与剪枝同源：配置一变，进程内快照仍是旧的 ⇒ stamp 仍旧 ⇒ 下次启动必然重建。
 pub fn exclusion_fingerprint_of(prefixes: &[String]) -> String {
-    let mut v: Vec<String> = prefixes
-        .iter()
-        .filter_map(|p| normalize_exclusion_prefix(p))
-        .collect();
-    v.sort();
-    v.dedup();
-    format!("exclusion-v2|{}", v.join("|"))
+    // 默认规则是「按当前盘符展开」出来的（<盘>/cache/{temp,tmp,.temp}）。
+    // **绝不能把它逐条算进指纹**：插一个 U 盘 / `subst` 一个盘符，前缀条数就变，
+    // 指纹跟着变 ⇒ 388 MB 整盘索引被白作废、下次启动重建 30 s（实测复现：subst G: 后
+    // entries 立刻 253 万 → 0）。默认规则改用一个语义位表示「存在/不存在」。
+    // 识别「默认规则」用**形状**，不用当前盘符列表：
+    // `<单字母>:/cache/{temp,tmp,.temp}`。这样指纹既不受本机盘符影响，也不依赖
+    // 调用时刻的 `local_drives()`（`subst`/插拔 U 盘都不会改它）。
+    fn is_default_rule_shape(lower: &str) -> bool {
+        let b = lower.as_bytes();
+        if b.len() < 8 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+            return false;
+        }
+        // `lower[..2]` = 「盘符 + 冒号」（如 `c:`）
+        ["temp", "tmp", ".temp"].iter().any(|n| {
+            lower == format!("{}/cache/{n}", &lower[..2])
+        })
+    }
+    let mut configured: Vec<String> = Vec::new();
+    let mut has_default_rule = false;
+    for p in prefixes {
+        let Some(norm) = normalize_exclusion_prefix(p) else { continue };
+        let lower = norm.to_ascii_lowercase();
+        let is_default = is_default_rule_shape(&lower);
+        if is_default {
+            has_default_rule = true;
+        } else {
+            configured.push(lower);
+        }
+    }
+    configured.sort();
+    configured.dedup();
+    // has_default_rule=false 等价于「index_temp 生效」：语义必须进指纹，否则
+    // 「排除临时目录」与「索引临时目录」两种口径会算出同一个指纹。
+    format!(
+        "exclusion-v3|index_temp={}|extra={}",
+        !has_default_rule,
+        configured.join("|")
+    )
 }
 
 /// 纯函数：归一（空白/反斜杠/尾斜杠/大小写）+ 排序去重后的稳定指纹。
@@ -1203,6 +1234,49 @@ mod t11q_tests {
     use super::*;
 
     /// T1.1q：不索引前缀只按「整段路径前缀」匹配，绝不吃掉同名前缀（temp2 不能被 temp 吃掉）。
+
+    /// 指纹**不能**随盘符增减而变：默认规则是按当前盘符展开的，插 U 盘 / subst 新盘
+    /// 会让前缀条数变化。若把它算进指纹，整盘索引会被白作废（实测：subst G: 后 entries 253 万 → 0）。
+    #[test]
+    fn fingerprint_ignores_drive_letters_but_tracks_index_temp() {
+        let two_drives = vec![
+            "C:/cache/temp".to_string(),
+            "C:/cache/tmp".to_string(),
+            "C:/cache/.temp".to_string(),
+            "F:/cache/temp".to_string(),
+            "F:/cache/tmp".to_string(),
+            "F:/cache/.temp".to_string(),
+        ];
+        let three_drives = {
+            let mut v = two_drives.clone();
+            v.push("G:/cache/temp".to_string());
+            v.push("G:/cache/tmp".to_string());
+            v.push("G:/cache/.temp".to_string());
+            v
+        };
+        // 本机盘符无关：加一个盘仍然同指纹（默认规则用语义位表示）
+        assert_eq!(
+            exclusion_fingerprint_of(&two_drives),
+            exclusion_fingerprint_of(&three_drives),
+            "盘符增减不得改变指纹"
+        );
+        // index_temp 生效（默认规则为空）必须是**不同**指纹，否则两种口径混用同一份缓存
+        assert_ne!(
+            exclusion_fingerprint_of(&two_drives),
+            exclusion_fingerprint_of(&[]),
+            "index_temp 开关必须改变指纹"
+        );
+        assert!(exclusion_fingerprint_of(&[]).contains("index_temp=true"));
+        assert!(exclusion_fingerprint_of(&two_drives).contains("index_temp=false"));
+        // 用户自定义额外排除仍然进指纹
+        let with_extra = {
+            let mut v = two_drives.clone();
+            v.push("D:/scratch".to_string());
+            v
+        };
+        assert_ne!(exclusion_fingerprint_of(&two_drives), exclusion_fingerprint_of(&with_extra));
+        assert!(exclusion_fingerprint_of(&with_extra).contains("d:/scratch"));
+    }
     #[test]
     fn excluded_prefix_matches_whole_path_segment_only() {
         let p = vec!["f:/cache/temp".to_string()];
