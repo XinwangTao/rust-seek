@@ -102,6 +102,7 @@ fn main() -> eframe::Result {
             // T1.1j：积压消化的突发计数（连轮次数），消化完/超上限后归零回到常规节奏
             let mut drain_burst: u64 = 0;
             loop {
+                index::note_keeper_wake();
                 integration::touch_gui_alive();
                 // T2.2：每轮「收工后」采一次整机状态（约 0.3 ms），把档位与写者侧
                 // 统计落盘，供验收脚本/GUI 诊断读取。采样不建线程、不阻塞维护。

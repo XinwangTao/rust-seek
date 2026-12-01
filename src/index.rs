@@ -459,6 +459,19 @@ static STATS_LAST_COMPACT_MS: AtomicU64 = AtomicU64::new(0);
 /// T1.1i：最近一次全盘 stat 巡耗时（毫秒）。巡盘在索引锁外、刷新计时之外，
 /// 它是独立的一类重活（30 万目录 stat，10–15 s），必须与「增量刷新」分开看。
 static STATS_LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：进程内实际跑过的增量刷新轮数（含失败轮）。配合 last_window_ms / drain_rounds
+/// 才能在线上判断「积压时是不是真的在连轮消化」（不靠日志，stats.json 就能看）。
+static STATS_REFRESH_ROUNDS: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：维护循环唤醒次数（区分「循环没跑」和「跑了但没刷」）。
+static STATS_KEEPER_WAKES: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：因抢不到刷新权（别的刷新/巡盘在跑）而放弃的轮数。
+static STATS_SLOT_BUSY: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：因去抖窗口未到而跳过的后台轮数。
+static STATS_REFRESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：其中属于「消化模式」（积压 > 一批）的轮数。
+static STATS_DRAIN_ROUNDS: AtomicU64 = AtomicU64::new(0);
+/// T1.1k：最近一次去抖判定用的窗口（毫秒）：250 量级 = 消化窗口，5000+ = 自适应窗口。
+static STATS_LAST_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
 /// T1.1i：repack 已登记、等独立后台线程执行（刷新路径不再自己整理空洞）。
 static REPACK_PENDING: AtomicBool = AtomicBool::new(false);
 /// T1.1a：delta 追加失败（磁盘错误 / 抢不到租约 / 损坏需重建 base）——只有置位后
@@ -697,6 +710,23 @@ fn fg_item_budget() -> usize {
         .unwrap_or(FG_ITEM_BUDGET_DEFAULT)
 }
 
+/// 前台一轮刷新的墙钟预算（微秒，默认 300 ms）。
+///
+/// 为什么 dir/条目预算不够：现场实测（2026-12-01 15:0x）一个维护轮
+/// `last_refresh_us=10,086,344`（**10.1 s**），同刻 `full_scans=0`、`drain_rounds` 在涨、
+/// `pending_dirty=1,216` —— 说明分批确实生效了，但**单个被 churn 的巨大新目录**
+/// 一次枚举就能吃掉几秒，而条目预算只统计 base 里已知的条目（新目录恒为 0）。
+/// 后台轮必须真正做完（没有预算）；前台必须按时间封顶：超时整轮作废、脏目录回队列。
+const FG_ROUND_BUDGET_US_DEFAULT: u64 = 300_000;
+
+fn fg_round_budget_us() -> u64 {
+    std::env::var("RUST_SEEK_FG_BUDGET_US")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(FG_ROUND_BUDGET_US_DEFAULT)
+}
+
 fn drain_window_ms() -> u64 {
     std::env::var("RUST_SEEK_DRAIN_WINDOW_MS")
         .ok()
@@ -716,6 +746,11 @@ fn drain_burst_rounds(backlog: usize, batch: usize) -> u64 {
 }
 
 /// 维护循环用：这一轮唤醒最多连跑几轮消化（0 = 立刻回到常规 30 s 节奏）。
+/// 维护循环每唤醒一次调用：用于区分「循环没跑」与「跑了但被门挡住」。
+pub fn note_keeper_wake() {
+    STATS_KEEPER_WAKES.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn drain_burst_rounds_now() -> u64 {
     drain_burst_rounds(pending_backlog(), catchup_batch_limit())
 }
@@ -954,6 +989,8 @@ fn auto_refresh_due() -> bool {
     // 那是为「空闲时的环境噪声」省的；一旦积压（churn 超过消化能力），放大窗口只会
     // 让积压越滚越大，最后在前台一轮里集中爆掉（实测 12.3 s）。
     let window = drain_aware_window_ms(pending_backlog(), catchup_batch_limit(), current_refresh_interval_ms());
+    // T1.1k：把「这一轮判定用的窗口」落到 stats，线上不靠日志就能看出消化模式有没有生效。
+    STATS_LAST_WINDOW_MS.store(window, Ordering::Relaxed);
     refresh_due(proc_ms(), LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed), window)
 }
 
@@ -1894,6 +1931,20 @@ pub struct IndexStats {
     pub last_compact_ms: u64,
     /// T1.1i：最近一次全盘 stat 巡耗时（毫秒），不在刷新计时内
     pub last_sweep_ms: u64,
+    /// T1.1k：还没应用的脏目录数（0 = 已跟上磁盘；万级 = 消化能力不足）
+    pub pending_dirty: usize,
+    /// T1.1k：进程内跑过的增量刷新轮数（含失败轮）
+    pub refresh_rounds: u64,
+    /// T1.1k：其中属于「消化模式」（积压 > 一批）的轮数
+    pub drain_rounds: u64,
+    /// T1.1k：最近一次去抖判定用的窗口（毫秒）
+    pub last_window_ms: u64,
+    /// T1.1k：维护循环唤醒次数（0 = 循环没跑；涨得快但 rounds 不涨 = 被门挡住）
+    pub keeper_wakes: u64,
+    /// T1.1k：抢不到刷新权而放弃的轮数
+    pub slot_busy: u64,
+    /// T1.1k：去抖窗口未到而跳过的后台轮数
+    pub refresh_skipped: u64,
     /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
     /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
     pub overlay_entries: usize,
@@ -1919,6 +1970,8 @@ impl IndexStats {
                 "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
                 "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{},",
                 "\"last_repack_ms\":{},\"last_compact_ms\":{},\"last_sweep_ms\":{},",
+                "\"pending_dirty\":{},\"refresh_rounds\":{},\"drain_rounds\":{},\"last_window_ms\":{},",
+                "\"keeper_wakes\":{},\"slot_busy\":{},\"refresh_skipped\":{},",
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
@@ -1945,6 +1998,13 @@ impl IndexStats {
             self.last_repack_ms,
             self.last_compact_ms,
             self.last_sweep_ms,
+            self.pending_dirty,
+            self.refresh_rounds,
+            self.drain_rounds,
+            self.last_window_ms,
+            self.keeper_wakes,
+            self.slot_busy,
+            self.refresh_skipped,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -1956,7 +2016,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -1980,6 +2040,13 @@ impl IndexStats {
             self.last_repack_ms,
             self.last_compact_ms,
             self.last_sweep_ms,
+            self.pending_dirty,
+            self.refresh_rounds,
+            self.drain_rounds,
+            self.last_window_ms,
+            self.keeper_wakes,
+            self.slot_busy,
+            self.refresh_skipped,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2042,6 +2109,13 @@ pub fn stats() -> IndexStats {
         last_repack_ms: STATS_LAST_REPACK_MS.load(Ordering::Relaxed),
         last_compact_ms: STATS_LAST_COMPACT_MS.load(Ordering::Relaxed),
         last_sweep_ms: STATS_LAST_SWEEP_MS.load(Ordering::Relaxed),
+        pending_dirty: pending_backlog(),
+        refresh_rounds: STATS_REFRESH_ROUNDS.load(Ordering::Relaxed),
+        drain_rounds: STATS_DRAIN_ROUNDS.load(Ordering::Relaxed),
+        last_window_ms: STATS_LAST_WINDOW_MS.load(Ordering::Relaxed),
+        keeper_wakes: STATS_KEEPER_WAKES.load(Ordering::Relaxed),
+        slot_busy: STATS_SLOT_BUSY.load(Ordering::Relaxed),
+        refresh_skipped: STATS_REFRESH_SKIPPED.load(Ordering::Relaxed),
         ext_index,
         ext_index_ms,
         ext_index_postings,
@@ -2922,12 +2996,22 @@ pub fn refresh_now() -> bool {
 }
 
 fn refresh_now_mode(allow_full_sweep: bool) -> bool {
-    let Some(_slot) = RefreshSlot::acquire() else { return false };
+    let Some(_slot) = RefreshSlot::acquire() else {
+        STATS_SLOT_BUSY.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
     // T1.1b：后台调用（事件刷新线程 / 维护循环）且距上次刷新不足去抖间隔 ⇒ 本轮不刷，
     // 脏目录继续攒着，下一轮一次刷完。前台调用（用户显式搜索）不受此限：
     // 用户要的是立即正确，不能为了省 CPU 让他多等 5 s。
     if crate::qos::is_background() && !auto_refresh_due() {
+        STATS_REFRESH_SKIPPED.fetch_add(1, Ordering::Relaxed);
         return true;
+    }
+    // T1.1k：可观测性 —— 这一轮真的跑了，记下它是不是消化轮（积压 > 一批）。
+    STATS_REFRESH_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    let backlog_at_entry = pending_backlog();
+    if backlog_at_entry > catchup_batch_limit_for(backlog_at_entry) {
+        STATS_DRAIN_ROUNDS.fetch_add(1, Ordering::Relaxed);
     }
     let (ok, changed, gen, compact) = {
         let mut guard = lock();
@@ -2994,7 +3078,13 @@ pub fn spawn_refresh_async() -> bool {
     std::thread::spawn(move || {
         // 后台刷新：stat 巡、枚举、合并全程降到后台 I/O 档
         crate::qos::set_background();
-        let _slot = slot;
+        // T1.1k：**扫盘阶段不占刷新权**。
+        //
+        // 以前整个巡盘（现场实测 20–40 s）都攥着 RefreshSlot，于是这段时间里所有增量
+        // 刷新在 acquire 处直接返回 —— 脏队列只进不出（现场 pending_dirty 涨到 8,559），
+        // 巡完再一次性消化就变成 10 s 量级的单轮（实测 last_refresh_us=10,086,344 µs，
+        // 同刻 full_scans=0、drain_rounds 在涨）。这里先放权，只在「合并阶段」重新抢。
+        drop(slot);
         // 跨进程租约：整机同一时刻只允许一个进程全盘巡。抢不到就跳过这一轮，
         // 由持有者巡完写缓存；读者继续用当前快照（mmap / 旧缓存）。
         let _lease = match crate::lease::try_acquire(crate::lease::HEAVY) {
@@ -3021,6 +3111,14 @@ pub fn spawn_refresh_async() -> bool {
             let keys: Vec<String> = dirty.iter().map(|(k, _)| k.clone()).collect();
             journal_append_dirty(&keys);
         }
+        // T1.1k：合并阶段重新抢刷新权（抢不到就把扫出来的脏目录放回队列，由增量轮消费，
+        // 绝不丢）：此刻才需要和增量刷新互斥，扫盘阶段不需要。
+        let Some(_merge_slot) = RefreshSlot::acquire() else {
+            for (k, _) in &dirty {
+                note_dirty(k);
+            }
+            return;
+        };
         dirty.extend(take_dirty().into_iter().map(|k| (k, 0u64)));
         dirty.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
@@ -5920,6 +6018,14 @@ fn refresh_in_place_impl(
         }
     }
 
+    // T1.1k：前台墙钟预算（后台 None = 必须做完）。见 fg_round_budget_us 的注释。
+    let fg_deadline = if background {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_micros(fg_round_budget_us()))
+    };
+    let fg_aborted = AtomicBool::new(false);
+    let fg_ticks = std::sync::atomic::AtomicUsize::new(0);
     let t_walk = Instant::now();
     {
         let dir_blob_snapshot = index.dir_blob();
@@ -5933,6 +6039,15 @@ fn refresh_in_place_impl(
             },
             &cancel,
             |path, info| {
+                // T1.1k：前台墙钟预算 —— 每 256 次回调看一次表，超时就置 cancel 让遍历收尾
+                // （fastwalk 在每个目录边界检查 cancel）。整轮结果会被作废，绝不半套应用。
+                if let Some(deadline) = fg_deadline {
+                    if fg_ticks.fetch_add(1, Ordering::Relaxed) % 256 == 0 && Instant::now() > deadline
+                    {
+                        fg_aborted.store(true, Ordering::Relaxed);
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
                 // T1.1f：只看最后一段（祖先链在进遍历前/下行时已判定不剪枝），
                 // 语义与 is_pruned 等价但省掉「整条路径 × 全部噪声目录」的重复比较。
                 if is_pruned_entry(path) {
@@ -5994,6 +6109,27 @@ fn refresh_in_place_impl(
     }
 
     let walk_us = t_walk.elapsed().as_micros();
+    if fg_aborted.load(Ordering::Relaxed) {
+        // 前台预算耗尽：**整轮作废**（绝不把半个子树的枚举结果当成「其余都删了」）。
+        // 本轮脏目录原样回队列（journal 里也有一份，崩溃不丢），旧索引继续服务；
+        // 后台维护轮没有预算，会把这批真正做完。
+        *index.items_mut() = old_items;
+        *index.dirs_mut() = old_dirs;
+        for (k, _) in &dirty {
+            note_dirty(k);
+        }
+        index.incomplete_dirs = true;
+        STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+            eprintln!(
+                "[debug] foreground refresh aborted by budget: dirty={} walked_us={} budget_us={}",
+                dirty.len(),
+                walk_us,
+                fg_round_budget_us()
+            );
+        }
+        return false;
+    }
     if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
         eprintln!(
             "[debug] worklist={:?} walk={:?}ms walk_us={} (since start {:?}ms)",
@@ -15644,6 +15780,30 @@ mod tests {
         STATS_LAST_SWEEP_MS.store(0, Ordering::Relaxed);
     }
 
+    /// T1.1k：消化节奏必须能从 stats.json 观测（不靠日志）：积压/轮数/消化轮/窗口。
+    #[test]
+    fn stats_exposes_drain_observability() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *lock() = Some(Box::new(tiny_index()));
+        STATS_REFRESH_ROUNDS.store(41, Ordering::Relaxed);
+        STATS_DRAIN_ROUNDS.store(7, Ordering::Relaxed);
+        STATS_LAST_WINDOW_MS.store(250, Ordering::Relaxed);
+        let st = stats();
+        let json = st.to_json();
+        assert!(json.contains("\"refresh_rounds\":41"), "JSON 必须暴露 refresh_rounds：{json}");
+        assert!(json.contains("\"drain_rounds\":7"), "JSON 必须暴露 drain_rounds：{json}");
+        assert!(json.contains("\"last_window_ms\":250"), "JSON 必须暴露 last_window_ms：{json}");
+        assert!(json.contains("\"pending_dirty\":"), "JSON 必须暴露 pending_dirty：{json}");
+        let lines = st.to_lines();
+        assert!(lines.contains("\nrefresh_rounds: 41"), "逐行输出必须带 refresh_rounds");
+        assert!(lines.contains("\ndrain_rounds: 7"));
+        assert!(lines.contains("\nlast_window_ms: 250"));
+        assert!(lines.contains("\npending_dirty: "));
+        *lock() = None;
+        STATS_REFRESH_ROUNDS.store(0, Ordering::Relaxed);
+        STATS_DRAIN_ROUNDS.store(0, Ordering::Relaxed);
+        STATS_LAST_WINDOW_MS.store(0, Ordering::Relaxed);
+    }
     /// catch-up 分批大小：默认 512，环境变量可覆盖（0 = 不分批，仅供对照）。
     /// T1.1j：前台预算与积压消化策略（纯逻辑；环境变量口径与后台 catch-up 共用同一把锁）。
     /// T1.1j：全盘巡只允许后台档跑 —— 前台同步巡一次实测 20.0 s，会直接冻住用户操作。
@@ -15666,6 +15826,16 @@ mod tests {
         {
             let _a = EnvGuard::set("RUST_SEEK_FG_ITEM_BUDGET", "1234");
             assert_eq!(fg_item_budget(), 1234);
+        }
+        // T1.1k：墙钟预算可覆盖（验证/排障要把预算调到极小来复现「整轮作废」路径）
+        assert_eq!(fg_round_budget_us(), FG_ROUND_BUDGET_US_DEFAULT);
+        {
+            let _b = EnvGuard::set("RUST_SEEK_FG_BUDGET_US", "1234");
+            assert_eq!(fg_round_budget_us(), 1234);
+        }
+        {
+            let _b = EnvGuard::set("RUST_SEEK_FG_BUDGET_US", "0");
+            assert_eq!(fg_round_budget_us(), FG_ROUND_BUDGET_US_DEFAULT, "非法值回落默认");
         }
         // 前台预算存在的意义就是「不许一次吃光积压」：必须远小于现场见到的 10k 量级
         assert!(fg_dir_batch() < 4096, "前台批量必须是一轮内可完成的量级");
