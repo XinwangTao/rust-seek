@@ -4382,6 +4382,36 @@ fn note_dirty(dir: &str) {
     mark_pending_and_nudge();
 }
 
+/// T1.1v：**一批事件一次入队**。监听每次缓冲区读可能带来成百上千个事件；
+/// 逐个 `note_dirty_named` 意味着每事件一次 DIRTY 加锁 + 一次 condvar 唤醒 + 一次队列插入。
+/// 批量口把「加锁/唤醒」摊到整批一次，并把同一目录的重复事件就地合并。
+fn note_dirty_batch(items: Vec<(String, Option<String>)>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut queued = false;
+    dirty_with(|q| {
+        for (dir, name) in items.iter() {
+            let d = normalize_dir_key(dir);
+            if is_pruned(Path::new(&d)) {
+                continue;
+            }
+            match name {
+                Some(n) if is_valid_event_name(n) => {
+                    dirty_queue_name(q, &d, n);
+                }
+                _ => {
+                    dirty_queue_dir(q, &d, true);
+                }
+            }
+            queued = true;
+        }
+    });
+    if queued {
+        mark_pending_and_nudge();
+    }
+}
+
 /// 记一个「监听直接给出了具体子项名」的脏目录：定点 stat 路径的输入。
 ///
 /// `note_dirty` 与它的先后顺序不影响结果：full 单调优先（一旦整目录重枚举，
@@ -4616,6 +4646,8 @@ fn collect_changes(root: &str, buf: &[u8]) {
     const ACTIONS: [u32; 4] = [1, 2, 4, 5];
     // 一批事件的脏目录攒起来，末尾一次性追加进变更日志（一次 write，不是每事件一次）
     let mut batch: Vec<String> = Vec::new();
+    // T1.1v：本缓冲区的 (目录, 名字) 事件先攒着，末尾一次性入队
+    let mut events: Vec<(String, Option<String>)> = Vec::new();
     let mut off = 0usize;
     loop {
         if off + 12 > buf.len() {
@@ -4642,7 +4674,7 @@ fn collect_changes(root: &str, buf: &[u8]) {
                     // T1.1h：名字本身就是「哪个子项变了」的答案——热目录靠它做定点 stat，
                     // 不再每轮 FindNextFile 整棵重枚举。RENAMED_OLD/NEW 会各记一条名字，
                     // 旧名 stat 不到 ⇒ DEL、新名 stat 得到 ⇒ SET，一对事件正好覆盖改名。
-                    note_dirty_named(&dir, &full[i + 1..]);
+                    events.push((dir.clone(), Some(full[i + 1..].to_string())));
                     batch.push(dir);
                 }
             }
@@ -4651,6 +4683,9 @@ fn collect_changes(root: &str, buf: &[u8]) {
             break;
         }
         off += rec.NextEntryOffset as usize;
+    }
+    if !events.is_empty() {
+        note_dirty_batch(events);
     }
     if !batch.is_empty() {
         journal_append_dirty(&batch);
