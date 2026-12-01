@@ -589,6 +589,8 @@ fn catchup_batch_env() -> Option<usize> {
 }
 
 /// 固定批大小（测试/排障口径；未配置时返回默认值）。
+/// 生产路径走 `catchup_batch_limit`（自适应），这里只给单测一个确定的默认值口径。
+#[cfg_attr(not(test), allow(dead_code))]
 fn catchup_batch_dirs() -> usize {
     catchup_batch_env().unwrap_or(CATCHUP_BATCH_DIRS_DEFAULT)
 }
@@ -5471,7 +5473,7 @@ fn refresh_in_place_impl(
     }
     let started = now_unix();
     // T1.1h：hint 拆成三部分——盘根展开只看目录键，定点 stat 还需要名字与阈值。
-    let (hint_dirs, mut hint_names, hint_limits) = match hint {
+    let (hint_dirs, hint_names, hint_limits) = match hint {
         Some(h) => (Some(h.dirs), h.names, h.limits),
         None => (None, HashMap::new(), None),
     };

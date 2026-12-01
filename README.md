@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-6.0.0-brightgreen)
+![Version](https://img.shields.io/badge/version-6.0.1-brightgreen)
 
 ---
 
@@ -62,6 +62,16 @@ Most search tools are either too slow, too complex, or require a runtime environ
 
 - 缓存格式升到 **v8**：升级后索引会重建一次；**回滚到 5.x 也会重建**。
 - `--install-mcp` 只对已存在配置文件的客户端生效（不会替你创建客户端目录）。
+
+### v6.0.1 补丁（2026-12-01）
+
+全量验证（375 单测 ×10 轮、门禁 ×3、MCP 34 项、600 万条目规模基准、发布物 SHA 复核）中定位并修复 3 个问题：
+
+- **delta 快路径可能返回脏结果**：自压缩用 tmp+rename 换掉整份 delta 时，若新旧长度相同且时间戳落在同一刻度，仅靠「长度+mtime」会误判为未变，覆盖层会保留旧路径历史。现在快路径要求**长度 + 时间戳 + 内容指纹（首尾 32 B 哈希）**三者一致。
+- **重启/升级后首个零命中变慢（实测 7.5 s）**：刚启动时 delta 尚未建立，判定逻辑要求 delta 已加载才可信，于是退回全盘遍历。现在「base 新鲜 + 写者心跳存活」同样视为可信（实测降至 98 ms）。
+- 两处墙钟硬断言导致的测试偶发失败（并发测试会写全局统计、并行构建会拖长墙钟）。
+
+无兼容性变更：v8 缓存格式与 6.0.0 完全一致，可原地升级。
 
 ---
 
