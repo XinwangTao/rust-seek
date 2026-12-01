@@ -1371,7 +1371,15 @@ pub fn query_with<M: ItemMatcher + ?Sized>(
     max: usize,
     budget: Option<Duration>,
 ) -> Option<(Vec<Hit>, u64, u128, bool, bool)> {
+    // T1.1o：把「等锁」单独量出来（刷新轮持锁是查询延迟的唯一可疑来源）。
+    let t_lock = Instant::now();
     let guard = lock();
+    let lock_us = t_lock.elapsed().as_micros() as u64;
+    STATS_QUERY_LOCK_US.store(lock_us, Ordering::Relaxed);
+    let prev_max = STATS_QUERY_LOCK_MAX_US.load(Ordering::Relaxed);
+    if lock_us > prev_max {
+        STATS_QUERY_LOCK_MAX_US.store(lock_us, Ordering::Relaxed);
+    }
     let index = guard.as_ref()?;
     touch_index();
     let start = Instant::now();
@@ -2024,6 +2032,10 @@ pub struct IndexStats {
     pub churn_cooling: usize,
     /// T1.1n：因 churn 积压过高而推迟的全盘巡次数（推迟不会丢，等 churn 退了再巡）
     pub sweeps_deferred: u64,
+    /// T1.1o：最近一次查询等索引锁的耗时（微秒）
+    pub query_lock_us: u64,
+    /// T1.1o：进程内查询等锁的最大耗时（微秒）
+    pub query_lock_max_us: u64,
     /// T1.1e：内存覆盖层条目数（added + removed）。超过阈值会触发 base compaction，
     /// 是「热查询为什么变慢 / 什么时候会自愈」的观测入口。
     pub overlay_entries: usize,
@@ -2052,6 +2064,7 @@ impl IndexStats {
                 "\"pending_dirty\":{},\"refresh_rounds\":{},\"drain_rounds\":{},\"last_window_ms\":{},",
                 "\"keeper_wakes\":{},\"slot_busy\":{},\"refresh_skipped\":{},\"rate_limited\":{},",
                 "\"churn_cooling\":{},\"sweeps_deferred\":{},",
+                "\"query_lock_us\":{},\"query_lock_max_us\":{},",
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
@@ -2088,6 +2101,8 @@ impl IndexStats {
             self.rate_limited,
             self.churn_cooling,
             self.sweeps_deferred,
+            self.query_lock_us,
+            self.query_lock_max_us,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2099,7 +2114,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2133,6 +2148,8 @@ impl IndexStats {
             self.rate_limited,
             self.churn_cooling,
             self.sweeps_deferred,
+            self.query_lock_us,
+            self.query_lock_max_us,
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
@@ -2205,6 +2222,8 @@ pub fn stats() -> IndexStats {
         rate_limited: STATS_RATE_LIMITED.load(Ordering::Relaxed),
         churn_cooling: CHURN_COOLING.load(Ordering::Relaxed),
         sweeps_deferred: STATS_SWEEPS_DEFERRED.load(Ordering::Relaxed),
+        query_lock_us: STATS_QUERY_LOCK_US.load(Ordering::Relaxed),
+        query_lock_max_us: STATS_QUERY_LOCK_MAX_US.load(Ordering::Relaxed),
         ext_index,
         ext_index_ms,
         ext_index_postings,
@@ -3565,6 +3584,10 @@ static CHURN: Mutex<Option<HashMap<String, ChurnEntry>>> = Mutex::new(None);
 static CHURN_COOLING: AtomicUsize = AtomicUsize::new(0);
 /// T1.1n：churn 期间被推迟的全盘巡次数。
 static STATS_SWEEPS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// T1.1o：查询等索引锁的耗时（微秒，最近一次）与历史最大值。
+/// 这是「刷新持锁 → 查询变慢」链条上唯一缺的一环度量：没有它只能猜。
+static STATS_QUERY_LOCK_US: AtomicU64 = AtomicU64::new(0);
+static STATS_QUERY_LOCK_MAX_US: AtomicU64 = AtomicU64::new(0);
 const CHURN_MAX_ENTRIES: usize = 20_000;
 const CHURN_RESEED_MAX: usize = 512;
 
