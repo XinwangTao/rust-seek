@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-5.14.0-brightgreen)
+![Version](https://img.shields.io/badge/version-6.0.0-brightgreen)
 
 ---
 
@@ -26,6 +26,42 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - 🎯 **Full regex support** — powered by Rust's battle-tested `regex` crate
 - 🖥️ **Native GUI** — built with `egui`, renders at 60fps with zero web bloat
 - 📦 **Zero dependencies for the user** — one `.exe`, runs anywhere on Windows
+
+---
+
+---
+
+## 🚀 v6.0.0：性能与 AI 友好的全面升级
+
+> 基于真实生产环境实测（360 万条目 / 590 MB 索引）。完整验收记录见 [docs/optimization/FINAL-ACCEPTANCE.md](docs/optimization/FINAL-ACCEPTANCE.md)。
+
+### 相对 v5.14.0 的量化收益
+
+| 指标 | v5.14.0 | v6.0.0 |
+|---|---:|---:|
+| 写者空闲 CPU | 110–125% 单核 | **1.60%**（约 70×） |
+| 冷启动载入 | 91–108 ms（冷页） | **0 ms** |
+| 单轮增量刷新 | 165–967 ms | **17–36 ms** |
+| 缓存整份重写 | 每 ~2 分钟 460 MB | **0**（追加式 delta） |
+| 带后缀查询扫描条目 | 362 万 | **4.1 万（−98.9%）** |
+| 内存占用 | 575–624 MB | **176–191 MB** |
+| 隐藏窗口 CPU | 97.5%（UI 自旋） | **0%** |
+
+### 新增能力
+
+- **索引架构（缓存格式 v8）**：base 冻结 + 只追加 delta 段 + 覆盖层/墓碑；delta 自压缩（64 段 / 4 MB）；覆盖层上限 5 万条触发后台 base compaction；查询按 roots 前缀二分。
+- **冷启动解耦**：写者声明「可信 UTF-8」+ 写入内容哈希，读者跳过全量校验、后台哈希兜底（不匹配则重建，绝不返回坏数据）。**v8 缓存不能被 5.14 及更早版本读取。**
+- **增量刷新提速**：监听器拿到的文件名直接用于定点 stat（不再整棵重枚举热目录）；归并式净变化计算；自适应去抖窗口；repack / compaction 移出刷新路径。
+- **扩展名倒排**：带 `exts` 的查询只扫命中条目。
+- **闭环自适应 QoS**：Turbo / Balanced / Eco / Freeze 四档 + 5 s 滞回 + 全屏/电池感知；维护步长 30/60/120 s；`seek --telemetry --json` 可读整机状态。
+- **AI 友好（MCP 6 工具）**：`search_files` / `search_text` / `list_drives` / `index_stats` / `read_snippet` / `recent_modified_files`；compact 输出（目录前缀树，最坏分布省 **62%**）、`max_output_chars` 硬上限 + `next_cursor` 分页、相关性排序、结构化错误（`code/hint/suggestion`）。
+- **一键接入**：`seek --install-mcp`（支持 dry-run、幂等、自动备份）。
+- **用户友好**：右侧预览抽屉、中文拼音首字母/全拼/路径缩写容错、`Ctrl+K` 动作面板、通俗状态胶囊 + 三档性能预设、首次启动引导、结果列表虚拟化。
+
+### 升级注意
+
+- 缓存格式升到 **v8**：升级后索引会重建一次；**回滚到 5.x 也会重建**。
+- `--install-mcp` 只对已存在配置文件的客户端生效（不会替你创建客户端目录）。
 
 ---
 
@@ -361,7 +397,7 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
 - 单测 18 项（引号、未闭合引号、通配符锚定/不跨分隔符、OR、否定、路径词、大小写、
   字段宏、as_simple_literal 降级规则、孤立算子容错等）。
 
-### 命令行搜索 `seek.exe`（v5.14.0，ES.exe 风格）
+### 命令行搜索 `seek.exe`（v6.0.0，ES.exe 风格）
 
 发布包里除 `rust-seek.exe`（GUI/托盘）外还有 **`seek.exe`**：**console 子系统**，
 PowerShell / cmd 会正常等待、能捕获 stdout、退出码可判断，适合脚本与 Agent。
