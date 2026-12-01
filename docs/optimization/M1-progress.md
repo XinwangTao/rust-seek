@@ -913,6 +913,34 @@ pwsh -File target/t11i-tools/run-gate.ps1 -Runs 6 -SleepSec 20 -Tag t11i        
 ⇒ `bench_mcp.ps1` 每轮都新起一个 MCP 进程、warmup 只有 2 次，测到的 p95 会被「首查询冷页 + 后台校验启动」拉高。
 **这不是产品回归**，是验收脚本口径问题。修复建议（下轮）：`bench_mcp.ps1` 的 warmup 默认改成 ≥5 次，并在报告中同时给出「稳态 p95（去掉前 3 次）」与「含冷启动 p95」。
 
+
+## 22. v6.0.0 正式发布（2026-12-01 08:41 UTC，Lead）
+
+### 发布结果
+
+| 项 | 值 |
+|---|---|
+| Release | **v6.0.0**（Latest，非 draft / 非 prerelease） |
+| URL | https://github.com/XinwangTao/rust-seek/releases/tag/v6.0.0 |
+| 标签 | `v6.0.0`（annotated，已推送） |
+| CI | Release workflow **completed / success**（4m57s，x64 + arm64 双腿） |
+| 产物 | `rust-seek_6.0.0_windows_x64.zip`（6.39 MB）/ `..._x64.exe`（10.71 MB）/ `..._arm64.zip`（6.03 MB）/ `..._arm64.exe`（9.31 MB）/ `latest.json` |
+| 自动更新清单 | `latest.json` 已发布且可解析：version=6.0.0，x86_64 `f0d1fb0d…`、aarch64 `668762ce…` |
+
+### 版本号与元数据
+- `Cargo.toml` / `Cargo.lock` / README 徽章与 CLI 段落全部升到 **6.0.0**；CI 的「tag == Cargo.toml」与「Cargo.lock 同步」两道闸门均通过。
+- README 新增「v6.0.0：性能与 AI 友好的全面升级」章节（收益表 + 新增能力 + 升级注意）。
+
+### 本地部署与验收（同版本）
+- 安装位 `F:\整理\03-Rust项目\rust-seek\target\release\rust-seek.exe`：`FileVersion = 6.0.0`，sha `C678902F…`，备份 `rust-seek.exe.bak-20261201-085…`。
+- `seek --version` → **rust-seek 6.0.0**。
+- 门禁（v6.0.0 构建）：hot P95 **24.31 ms** / zero P95 **6.18 ms** / **load_ms 0.00** / cli 163 ms → **4 PASS**；MCP 工具套件 **34/34 PASS**。
+
+### 发布后观察（如实记录）
+1. **首次启动有一次大 catch-up**：新 exe 安装后第一轮刷新耗时 **20.4 s**（journal 821 KB，一次 reconciliation），完成后 journal 复位到 ~100 KB，刷新降到 **49–125 ms**。属「换二进制后追赶积压变更」的一次性成本，不是稳态回归。
+2. **CPU 随 ambient churn 波动**：同一构建实测 **1.6%（干净空闲）/ 4.4%（有并发 I/O）**。
+3. 缓存格式 v8 与旧二进制不兼容（详见 §15），升级/回滚都会重建一次索引。
+
 ## T1.1 Delta + 墓碑（O(变更量)）
 
 - 状态：**T1.1a（发布增量段）与 T1.1b（刷新 delta 化 + 事件合并去抖）已完成**，见上方两节；本节的 T1.1c 指「delta/journal 累积导致零命中劣化」的回归修复（见上节，已实现并隔离实测）；规划稿里的 T1.1c（compaction 策略 / v8 格式只读兼容）**仍待实施**，二者不是同一件事。
