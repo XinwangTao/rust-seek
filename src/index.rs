@@ -797,7 +797,9 @@ fn round_budget_us(background: bool) -> u64 {
     } else {
         fg_round_budget_us()
     };
-    base.saturating_mul(1u64 << ROUND_ABORT_STREAK.load(Ordering::Relaxed).min(3))
+    // 上限放到 32×（后台 80 ms → 2.5 s）：连续打断说明前面是「单个巨大目录」，
+    // 只有给足时间让它一轮做完，才不会陷入「每轮都被打断 → 永远没进展」的空转。
+    base.saturating_mul(1u64 << ROUND_ABORT_STREAK.load(Ordering::Relaxed).min(5))
 }
 
 fn drain_window_ms() -> u64 {
@@ -2771,11 +2773,16 @@ fn stamp_publish() {
 /// 监听缓冲区溢出（编译 / 装软件 / 杀毒全盘扫描时很常见）会把 `NEED_FULL_SCAN`
 /// 置真。维护循环每 30 秒一轮，如果每轮都真去巡一遍 30 万目录，磁盘就被钉在 100%。
 /// 加退避后最多每 5 分钟巡一次；期间索引仍可用，只是「零命中」会走兜底遍历。
+/// T1.1s：默认间隔从 300 s 提到 **1800 s**。
+///
+/// 巡盘一次要 stat 35 万个目录：现场实测 **25.5 s**，90 s 窗口里它一个人就吃掉 28% CPU，
+/// 还会和查询抢 IO（门禁 hot P95 21 → 37 ms 全发生在巡盘窗口内）。
+/// 巡盘只是「覆盖完整性」的安全网，不是日常路径；churn 已被排除后更没必要频繁巡。
 fn full_sweep_min_interval() -> u64 {
     std::env::var("RUST_SEEK_SWEEP_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(300)
+        .unwrap_or(1_800)
 }
 
 /// 实时输入用：**绝不在搜索路径上刷新**。
@@ -4305,6 +4312,16 @@ fn is_hidden_entry(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// 刷新失败回灌 / 名字信息不足以定点的路径）。
 fn note_dirty(dir: &str) {
     let dir = normalize_dir_key(dir);
+    // T1.1r：**在入口就丢掉永远不会进索引的目录**。
+    //
+    // 排除策略（T1.1q 的 temp/cache 子树、以及 node_modules/target/系统目录等）只在
+    // 刷新归一阶段生效；但监听事件先经过这里，会一路 mark_pending_and_nudge → 唤醒
+    // 事件刷新线程 → 每秒钟几次「刷新尝试」，而每一轮又把这些目录原样丢掉。
+    // 现场：`rate_limited=1193`（被速率闸挡掉的空转尝试）、写者 CPU 6.9–13.4%。
+    // 入口过滤后，这些事件连队列都不进、也不写 journal。
+    if is_pruned(Path::new(&dir)) {
+        return;
+    }
     dirty_with(|q| {
         dirty_queue_dir(q, &dir, true);
     });
@@ -4317,6 +4334,10 @@ fn note_dirty(dir: &str) {
 /// 后来再多的名字也不会把口径降级）。
 fn note_dirty_named(dir: &str, name: &str) {
     let dir = normalize_dir_key(dir);
+    // T1.1r：同 note_dirty —— 排除目录的事件在入口丢弃。
+    if is_pruned(Path::new(&dir)) {
+        return;
+    }
     if !is_valid_event_name(name) {
         // 名字无法安全拼回路径：整目录重枚举（宁可慢，不许假阴性）。
         note_dirty(&dir);
@@ -6088,6 +6109,12 @@ fn refresh_in_place_impl(
         // T1.1n：极端 churn 背压 —— 积压超阈值时降到涓流，别用长轮堵死查询。
         if let Some(trickle) = backpressure_limit(pending_backlog()) {
             dir_batch = dir_batch.min(trickle);
+        }
+        // T1.1r：连续被预算打断 ⇒ 上一轮在「单个巨大目录」上没走完。下一轮只放**一个**
+        // 目录进去（配合 32× 预算），保证它一定能做完，否则就是「每轮打断、零进展」的空转
+        // （现场实测：19 轮 / 90 s、单轮 0.88 s、delta 段一直是 0 —— 纯烧 CPU 不推进）。
+        if ROUND_ABORT_STREAK.load(Ordering::Relaxed) >= 2 && background {
+            dir_batch = 1;
         }
         let item_batch = if background { catchup_batch_items() } else { fg_item_budget() };
         if dir_batch > 0 {
