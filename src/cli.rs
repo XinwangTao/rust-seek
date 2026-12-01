@@ -288,6 +288,30 @@ fn emit(payload: &str, format: Format) -> i32 {
                 if let Some(h) = value.get("excluded_hint").and_then(Value::as_str) {
                     eprintln!("提示: {h}");
                 }
+                // 零命中 + 有根读不到：必须说出来。否则「无权限目录」与「真的没有」在纯文本
+                // 模式下完全同形（实测：C:/System Volume Information 只输出 exit 1，用户会以为
+                // 文件不存在）。--json 里本来就有 unreadable_roots，这里只是把它念出来。
+                if let Some(roots) = value.get("unreadable_roots").and_then(Value::as_array) {
+                    let list: Vec<&str> = roots.iter().filter_map(Value::as_str).collect();
+                    if !list.is_empty() {
+                        eprintln!(
+                            "提示: {} 个搜索根读不到（权限/不存在），结果可能不完整：{}",
+                            list.len(),
+                            list.join(", ")
+                        );
+                    }
+                }
+                // 只在当前目录找、且用户没显式给范围时，说一句 —— 否则「0 命中」与「别的目录里有」
+                // 无法区分（实测在空目录里跑 `seek --search Cargo.toml` 只得到 exit 1）。
+                if let Some(roots) = value.get("roots").and_then(Value::as_array) {
+                    if roots.len() == 1 {
+                        if let Some(r) = roots[0].as_str() {
+                            eprintln!(
+                                "提示: 只搜索了 {r}（默认是当前目录）；要搜别处用 --roots 或 --machine"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

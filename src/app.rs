@@ -684,14 +684,22 @@ fn format_entries(n: u64) -> String {
     }
 }
 
-/// 胶囊短文案：条目数 + 档位；qos.json 读不到时只显示「索引就绪」，不显示错误。
+/// 胶囊短文案：条目数 + 档位；文件读不到时如实说「状态不可读」。
+///
+/// 以前 qos.json 读不到就退回「索引就绪」——**明明没索引也这么说**，用户会以为已经建好、
+/// 于是把「整机搜索很慢」当成 bug。现在按数据可读性分开表述。
 fn capsule_label(data: &CapsuleData) -> String {
+    let entries = data.stats.as_ref().and_then(|s| s.entries);
     let Some(level) = data.qos.as_ref().and_then(|q| q.level) else {
-        return capsule_level_text(None).to_string();
+        return match entries {
+            Some(n) if n > 0 => format!("{} · 状态不可读", format_entries(n)),
+            _ => "索引准备中 / 状态不可读".to_string(),
+        };
     };
     let level_text = capsule_level_text(Some(level));
-    match data.stats.as_ref().and_then(|s| s.entries) {
-        Some(entries) => format!("{} · {}", format_entries(entries), level_text),
+    match entries {
+        Some(n) if n > 0 => format!("{} · {}", format_entries(n), level_text),
+        Some(_) => format!("索引准备中 · {}", level_text),
         None => level_text.to_string(),
     }
 }
@@ -2482,6 +2490,18 @@ impl App {
                             self.selected_paths.retain(|p| existing.contains(p.as_str()));
                         }
                         self.total_matches = self.live_matches; // already incremental
+                        // 搜索线程先发过一条「为什么没结果」的原因（盘拔出 / 目录不存在 / 无权限），
+                        // 紧接着的 Done 会把它覆写成「未找到结果（0ms，扫描 0 项）」—— 用户永远看不到
+                        // 真实原因。这里把那条原因留住，拼在结论前面。
+                        let prior = self.status.clone();
+                        let prior_reason = if self.results.is_empty()
+                            && !prior.starts_with("未找到结果")
+                            && !prior.is_empty()
+                        {
+                            Some(prior)
+                        } else {
+                            None
+                        };
                         self.status = if self.results.is_empty() {
                             // 零命中可能是「有目录默认不搜」造成的：提示只在本轮 roots 与
                             // 排除前缀确有交集时出现，拼在状态栏末尾（避免无关噪音）。
@@ -2489,6 +2509,10 @@ impl App {
                                 "未找到结果（{}ms，扫描 {} 项）· 范围 {}",
                                 ms, visited, scope
                             );
+                            let base = match prior_reason {
+                                Some(r) => format!("{r} · {base}"),
+                                None => base,
+                            };
                             match excluded_hint {
                                 Some(h) if !h.is_empty() => format!("{base} · {h}"),
                                 _ => base,
@@ -3266,6 +3290,35 @@ impl App {
                     .max(first)
                     .min(row_count - 1);
 
+                // ↑/↓ 选中要把选中行滚进视口：否则超过一屏后 selected_path 指到屏幕外，
+                // 用户按 Enter 打开的是「看不见的那条」。这里只在选中行完全在视口外时滚动，
+                // 已经在视口内就完全不动（避免每帧抢占用户的滚轮）。
+                if let Some(sel) = self.selected_path.as_deref() {
+                    if let Some(pos) = visible
+                        .iter()
+                        .position(|&i| self.results[i].path == sel)
+                    {
+                        let top = row_tops[pos];
+                        let bottom = row_tops[pos + 1];
+                        if top < viewport.min.y {
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(viewport.min.x, top),
+                                    egui::vec2(1.0, bottom - top),
+                                ),
+                                Some(egui::Align::Min),
+                            );
+                        } else if bottom > viewport.max.y {
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(viewport.min.x, top),
+                                    egui::vec2(1.0, bottom - top),
+                                ),
+                                Some(egui::Align::Max),
+                            );
+                        }
+                    }
+                }
                 // 顶部不可见行一次性占位（不逐行 add_space，避免 O(2000) 次调用）
                 ui.add_space(row_tops[first]);
                 let start_y = ui.cursor().top();
@@ -5237,19 +5290,25 @@ mod capsule_preset_tests {
     }
 
     #[test]
-    fn capsule_label_falls_back_to_ready_without_qos_json() {
+    /// 读不到 qos.json 时**不能**再谎称「索引就绪」：要按 stats 里是否真有条目分开说。
+    /// （实测审计：完全没有索引时胶囊也显示「索引就绪」，用户会以为建好了。）
+    fn capsule_label_is_honest_without_qos_json() {
         let only_stats = CapsuleData {
             qos: None,
             stats: parse_stats_view(&stats_bytes()),
         };
-        assert_eq!(capsule_label(&only_stats), "索引就绪");
-        assert_eq!(capsule_label(&CapsuleData::default()), "索引就绪");
-        // qos.json 存在但 level 不合法：同样降级，不显示错误
+        let with_entries = capsule_label(&only_stats);
+        assert!(with_entries.contains("万文件") || with_entries.contains("文件"), "应显示条目数: {with_entries}");
+        assert!(with_entries.contains("状态不可读"), "应如实说状态不可读: {with_entries}");
+        assert!(!with_entries.contains("索引就绪"), "不得谎称就绪: {with_entries}");
+        // 什么都没有：既没有 qos 也没有 stats
+        assert_eq!(capsule_label(&CapsuleData::default()), "索引准备中 / 状态不可读");
+        // qos.json 存在但 level 不合法：同样按「状态不可读 + 条目数」表述，不显示错误串
         let bad_level = CapsuleData {
             qos: parse_qos_view(br#"{"level":"warp-speed"}"#),
             stats: None,
         };
-        assert_eq!(capsule_label(&bad_level), "索引就绪");
+        assert_eq!(capsule_label(&bad_level), "索引准备中 / 状态不可读");
     }
 
     // --- qos.json / stats.json 解析容错 ---

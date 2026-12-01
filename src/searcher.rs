@@ -253,6 +253,14 @@ fn sniff_utf16(data: &[u8]) -> Option<bool> {
     None
 }
 
+/// 把一段字节按「BOM → 无 BOM 的 UTF-16 → UTF-8 → GBK → windows-1252」解成文本。
+///
+/// 公开给预览面板复用：预览原来直接用 `String::from_utf8_lossy`（+ 一个二进制嗅探），
+/// 结果 **GBK 中文 txt 和 UTF-16LE 文本都被判成「二进制文件」**，而搜索侧明明能解。
+pub fn decode_text(bytes: &[u8]) -> String {
+    decode(bytes)
+}
+
 /// Detect encoding from a small sample, then decode the full buffer once
 fn decode(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {

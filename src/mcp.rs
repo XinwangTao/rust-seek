@@ -439,6 +439,9 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+    // 未识别的参数名**不能静默忽略**：`rootss` 这种拼错会让搜索范围悄悄退回工作目录，
+    // 调用方看到的却是「正常结果」。在结果里加一条加性警告（不改既有字段/退出语义）。
+    let unknown_args = unknown_argument_names(name, &args);
     let body: Result<String, ToolError> = match name {
         "search_files" => run_search_files(&args),
         "search_text" => run_search_text(&args),
@@ -456,13 +459,80 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
             }
             Ok(v.to_string())
         }
-        other => return Err((-32602, format!("unknown tool: {other}"))),
+        other => {
+            return Err((
+                -32602,
+                format!(
+                    "unknown tool: {other}. Available: search_files, search_text, read_snippet, recent_modified_files, list_drives, index_stats"
+                ),
+            ))
+        }
     };
 
     Ok(match body {
-        Ok(text) => tool_ok_result(text),
+        Ok(text) => tool_ok_result(with_unknown_arg_warning(text, &unknown_args)),
         Err(e) => tool_error_result(&e),
     })
+}
+
+/// 该工具的合法参数名（与 tools/list 的 inputSchema 对齐）。
+fn known_argument_names(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "search_files" => &[
+            "pattern", "roots", "regex", "syntax", "exts", "max_results", "max_output_chars",
+            "include_hidden", "prune_system", "skip_dirs", "rank", "fresh", "use_index",
+            "include_excluded", "cursor", "output",
+        ],
+        "search_text" => &[
+            "pattern", "roots", "exts", "max_files", "max_matches_per_file", "max_output_chars",
+            "include_hidden", "prune_system", "skip_dirs", "use_index", "include_excluded",
+            "cursor", "output", "budget_ms", "case_sensitive",
+        ],
+        "read_snippet" => &[
+            "path", "start_line", "max_lines", "max_output_chars", "output",
+        ],
+        "recent_modified_files" => &[
+            "minutes", "max_results", "roots", "exts", "include_hidden", "prune_system",
+            "skip_dirs", "include_excluded", "max_output_chars", "cursor", "output",
+        ],
+        "index_stats" | "list_drives" => &[],
+        _ => &[],
+    }
+}
+
+fn unknown_argument_names(tool: &str, args: &Value) -> Vec<String> {
+    let known = known_argument_names(tool);
+    if known.is_empty() {
+        return Vec::new();
+    }
+    let Some(obj) = args.as_object() else { return Vec::new() };
+    let mut out: Vec<String> = obj
+        .keys()
+        .filter(|k| !known.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
+/// 把「未识别参数」以加性字段塞进结果 JSON 顶层（`ignored_arguments`），
+/// 解析失败就原样返回 —— 绝不能因为加警告而破坏正常响应。
+fn with_unknown_arg_warning(text: String, unknown: &[String]) -> String {
+    if unknown.is_empty() {
+        return text;
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    let Some(obj) = v.as_object_mut() else { return text };
+    obj.insert(
+        "ignored_arguments".to_string(),
+        json!({
+            "names": unknown,
+            "hint": "这些参数名不是该工具的合法参数（已被忽略）；拼错会让搜索范围/过滤条件悄悄失效",
+        }),
+    );
+    v.to_string()
 }
 
 // ---------- 工具结果渲染（T3.1 / T3.2 收口） ----------

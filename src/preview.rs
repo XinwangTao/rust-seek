@@ -185,7 +185,10 @@ pub fn read_preview(path: &Path) -> PreviewData {
             modified,
         );
     }
-    let text = String::from_utf8_lossy(&prefix);
+    // 复用搜索侧的完整解码链（BOM / UTF-16 / UTF-8 / GBK / windows-1252）。
+    // 之前这里只做 `from_utf8_lossy`：**GBK 中文 txt 与 UTF-16LE 文本会显示成乱码甚至被判二进制**，
+    // 而同一份文件在搜索结果里能正常匹配中文 —— 两处口径必须一致。
+    let text = crate::searcher::decode_text(&prefix);
     let (lines, more_lines) = text_lines(&text, MAX_PREVIEW_LINES);
     let truncated = more_lines || size > prefix.len() as u64;
     PreviewData::new(path, PreviewKind::Text { lines, truncated }, size, modified)
