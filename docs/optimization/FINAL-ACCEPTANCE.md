@@ -132,6 +132,44 @@ pwsh scripts/acceptance/bench_scale.ps1           # 600 万条目合成索引
 
 > 复核期间观察：探针与验收脚本本身会制造大量 ambient 文件变更，部署写者会追赶这些变更（catch-up 刷新 1–4 s、随后一次 base compaction 把 overlay 折进 base）。因此**CPU 采样的上下文比数值本身更重要**——干净窗口 1.60%、工具同时运行 2.6–6%，两者都如实记录。
 
+
+## 24. 全量验证（2026-12-01 12:0x–13:2x，Lead）
+
+### 24.1 验证矩阵与结果
+
+| 组 | 项 | 命令 | 结果 |
+|---|---|---|---|
+| A | CI 同款构建闸门 | `cargo build --release --locked` | ✅ exit 0 |
+| A | 单元测试 | `cargo test --lib` | **375 passed / 0 failed**（连跑 10 次全绿） |
+| B | 性能门禁 ×3（部署后含重启） | `bench_mcp.ps1` + `verify.ps1` | hot 27.88 / 24.19 / 24.50；zero 7.84 / 6.76 / 8.62 → **4 PASS** |
+| C | MCP 6 工具套件 | `test_mcp_tools.ps1` | **34/34 PASS** |
+| C | CLI 面 | `--version/--drives/--stats/--telemetry/--install-mcp --dry-run/--search/--grep/--count` | 全部正常；`--version` = 6.0.0；无结果退出码 1；`--install-mcp --dry-run` 本机 plans=[] exit 2（无客户端配置文件） |
+| D | 600 万条目规模 | `bench_scale.ps1`（干净窗口） | hit P95 **14.85 ms**、zero P95 **17.55 ms**、dense P95 10.30 ms |
+| D | 真实索引刷新探针 | `live_refresh_cost_probe` | 1 脏目录 P50 0.46–0.76 ms / P95 0.76–8.05 ms（100 万 / 290 万条目） |
+| E | 运行时健康（稳定后 3 窗口） | `Get-Process` 差分 + stats | CPU **1.56% / 1.66% / 0.57%**；WS 195–285 MB；`load_ms=0`；`cache_corrupt=false` |
+| F | 发布物完整性 | 下载 release x64 exe | SHA256 **与 latest.json 完全一致**（f0d1fb0d…），大小 10.22 MB，`--version` → `rust-seek 6.0.0` |
+| G | 重启后首个零命中 | `seek --search <不存在>` | **98 ms**（修复前 7.5 s） |
+
+### 24.2 验证中发现并修复的三个问题（均已提交 `6573b40`）
+
+1. **delta 快路径的内容指纹缺失（真正确性缺陷）**
+   - 现象：`delta_incremental_falls_back_on_rewrite_and_truncation` 10 轮挂 4 轮。
+   - 根因：`attach_delta_overlay` 只用 `(长度, mtime)` 判断「delta 没变」。compaction 用 tmp+rename 换掉整份文件时，若新旧**长度相同**且时间戳落在同一时钟刻度，就会被误判成未变 ⇒ 覆盖层保留旧文件历史 ⇒ **旧路径永久可见（脏结果）**。
+   - 修复：新增 `delta_guard`（首 32 B + 末 32 B 哈希），快路径要求「长度 + 时间戳 + 内容指纹」三者一致；增量追加后同步刷新指纹。
+2. **重启/升级后首个零命中毒打全盘遍历**
+   - 现象：部署后第一次门禁 zero P95 = **7,551 ms**。
+   - 根因：刚启动时 delta 还没建立（base 发布后第一笔变更才创建），`delta_fresh()` 要求 `delta_state == Loaded` ⇒ 判为「不可信」⇒ 零命中退回整盘遍历。
+   - 修复：`delta_fresh()` 增加分支——**base 存在、写者心跳存活、且 base 在 max_age 内发布**时同样视为可信。实测重启后首个零命中 **98 ms**。
+3. **两处墙钟硬断言导致测试偶发失败**
+   - `compaction_timing_is_separate_from_refresh` 断言全局 `last_refresh_us` 等值（并发测试线程会写它）；`drive_root_expand_bulk_files_under_budget` 断言 200 ms 墙钟（机器有并行构建时必挂）。
+   - 修复：前者改为只断言「compaction 单独计时」，并注明「不覆盖 refresh 计时」是代码事实；后者放宽到 2 s（仍能抓住算法级回归），精确 200 ms 口径由部署后门禁考核。修复后 **10/10 全绿**。
+
+### 24.3 仍存在的观察（未修复，记录在案）
+
+- **偶发超长刷新**：3 个 1 分钟窗口里出现 1 次 `last_refresh_us = 26,898 ms`（其余窗口 21–109 ms）。触发条件未定，怀疑是「一次涌入数千个需要整目录枚举的脏目录」。已具备 `RUST_SEEK_DEBUG` 分段计时，下一轮可用带调试变量的隔离写者复现定位。
+- **Claude/Cursor 等客户端配置不存在** ⇒ `--install-mcp --dry-run` 在本机 plans=[]（exit 2），属预期；真写只在临时目录的 e2e 单测里验证过。
+- **UI 带内容预览的帧耗时**仍未端到端驱动（内容分支由单测覆盖）。
+
 ## 5. 已知限制（不影响收口，但需知悉）
 
 1. **v8 缓存不可被旧二进制读取**：回滚到 5.14 会触发一次 20–40 s 重建。
