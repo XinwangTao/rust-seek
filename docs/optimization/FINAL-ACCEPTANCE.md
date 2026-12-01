@@ -166,7 +166,7 @@ pwsh scripts/acceptance/bench_scale.ps1           # 600 万条目合成索引
 
 ### 24.3 仍存在的观察（未修复，记录在案）
 
-- **偶发超长刷新**：3 个 1 分钟窗口里出现 1 次 `last_refresh_us = 26,898 ms`（其余窗口 21–109 ms）。触发条件未定，怀疑是「一次涌入数千个需要整目录枚举的脏目录」。已具备 `RUST_SEEK_DEBUG` 分段计时，下一轮可用带调试变量的隔离写者复现定位。
+- ~~偶发超长刷新：`last_refresh_us = 26,898 ms`~~ **口径修正（2026-12-01 §25.2）**：该字段单位是**微秒**，26,898 µs = **26.9 ms**，属正常范围 —— 上一轮「27 s」是单位读错。真正被独立观测到的超长轮是 **12.3 s**，根因与修复见 §25。
 - **Claude/Cursor 等客户端配置不存在** ⇒ `--install-mcp --dry-run` 在本机 plans=[]（exit 2），属预期；真写只在临时目录的 e2e 单测里验证过。
 - **UI 带内容预览的帧耗时**仍未端到端驱动（内容分支由单测覆盖）。
 
@@ -177,3 +177,55 @@ pwsh scripts/acceptance/bench_scale.ps1           # 600 万条目合成索引
 3. **单个暴涨目录仍是硬下界**：一个目录若一轮内 >2000 个名字事件，回退整目录枚举（正确性优先）。
 4. **扩展名倒排是每进程惰性构建**（40–66 ms），短命 CLI 会付这笔钱；后续可持久化（v9）。
 5. **UI 带内容预览的帧耗时未单独测**（预览面板内容分支由单测覆盖）。
+
+## 25. v6.0.1 发布 + 长刷新定位（2026-12-01 下午）
+
+### 25.1 v6.0.1 发布与部署（Lead 亲验）
+
+| 项 | 结果 |
+|---|---|
+| 提交 / tag | `35e5cba` → annotated tag `v6.0.1`（`a66fb9c`） |
+| CI | Release run `46586836014` **success**（x64 + arm64 两条腿） |
+| Release | **Latest**（非 draft / 非 prerelease），published 2026-12-01T06:03:55Z，https://github.com/XinwangTao/rust-seek/releases/tag/v6.0.1 |
+| 产物 | zip x64 6,394,921 B / arm64 6,032,399 B；exe x64 10,715,136 B sha `fdba1033…`、arm64 9,307,648 B sha `dd082cb6…`；`latest.json` 570 B |
+| 发布物校验 | 下载 x64 exe，SHA256 **与 latest.json 逐字符一致**；zip 内 exe 与单文件 exe 同 sha；`--version` → `rust-seek 6.0.1` |
+| 部署 | 安装位已换 v6.0.1（备份 `rust-seek.exe.bak-20261201-1413…`）；启动存活、`load_ms=1`、`cache_corrupt=false`、启动**未**重建缓存 |
+
+### 25.2 「偶发超长刷新」的结论（含一处口径修正）
+
+**先修正上一轮的口径错误**：§24.3 记的「`last_refresh_us = 26,898 ms`」是**单位读错** —— 该字段是**微秒**，26,898 µs = **26.9 ms**，正常范围。真正被独立观测到的超长轮是 **12.3 s**（见 E1）。
+
+| 编号 | 手段 | 结果 |
+|---|---|---|
+| E1 | 只读采样生产 `stats.json`（14:09，分析工独立采样） | `last_refresh_us=12,311,706 µs`（**12.3 s**），同刻 `full_scans=0`、`last_sweep_ms` 未变 ⇒ **不是全盘巡**而是增量轮；journal 积压 5,150 → 10,566 个脏目录，其中 **10,173 个在 `F:/cache/temp`**（remotion / puppeteer 持续写入） |
+| E2 | 新探针 `live_sweep_round_probe`（真实 base 副本，隔离 LOCALAPPDATA） | 一次全盘 stat 巡轮 **20.02 s**：`stat_ms=20000`（619,975 个目录）、walk 8 ms ⇒ 巡盘本身 20 s 量级；且 `last_refresh_us` 会把巡轮一起算进去（口径污染；巡在后台线程，不是用户可见冻结） |
+| E3 | 新探针 `live_foreground_backlog_probe`（1,000 个重子树脏目录） | 修复前前台一轮 **917 ms**（不分批）；修复后 **146 ms**（前台预算 256 目录）。后台分批 45 轮 max **897 → 300 ms** |
+| E4 | 生产维护轮采样 | 积压万级时单轮 `last_refresh_us=1.19 s`；同期出现 `last_sweep_ms=40,028 ms` + 整份 publish 611 MB（churn 触发 watcher 溢出 → 后台巡 + 全量重写） |
+
+**根因（两条，均已量化）**：
+
+1. **catch-up 分批只 gate 在后台档**：前台（用户回车 / 零命中）一轮吃掉整个积压 —— 万级脏目录 × 单目录枚举成本 ⇒ 12 s 量级冻结。
+2. **消化速度追不上 churn**：维护循环 30 s 一轮 × 自适应批（会被压到 8–512 个目录），而 `F:/cache/temp` 每分钟产生数千脏目录 ⇒ 积压单调上涨，最后全砸在前台那一轮。
+
+### 25.3 T1.1j 修复（提交 `8b12130`）
+
+- **前台预算**：`fg_dir_batch()=256` 目录 / `fg_item_budget()=400k` 条目（`RUST_SEEK_FG_DIR_BATCH`、`RUST_SEEK_FG_ITEM_BUDGET` 可覆盖）；超出部分回脏队列 + journal，不丢不重。
+- **分批不再只看后台**：截断条件改为 `delta_mode`，预算按档位取（后台自适应 / 前台固定）。
+- **消化模式**：`drain_aware_window_ms`（积压超过一批 ⇒ 去抖窗口收紧到 250 ms）、`catchup_batch_limit_for(backlog)`（消化下限 256，**必须用本轮 `dirty.len()`** —— 刷新入口已把全局队列取走，用全局积压判定永远不触发）、维护循环有积压时 1 s 一轮、突发上限 12 轮。
+- **前台绝不同步巡盘**：`may_run_sync_sweep(allow, background)` 纯函数 + 单测（现状 `refresh_smart` 早已把巡甩后台，这条是防回归硬闸）。
+
+### 25.4 验证矩阵
+
+| 项 | 结果 |
+|---|---|
+| `cargo test --lib` | **380 passed / 0 failed**（375 + 5 个 T1.1j 用例） |
+| `cargo build --release --locked --bins` | exit 0，无 warning |
+| 门禁 ×3（部署后） | hot P95 **27.29 / 26.82 / 24.22 ms**、zero P95 **6.26 / 7.11 / 6.18 ms**、load_ms **0.00**、cli 163 ms → **PASS 4 ×3** |
+| 前台预算效果 | 同一 1,000 重目录积压：**917 → 146 ms** |
+| 运行时 | `cache_corrupt=false`、`last_sweep_ms=0`、`publish_count=0`、delta_seg 5–9、overlay 2.4 万 |
+
+### 25.5 仍未闭环（如实记录）
+
+- **消化节奏未在诱导 churn 下复现预期**：造 800 个新目录后实测轮间隔仍 ~10 s（预期 1 s 连轮）。怀疑 QoS stride 跳过（Eco 每 2 轮跳 1 次并 sleep 30 s）或 watcher 事件驱动路径没走维护循环，需加 `RUST_SEEK_DEBUG` 打点确认后再修 —— 本轮**不宣称**该条已生效。
+- **watcher 溢出 → 后台全盘巡（20–40 s）+ 整份 publish（611 MB）**仍会发生（churn 越大越容易），与 M1「缓存整份重写 = 0」门槛冲突，需要「巡盘分批/差量化」或「churn 目录冷却」的设计决策。
+- `F:/cache/temp`（remotion / puppeteer 临时目录）是否纳入索引属产品取舍：默认索引会持续消耗写者配额。
