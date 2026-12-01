@@ -472,7 +472,13 @@ pub fn is_excluded_path(path: &Path) -> bool {
 /// 路径是否落在「不索引前缀」里（大小写不敏感的前缀比较；调用方传的是 `/` 分隔路径）。
 fn in_excluded_prefix(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return false };
-    path_matches_prefixes(&s.replace('\\', "/").to_ascii_lowercase(), excluded_prefixes())
+    let lower = s.replace('\\', "/").to_ascii_lowercase();
+    // 单测可线程内覆盖前缀：保证 is_excluded_path 与 excluded_prefix_snapshot 同口径可测。
+    #[cfg(test)]
+    if let Some(v) = test_excluded_snapshot() {
+        return path_matches_prefixes(&lower, &v);
+    }
+    path_matches_prefixes(&lower, excluded_prefixes())
 }
 
 /// 纯逻辑：`/` 分隔、小写化的路径是否命中任一前缀（自身或后代，大小写不敏感）。
@@ -481,6 +487,87 @@ fn path_matches_prefixes(path_lower: &str, prefixes: &[String]) -> bool {
         let pl = p.to_ascii_lowercase();
         !pl.is_empty() && (path_lower == pl || path_lower.starts_with(&(pl + "/")))
     })
+}
+
+// ---------- T1.1q 排除口径：遍历侧 / 零结果提示 共用 ----------
+
+/// 一次查询内「默认不搜」前缀的快照（遍历回调与零结果提示必须用同一份）。
+///
+/// include_excluded = true 是显式逃生口：返回空集合 ⇒ 遍历与索引查询都不再套用排除。
+/// 其余情况返回当前默认前缀（<盘>/cache/{temp,tmp,.temp} + RUST_SEEK_EXCLUDE）。
+///
+/// 遍历线程不读全局状态：快照在调用线程取好后按值传进遍历回调，避免中途环境变化
+/// 让同一趟遍历前后口径不一。
+pub fn excluded_prefix_snapshot(include_excluded: bool) -> Vec<String> {
+    if include_excluded {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    if let Some(v) = test_excluded_snapshot() {
+        return v;
+    }
+    excluded_prefixes().clone()
+}
+
+/// 纯逻辑：路径是否落在给定前缀集合内（/ 分隔、大小写不敏感、整段匹配）。
+///
+/// 与 is_excluded_path 同口径，但不读全局状态：遍历侧用查询开始时的快照判定。
+pub fn path_in_excluded_prefixes(path: &Path, prefixes: &[String]) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    path_matches_prefixes(&s.replace('\\', "/").to_ascii_lowercase(), prefixes)
+}
+
+/// T1.1q 零结果的加性提示：本次查询确实有目录被默认排除时才给（否则 None）。
+///
+/// 不给提示的三种情况：有命中（不需要解释）、include_excluded=true（用户已显式要搜）、
+/// 排除列表为空（RUST_SEEK_INDEX_TEMP=1 或单测环境）。
+pub fn excluded_hint(prefixes: &[String]) -> Option<String> {
+    if prefixes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} 个目录默认不搜（<盘符>/cache/{{temp,tmp,.temp}} 与系统临时目录）；传 include_excluded=true / --include-excluded，或设 RUST_SEEK_INDEX_TEMP=1 可搜",
+        prefixes.len()
+    ))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 单测专用：本线程内把「默认不搜」前缀替换成指定集合。
+    ///
+    /// 用 thread_local 而不是进程级 env/锁：cargo test 每个用例一个线程，
+    /// 这样既不需要 RUST_SEEK_EXCLUDE（它在 OnceLock 里缓存了首值、且会污染并发用例），
+    /// 也不会影响同进程其它用例。
+    static TEST_EXCLUDED: std::cell::RefCell<Option<Vec<String>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn test_excluded_snapshot() -> Option<Vec<String>> {
+    TEST_EXCLUDED.with(|c| c.borrow().clone())
+}
+
+/// 单测专用：guard 存活期间本线程「排除生效」。
+#[cfg(test)]
+pub(crate) struct ExcludedPrefixGuard;
+
+#[cfg(test)]
+impl Drop for ExcludedPrefixGuard {
+    fn drop(&mut self) {
+        TEST_EXCLUDED.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// 单测专用：打开排除，前缀按 is_excluded_path 的口径规范化（小写、/ 分隔、去尾斜杠）。
+#[cfg(test)]
+pub(crate) fn set_test_excluded_prefixes(prefixes: &[&str]) -> ExcludedPrefixGuard {
+    let norm: Vec<String> = prefixes
+        .iter()
+        .map(|p| p.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    TEST_EXCLUDED.with(|c| *c.borrow_mut() = Some(norm));
+    ExcludedPrefixGuard
 }
 
 /// 路径中任意一段是整机噪声目录：回收站/系统还原/WinSxS，以及 node_modules、
@@ -815,5 +902,63 @@ mod t11q_tests {
         assert!(!path_matches_prefixes("f:/cache/tempfile/x", &p));
         assert!(!path_matches_prefixes("g:/cache/temp/x", &p));
         assert!(!path_matches_prefixes("f:/cache/temp", &[]));
+    }
+}
+
+#[cfg(test)]
+mod t11q_include_excluded_tests {
+    use super::*;
+
+    /// 逃生口语义：include_excluded=true ⇒ 两侧（遍历/索引）都不套用排除；默认仍要提示。
+    #[test]
+    fn snapshot_and_hint_follow_include_excluded() {
+        let _g = set_test_excluded_prefixes(&["F:/cache/temp"]);
+        assert_eq!(
+            excluded_prefix_snapshot(false),
+            vec!["f:/cache/temp".to_string()],
+            "默认必须返回排除前缀"
+        );
+        assert!(
+            excluded_prefix_snapshot(true).is_empty(),
+            "include_excluded=true ⇒ 不得再套用排除"
+        );
+        let hint = excluded_hint(&excluded_prefix_snapshot(false)).expect("排除生效时零命中应有提示");
+        assert!(hint.starts_with("1 个目录"), "提示要带目录数: {hint}");
+        assert!(hint.contains("include_excluded=true"), "提示要给出 MCP 逃生口: {hint}");
+        assert!(hint.contains("--include-excluded"), "提示要给出 CLI 逃生口: {hint}");
+        assert!(hint.contains("RUST_SEEK_INDEX_TEMP=1"), "提示要给出环境变量逃生口: {hint}");
+        assert!(excluded_hint(&excluded_prefix_snapshot(true)).is_none(), "显式要搜时不该再提示");
+        assert!(excluded_hint(&[]).is_none());
+    }
+
+    /// 遍历侧口径 = is_excluded_path 口径：整段前缀、大小写与分隔符不敏感、不吃同名前缀。
+    #[test]
+    fn path_in_excluded_prefixes_is_whole_segment_only() {
+        let p = vec!["f:/cache/temp".to_string()];
+        assert!(path_in_excluded_prefixes(Path::new("F:/cache/temp/a.txt"), &p));
+        assert!(path_in_excluded_prefixes(Path::new("F:\\cache\\TEMP\\a.txt"), &p));
+        assert!(!path_in_excluded_prefixes(Path::new("F:/cache/temp2/a.txt"), &p), "同名前缀不许误吃");
+        assert!(!path_in_excluded_prefixes(Path::new("F:/cache/tempx"), &p));
+        assert!(!path_in_excluded_prefixes(Path::new("F:/cache/temp/a.txt"), &[]));
+        // 与 is_excluded_path 用同一套前缀时结果必须一致（否则索引/遍历又分叉）
+        let _g = set_test_excluded_prefixes(&["F:/cache/temp"]);
+        for probe in ["F:/cache/temp/x", "F:/cache/temp", "F:/cache/temp2/x", "F:/cache/x"] {
+            assert_eq!(
+                path_in_excluded_prefixes(Path::new(probe), &excluded_prefix_snapshot(false)),
+                is_excluded_path(Path::new(probe)),
+                "{probe} 快照口径与 is_excluded_path 不一致"
+            );
+        }
+    }
+
+    /// 单测环境默认前缀为空（否则 %TEMP% 夹具会被误剪）：不该凭空产生提示。
+    #[test]
+    fn default_test_env_has_no_exclusions_and_no_hint() {
+        if std::env::var_os("RUST_SEEK_EXCLUDE").is_some() {
+            return; // 外部显式注入排除时跳过（那是另一套配置）
+        }
+        let snapshot = excluded_prefix_snapshot(false);
+        assert!(snapshot.is_empty(), "单测环境默认不排除: {snapshot:?}");
+        assert!(excluded_hint(&snapshot).is_none());
     }
 }

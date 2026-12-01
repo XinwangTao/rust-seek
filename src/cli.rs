@@ -45,6 +45,8 @@ pub const USAGE: &str = r#"Rust Seek CLI — 文件/内容搜索（与 GUI/MCP �
   --use-index         子目录查询也走索引
   --hidden            包含隐藏项
   --no-prune          不剪系统目录（Windows/Program Files…）
+  --include-excluded  连默认跳过的临时/缓存目录一起搜
+                      （<盘>/cache/{temp,tmp,.temp} 与系统临时目录；较慢）
   --json              输出完整 JSON（含索引可信度字段）
   --count             只输出命中数
 
@@ -98,6 +100,8 @@ struct Cli {
     use_index: bool,
     include_hidden: bool,
     prune_system: bool,
+    /// --include-excluded：连默认跳过的临时/缓存目录一起搜（逃生口）。
+    include_excluded: bool,
     format: Format,
     /// --install-mcp 专用：只打印计划，不写盘。
     install_dry_run: bool,
@@ -195,28 +199,7 @@ fn run(args: &[String]) -> i32 {
             } else {
                 cli.roots.clone()
             };
-            let mut args_json = json!({
-                "pattern": cli.pattern,
-                "regex": cli.regex,
-                "case_sensitive": cli.case_sensitive,
-                "roots": roots,
-                "max_results": cli.max,
-                "budget_ms": cli.budget_ms,
-                "include_hidden": cli.include_hidden,
-                "prune_system": cli.prune_system,
-                "use_index": cli.use_index,
-                "fresh": cli.fresh,
-            });
-            if cli.syntax {
-                args_json["syntax"] = json!(true);
-            }
-            if !cli.exts.is_empty() {
-                args_json["exts"] = json!(cli.exts);
-            }
-            if cli.mode == Mode::Grep {
-                // search_text 的参数名不同：max_files / budget_ms 一致，exts 一致
-                args_json["max_files"] = json!(cli.max);
-            }
+            let args_json = search_args_json(&cli, &roots);
             let result = if cli.mode == Mode::Search {
                 crate::mcp::cli_search_files(&args_json)
             } else {
@@ -231,6 +214,34 @@ fn run(args: &[String]) -> i32 {
             }
         }
     }
+}
+
+/// 把 CLI 选项映射成 MCP 工具参数（CLI 与 MCP 共用同一套实现，口径必须一致）。
+fn search_args_json(cli: &Cli, roots: &[String]) -> Value {
+    let mut args_json = json!({
+        "pattern": cli.pattern,
+        "regex": cli.regex,
+        "case_sensitive": cli.case_sensitive,
+        "roots": roots,
+        "max_results": cli.max,
+        "budget_ms": cli.budget_ms,
+        "include_hidden": cli.include_hidden,
+        "prune_system": cli.prune_system,
+        "include_excluded": cli.include_excluded,
+        "use_index": cli.use_index,
+        "fresh": cli.fresh,
+    });
+    if cli.syntax {
+        args_json["syntax"] = json!(true);
+    }
+    if !cli.exts.is_empty() {
+        args_json["exts"] = json!(cli.exts);
+    }
+    if cli.mode == Mode::Grep {
+        // search_text 的参数名不同：max_files / budget_ms 一致，exts 一致
+        args_json["max_files"] = json!(cli.max);
+    }
+    args_json
 }
 
 /// 输出结果；返回退出码（0 = 有结果，1 = 无结果）。
@@ -272,6 +283,10 @@ fn emit(payload: &str, format: Format) -> i32 {
                 if value.get("index_stale").and_then(Value::as_bool) == Some(true) {
                     eprintln!("提示: 索引快照可能过期（可加 --fresh 全盘重扫）");
                 }
+                // 零命中且本次确有目录被默认排除：纯文本模式也把逃生口说清楚（--count 不掺）。
+                if let Some(h) = value.get("excluded_hint").and_then(Value::as_str) {
+                    eprintln!("提示: {h}");
+                }
             }
         }
     }
@@ -298,6 +313,7 @@ fn parse_args(args: &[String]) -> Option<Cli> {
         use_index: false,
         include_hidden: false,
         prune_system: true,
+        include_excluded: false,
         format: Format::Plain,
         install_dry_run: false,
         install_client: None,
@@ -335,6 +351,7 @@ fn parse_args(args: &[String]) -> Option<Cli> {
             "--use-index" => cli.use_index = true,
             "--hidden" => cli.include_hidden = true,
             "--no-prune" => cli.prune_system = false,
+            "--include-excluded" => cli.include_excluded = true,
             "--json" => cli.format = Format::Json,
             "--count" => cli.format = Format::Count,
             "--roots" => {
@@ -750,4 +767,35 @@ fn ensure_console() {}
 /// 用法文本（seek.exe 无参数时打印）。
 pub fn usage() -> &'static str {
     USAGE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 逃生口必须能从命令行打开，并在 --help 里写清楚（否则用户只能靠 env 猜）。
+    #[test]
+    fn include_excluded_flag_is_parsed_and_documented() {
+        let cli = parse_args(&argv(&["--search", "x", "--include-excluded"])).expect("参数应可解析");
+        assert!(cli.include_excluded);
+        assert!(USAGE.contains("--include-excluded"), "--help 必须列出逃生口");
+        assert!(USAGE.contains("cache/{temp,tmp,.temp}"), "--help 要说明排除的是哪些目录");
+
+        let dflt = parse_args(&argv(&["--search", "x"])).expect("参数应可解析");
+        assert!(!dflt.include_excluded, "默认必须保持 false（两侧都排除）");
+    }
+
+    /// 逃生口要真的透传到 args_json，否则 MCP/CLI 共用实现拿不到。
+    #[test]
+    fn include_excluded_reaches_tool_args() {
+        let roots = vec!["F:/".to_string()];
+        let on = parse_args(&argv(&["--search", "x", "--include-excluded"])).expect("参数应可解析");
+        assert_eq!(search_args_json(&on, &roots)["include_excluded"], json!(true));
+        let off = parse_args(&argv(&["--search", "x"])).expect("参数应可解析");
+        assert_eq!(search_args_json(&off, &roots)["include_excluded"], json!(false));
+    }
 }

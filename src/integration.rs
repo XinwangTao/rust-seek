@@ -30,6 +30,9 @@ pub struct Bridge {
     pub clip_pending: AtomicBool,
     /// 暂停记录剪切板（托盘与面板共用；监听线程按此跳过入库）
     pub clip_paused: Arc<AtomicBool>,
+    /// 托盘菜单刚改过「开机自启」：置位后由 GUI 下一次可见帧重新探测实际机制
+    /// （托盘处理器不持有 App；GUI 不靠托盘勾选状态推断，避免显示与真实机制不一致）
+    pub autostart_dirty: AtomicBool,
 }
 
 impl Bridge {
@@ -40,6 +43,7 @@ impl Bridge {
             pending_show: AtomicBool::new(false),
             clip_pending: AtomicBool::new(false),
             clip_paused,
+            autostart_dirty: AtomicBool::new(false),
         }
     }
 
@@ -579,6 +583,7 @@ pub fn setup_tray(hotkey_label: &str, clip_label: Option<&str>, bridge: Arc<Brid
     let m_hide_search = MainThread(hide_search_item.clone());
     let m_clip_pause = MainThread(clip_pause_item.clone());
     let b_pause = bridge.clone();
+    let b_autostart_dirty = bridge.clone();
     tray_icon::menu::MenuEvent::set_event_handler(Some(move |ev: tray_icon::menu::MenuEvent| {
         if ev.id == m_show_id {
             b.toggle();
@@ -595,6 +600,9 @@ pub fn setup_tray(hotkey_label: &str, clip_label: Option<&str>, bridge: Arc<Brid
             m_clip_pause.with(|i| i.set_checked(next));
         } else if m_autostart.with(|i| ev.id == i.id()) {
             let next = !autostart_enabled();
+            // 失败也要通知 GUI 重探（非管理员点「开启」必被 schtasks 拒绝）：
+            // 界面一律以实际机制为准，不保留托盘里的乐观勾选态。
+            b_autostart_dirty.autostart_dirty.store(true, Ordering::Relaxed);
             if set_autostart(next).is_ok() {
                 m_autostart.with(|i| i.set_checked(next));
             }
@@ -766,9 +774,77 @@ fn remove_legacy_run() {
     }
 }
 
+/// 开机自启实际走的是哪种机制。
+///
+/// 正常安装应是「登录时触发、最高权限」的计划任务（`set_autostart(true)`）；
+/// HKCU\Run 是旧写法，登录时以普通权限启动——读 NTFS USN 变更日志需要管理员，
+/// 此时增量刷新退化为「目录监听 + 定期全盘巡兜底」，索引会更旧、偶尔更慢。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutostartMode {
+    /// 没开自启
+    None,
+    /// 只有计划任务（管理员权限，增量索引可用）
+    Task,
+    /// 只有 HKCU\Run（普通权限，降级）
+    LegacyRun,
+    /// 两者都在（登录时普通权限实例会先占单实例锁，计划任务实例可能起不来）
+    Both,
+}
+
+impl AutostartMode {
+    /// 是否降级：计划任务不是唯一机制（HKCU\Run 还在）。只认 LegacyRun / Both。
+    pub fn degraded(self) -> bool {
+        matches!(self, Self::LegacyRun | Self::Both)
+    }
+
+    /// 是否开了自启（任一种机制都算）。
+    pub fn enabled(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// 两个探测结果 → 模式。纯逻辑、不碰系统，便于单测覆盖四种组合。
+fn classify_autostart(task: bool, run: bool) -> AutostartMode {
+    match (task, run) {
+        (false, false) => AutostartMode::None,
+        (true, false) => AutostartMode::Task,
+        (false, true) => AutostartMode::LegacyRun,
+        (true, true) => AutostartMode::Both,
+    }
+}
+
+/// 当前自启机制（各探测一次：一次 schtasks 查询 + 一次注册表读取）。
+pub fn autostart_mode() -> AutostartMode {
+    classify_autostart(task_exists(), legacy_run_present())
+}
+
+/// 自启是否降级（只剩普通权限的 HKCU\Run，或它与计划任务并存）。
+pub fn autostart_degraded() -> bool {
+    autostart_mode().degraded()
+}
+
 pub fn autostart_enabled() -> bool {
     // 计划任务优先；老版本写在 HKCU\Run 里的也认（升级后第一次显示仍勾选）
-    task_exists() || legacy_run_present()
+    autostart_mode().enabled()
+}
+
+/// 修复自启的等价命令（需要用户在「管理员」终端里执行一次）。
+///
+/// 非管理员进程调用 `schtasks /Create /RL HIGHEST` 会被系统拒绝
+/// （`ERROR: Access is denied.`），所以 GUI 侧不能自己修，只能把命令交给用户。
+/// `/TR` 的引号按 cmd 的解析写成 `\"...\"`（exe 路径带空格也能正确落到任务里）。
+pub fn autostart_repair_command() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "rust-seek.exe".to_string());
+    repair_command(&exe)
+}
+
+/// 纯格式化（便于单测断言引号/参数顺序）。
+fn repair_command(exe: &str) -> String {
+    format!(
+        "schtasks /Create /TN {TASK_NAME} /TR \"\\\"{exe}\\\" --hidden\" /SC ONLOGON /RL HIGHEST /F"
+    )
 }
 
 /// 创建「登录时触发、最高权限」的计划任务。抽出来是为了让实机探针能用临时任务名验证参数转义。
@@ -939,6 +1015,67 @@ mod tests {
             with_suffix(MUTEX_BASE, " lead-t41 "),
             "Local\\RustSeek.SingleInstance.lead-t41"
         );
+    }
+
+    // --- 开机自启：机制分类 / 降级判定 ---
+
+    #[test]
+    fn classify_autostart_covers_all_four_combinations() {
+        // 计划任务 = 管理员（完整）；HKCU\Run = 普通权限（降级）；两者并存也算降级
+        assert_eq!(classify_autostart(false, false), AutostartMode::None);
+        assert_eq!(classify_autostart(true, false), AutostartMode::Task);
+        assert_eq!(classify_autostart(false, true), AutostartMode::LegacyRun);
+        assert_eq!(classify_autostart(true, true), AutostartMode::Both);
+        // 勾选框语义没变：任一机制存在就算「已启用」
+        assert!(!AutostartMode::None.enabled());
+        assert!(AutostartMode::Task.enabled());
+        assert!(AutostartMode::LegacyRun.enabled());
+        assert!(AutostartMode::Both.enabled());
+    }
+
+    #[test]
+    fn autostart_degraded_only_when_legacy_run_present() {
+        // 判据：计划任务不是唯一机制。纯 Task 与 None 都不该打扰用户。
+        let cases = [
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ];
+        for (task, run, expect) in cases {
+            let mode = classify_autostart(task, run);
+            assert_eq!(mode.degraded(), expect, "classify({task}, {run}) = {mode:?}");
+        }
+    }
+
+    #[test]
+    fn autostart_probe_functions_agree_with_mode() {
+        // 真实探测只读（一次 schtasks 查询 + 一次注册表读取），不建/不删任何任务。
+        // 只断言三个入口互相一致，不断言本机具体状态（机器差异不该让单测红）。
+        let mode = autostart_mode();
+        assert_eq!(autostart_enabled(), mode.enabled());
+        assert_eq!(autostart_degraded(), mode.degraded());
+    }
+
+    #[test]
+    fn repair_command_quotes_exe_and_requests_highest() {
+        // 用户要在「管理员」cmd 里原样粘贴：exe 路径整体带上引号后再放进 /TR 的引号里，
+        // 即 /TR "\"C:\path\exe\" --hidden"（cmd 解析后 schtasks 只收到一个 /TR 值）。
+        let cmd = repair_command(r"C:\Program Files\Rust Seek\rust-seek.exe");
+        assert!(
+            cmd.starts_with("schtasks /Create /TN RustSeek /TR \"\\\""),
+            "前缀不对: {cmd}"
+        );
+        assert!(
+            cmd.contains(r#"\"C:\Program Files\Rust Seek\rust-seek.exe\" --hidden"#),
+            "exe 引号不对: {cmd}"
+        );
+        // 参数顺序与 create_task 一致：登录触发 + 最高权限 + 覆盖旧任务
+        assert!(cmd.contains("/SC ONLOGON"));
+        assert!(cmd.contains("/RL HIGHEST"));
+        assert!(cmd.ends_with("/F"));
+        // 兜底路径（current_exe 失败）也不产出空命令
+        assert!(autostart_repair_command().contains("schtasks /Create /TN"));
     }
 
     fn decode(raw: &[u8]) -> String {

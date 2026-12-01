@@ -140,7 +140,7 @@ Whole-drive searches are served from an in-memory name index: the first such que
 The index is kept current by a directory-mtime based incremental refresh (sub-second: only subtrees whose directory LastWriteTime changed are re-enumerated), so newly created files are normally found without a full rebuild. \
 The result carries index_complete; if the index hit its entry cap on a very large machine, the call automatically falls back to a real walk and merges both result sets (source:\"index+walk\", index_complete:false) instead of returning a false negative. \
 A zero-hit index query, or one against an index that could not be refreshed for over a minute, also falls back to a real walk (source:\"index+walk\", index_stale:true) so files created after the snapshot are still found. \
-index_maybe_stale:true means the result is usable but files created/renamed after the index snapshot may be missing; pass fresh:true to force a fresh walk.",
+index_maybe_stale:true means the result is usable but files created/renamed after the index snapshot may be missing; pass fresh:true to force a fresh walk. A zero-hit result additionally carries excluded_hint when the default temp/cache exclusions applied; pass include_excluded:true (forces a filesystem walk) to search those directories too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,6 +153,7 @@ index_maybe_stale:true means the result is usable but files created/renamed afte
                     "max_results": { "type": "integer", "default": 100, "description": "Hard cap on returned files (1-2000). Traversal quits once reached." },
                     "include_hidden": { "type": "boolean", "default": false },
                     "prune_system": { "type": "boolean", "default": true, "description": "Skip whole-machine noise: C:\\Windows, Program Files, ProgramData, $Recycle.Bin and similar directories directly under a drive root. Set false to traverse them (much slower)." },
+                    "include_excluded": { "type": "boolean", "default": false, "description": "Also search the temp/cache subtrees that are skipped by default: <drive>/cache/{temp,tmp,.temp} and the system temp directory. Default false keeps the index and traversal result sets identical (a zero-hit result then carries excluded_hint). Setting true forces a filesystem walk, because the name index never contains those directories." },
                     "budget_ms": { "type": "integer", "default": 10000, "description": "Wall-clock budget for the traversal in ms (0 = unlimited). On expiry the partial result comes back with timed_out:true." },
                     "skip_dirs": { "type": "array", "items": { "type": "string" }, "description": "Extra directory names to prune, on top of the defaults." },
                     "refresh_index": { "type": "boolean", "default": false, "description": "Rebuild the whole-drive name index (takes ~20s in the background) instead of querying it. Results for this call come from a normal walk." },
@@ -173,7 +174,7 @@ Returns one entry per file with line numbers and matching lines. \
 When roots are drive roots and exts is given, candidates come from the name index and only those files are read (source:\"index\"), skipping the ~19s whole-drive walk. \
 The index is a snapshot: a zero-hit index scan also falls back to a walk that reads only files modified after the index snapshot (source:\"walk\", index_fallback:true, recent_only:true), so files created after the index was built are still found. Files renamed after the snapshot without a new mtime can still be missed — pass fresh:true to walk everything (raise budget_ms if a whole-drive content scan needs more than the default ~60s). \
 Without an explicit budget_ms, a fallback walk may run up to ~60s; pass budget_ms to cap it. \
-index_maybe_stale:true means candidates may miss files created/renamed after the index snapshot.",
+index_maybe_stale:true means candidates may miss files created/renamed after the index snapshot. A zero-hit result additionally carries excluded_hint when the default temp/cache exclusions applied; pass include_excluded:true (forces a filesystem walk) to search those directories too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -186,6 +187,7 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
                     "max_file_size_mb": { "type": "integer", "default": 10, "description": "Skip files larger than this (1-200 MB)." },
                     "include_hidden": { "type": "boolean", "default": false },
                     "prune_system": { "type": "boolean", "default": true, "description": "Skip whole-machine noise: C:\\Windows, Program Files, ProgramData, $Recycle.Bin and similar directories directly under a drive root. Set false to traverse them (much slower)." },
+                    "include_excluded": { "type": "boolean", "default": false, "description": "Also search the temp/cache subtrees that are skipped by default: <drive>/cache/{temp,tmp,.temp} and the system temp directory. Default false keeps the index and traversal result sets identical (a zero-hit result then carries excluded_hint). Setting true forces a filesystem walk, because the name index never contains those directories." },
                     "budget_ms": { "type": "integer", "default": 10000, "description": "Wall-clock budget for the traversal in ms (0 = unlimited). On expiry the partial result comes back with timed_out:true." },
                     "skip_dirs": { "type": "array", "items": { "type": "string" } },
                     "use_index": { "type": "boolean", "default": false, "description": "Also serve subdirectory roots from the name index (drive roots already do, when exts is given). Much faster but newly created files can be missing until the index refreshes." },
@@ -228,7 +230,7 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
         },
         {
             "name": "recent_modified_files",
-            "description": "List files modified within the last N minutes (read-only). Defaults rank to recent (strict mtime descending). Served from the name index when it is available, otherwise from a bounded filesystem walk (source: index|walk tells which). All search_files filter/prune parameters apply: roots, exts, include_hidden, prune_system, skip_dirs. max_results caps the returned files.",
+            "description": "List files modified within the last N minutes (read-only). Defaults rank to recent (strict mtime descending). Served from the name index when it is available, otherwise from a bounded filesystem walk (source: index|walk tells which). All search_files filter/prune parameters apply: roots, exts, include_hidden, prune_system, skip_dirs, include_excluded. max_results caps the returned files. A zero-hit result additionally carries excluded_hint when the default temp/cache exclusions applied.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -240,6 +242,7 @@ index_maybe_stale:true means candidates may miss files created/renamed after the
                     "include_hidden": { "type": "boolean", "default": false },
                     "prune_system": { "type": "boolean", "default": true, "description": "Skip whole-machine noise under drive roots (C:\\Windows, Program Files, ...)." },
                     "skip_dirs": { "type": "array", "items": { "type": "string" }, "description": "Extra directory names to prune, on top of the defaults." },
+                    "include_excluded": { "type": "boolean", "default": false, "description": "Also list files inside the temp/cache subtrees that are skipped by default: <drive>/cache/{temp,tmp,.temp} and the system temp directory. Default false keeps the index and traversal result sets identical (a zero-hit result then carries excluded_hint). Setting true forces a filesystem walk, because the name index never contains those directories." },
                     "budget_ms": { "type": "integer", "default": 10000, "description": "Wall-clock budget for the walk fallback in ms (0 = unlimited)." },
                     "rank": { "type": "string", "enum": ["recent", "relevance", "path"], "default": "recent", "description": "Ordering: recent (default, mtime desc) | relevance | path." },
                     "output": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "compact (default, schema_version 3): same prefix-shared directory tree as search_files; full: v5.14 one-object-per-file shape." },
@@ -534,6 +537,8 @@ fn finish_files(
     rank_mode: RankMode,
     rank_scope: &'static str,
     literals: &[String],
+    // 本次查询生效的「默认不搜」前缀快照（空 = 没排除 / 走了逃生口）。
+    excluded: &[String],
 ) -> Result<String, ToolError> {
     rank::sort_files(&mut entries, rank_mode, now_unix_secs(), literals);
     let mut head = extras.as_object().cloned().unwrap_or_default();
@@ -543,6 +548,13 @@ fn finish_files(
     head.insert("rank_scope".to_string(), json!(rank_scope));
     head.insert("timed_out".to_string(), json!(timed_out));
     head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
+    if entries.is_empty() {
+        // 零命中 + 本次确有目录被默认排除 ⇒ 追加加性字段（既有字段含义不变，schema_version 仍 3）。
+        // 这是「看起来权威地不存在」的补救：调用方能看到还有哪些目录没搜。
+        if let Some(hint) = crate::searcher::excluded_hint(excluded) {
+            head.insert("excluded_hint".to_string(), json!(hint));
+        }
+    }
     let mut c = ctx.clone().preserve();
     c.force_truncated = truncated;
     c.force_reason = truncate_reason;
@@ -565,6 +577,8 @@ fn finish_text(
     rank_mode: RankMode,
     rank_scope: &'static str,
     literals: &[String],
+    // 本次查询生效的「默认不搜」前缀快照（空 = 没排除 / 走了逃生口）。
+    excluded: &[String],
 ) -> Result<String, ToolError> {
     rank::sort_text(&mut entries, rank_mode, now_unix_secs(), literals);
     let mut head = extras.as_object().cloned().unwrap_or_default();
@@ -574,6 +588,13 @@ fn finish_text(
     head.insert("rank_scope".to_string(), json!(rank_scope));
     head.insert("timed_out".to_string(), json!(timed_out));
     head.insert("elapsed_ms".to_string(), json!(start.elapsed().as_millis()));
+    if entries.is_empty() {
+        // 零命中 + 本次确有目录被默认排除 ⇒ 追加加性字段（既有字段含义不变，schema_version 仍 3）。
+        // 这是「看起来权威地不存在」的补救：调用方能看到还有哪些目录没搜。
+        if let Some(hint) = crate::searcher::excluded_hint(excluded) {
+            head.insert("excluded_hint".to_string(), json!(hint));
+        }
+    }
     let mut c = ctx.clone().preserve();
     c.force_truncated = truncated;
     c.force_reason = truncate_reason;
@@ -656,7 +677,7 @@ fn query_fingerprint(tool: &str, args: &Value) -> String {
     let mut skip: Vec<String> = lower_list(args, "skip_dirs").into_iter().collect();
     skip.sort();
     let canonical = format!(
-        "tool={tool}\npattern={pattern}\nroots={}\nexts={}\nrank={}\ncase={}\nsyntax={}\nhidden={}\nprune={}\nskip={}",
+        "tool={tool}\npattern={pattern}\nroots={}\nexts={}\nrank={}\ncase={}\nsyntax={}\nhidden={}\nprune={}\nexcluded={}\nskip={}",
         roots.join("|"),
         exts.join("|"),
         args.get("rank").and_then(Value::as_str).unwrap_or(""),
@@ -664,6 +685,8 @@ fn query_fingerprint(tool: &str, args: &Value) -> String {
         arg_bool(args, "syntax", false),
         arg_bool(args, "include_hidden", false),
         arg_bool(args, "prune_system", true),
+        // 逃生口改变结果集：必须进指纹，否则 cursor 跨口径续查会把两套结果拼在一起。
+        arg_bool(args, "include_excluded", false),
         skip.join("|"),
     );
     mcp_output::params_fingerprint(&canonical)
@@ -772,6 +795,10 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     // 用户显式指定的根若落在剪枝规则里（.../target、C:/Program Files/...），
     // 不能再按同名段整棵剪掉，否则「指定目录里明明有文件却 0 命中」。
     let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
+    // 逃生口：include_excluded=true ⇒ 本次遍历与索引查询都不套用「默认不搜」排除。
+    // 快照在这里取一次，遍历回调按值使用（不读全局状态），避免同一趟遍历前后口径不一。
+    let include_excluded = arg_bool(args, "include_excluded", false);
+    let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(include_excluded);
     let extra_skip = args
         .get("skip_dirs")
         .and_then(Value::as_array)
@@ -826,8 +853,11 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
         index::ensure_ready();
         index::rebuild();
     }
+    // include_excluded=true 时必须走遍历：索引建库时就剪掉了这些目录，查索引只会
+    // 复现「权威地不存在」（正是本轮要修的假阴性），所以显式绕过索引。
     if !fresh
         && !refresh
+        && !include_excluded
         && prune_system
         && !include_hidden
         && !extra_skip
@@ -868,7 +898,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                                 snap,
                                 rank_mode,
                                 if truncated { "page" } else { "global" },
-                                &literals,
+                                &literals, &excluded_prefixes,
                             );
                         }
                         seed = Some((hits, entries, 0, false));
@@ -908,7 +938,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                             snap,
                             rank_mode,
                             if truncated { "page" } else { "global" },
-                            &literals,
+                            &literals, &excluded_prefixes,
                         );
                     }
                     // 可能过期 / 不完整：先试**只回放写者日志里的脏目录**。
@@ -940,7 +970,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                                         snap,
                                         rank_mode,
                                         "global",
-                                        &literals,
+                                        &literals, &excluded_prefixes,
                                     );
                                 }
                             } else {
@@ -999,7 +1029,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
                                     snap,
                                     rank_mode,
                                     if truncated { "page" } else { "global" },
-                                    &literals,
+                                    &literals, &excluded_prefixes,
                                 );
                             }
                         }
@@ -1013,7 +1043,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     // 整盘查询顺手把索引准备好，后续同类查询就只剩内存扫描。
     // fresh=true 时不建：调用方明确要遍历，后台再起一趟整盘建索引只会抢 I/O；
     // 遍历完整结束后会由 refresh_after_full_walk 回填。
-    if (is_drive_query || force_index) && !fresh {
+    if (is_drive_query || force_index) && !fresh && !include_excluded {
         index::ensure_ready();
     }
 
@@ -1058,6 +1088,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     let skip_c = skip.clone();
     let timeout_c = timed_out.clone();
     let seen_c = seen.clone();
+    let excluded_c = excluded_prefixes.clone();
     // 预算时钟从「真正开始遍历」起算：前面的索引查询/建索引是固定成本，
     // 若沿用函数入口的 start，冷启动 20-40s 建索引会把兜底遍历的预算直接吃光，
     // 首次回调就 Quit -> 返回 0 条，正是本轮要修的假阴性。
@@ -1068,9 +1099,10 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
             timeout_c.store(true, Ordering::Relaxed);
             return Step::Quit;
         }
-        // 盘符下的 Windows / Program Files 等大头目录整棵剪掉（roots 自身不剪）
-        if prune_system && info.depth > 0 && path_is_system_root(path) {
-            return if info.is_dir { Step::Skip } else { Step::Continue };
+        // 盘根系统目录 + 默认排除的临时/缓存子树：与索引建库同一口径（roots 自身不剪）。
+        // include_excluded=true ⇒ excluded_c 为空 ⇒ 这里不剪（显式逃生口）。
+        if let Some(step) = walk_prune_step(path, info.depth, info.is_dir, prune_system, &excluded_c) {
+            return step;
         }
         if is_skipped(path, &skip_c) {
             return if info.is_dir { Step::Skip } else { Step::Continue };
@@ -1151,7 +1183,7 @@ fn run_search_files(args: &Value) -> Result<String, ToolError> {
     let snap = snapshot_changed(cursor.as_ref(), count);
     finish_files(
         &ctx, start, &pattern, &roots, extras, entries, timed_out, truncated, reason, snap,
-        rank_mode, "page", &literals,
+        rank_mode, "page", &literals, &excluded_prefixes,
     )
 }
 
@@ -1176,6 +1208,9 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     let skip = skip_set(args);
     // 同 search_files：显式指定的根不被同名剪枝段整棵剪掉
     let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
+    // 逃生口：include_excluded=true ⇒ 遍历与索引候选都不套用「默认不搜」排除。
+    let include_excluded = arg_bool(args, "include_excluded", false);
+    let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(include_excluded);
     // 存在但读不了的根：内容遍历会静默 0 条，必须如实上报
     let unreadable_roots: Vec<String> = roots
         .iter()
@@ -1218,7 +1253,9 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     // 索引候选扫描本身是否超时/被候选上限截断（零命中兜底时带进最终结果）
     let mut index_scan_timed_out = false;
     let mut index_scan_trunc = false;
+    // include_excluded=true 绕过索引候选：索引里没有这些目录，只能真实遍历。
     if !fresh
+        && !include_excluded
         && !exts.is_empty()
         && prune_system
         && !include_hidden
@@ -1283,7 +1320,7 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
                         snap,
                         rank_mode,
                         if truncated { "page" } else { "global" },
-                        &literals,
+                        &literals, &excluded_prefixes,
                     );
                 }
                 // 零命中且快照可能过期：落到下面的遍历兜底。
@@ -1310,10 +1347,11 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     let skip_c = skip.clone();
     let timeout_c = timed_out.clone();
     let recent_c = recent_after.map(|s| UNIX_EPOCH + Duration::from_secs(s));
+    let excluded_c = excluded_prefixes.clone();
     // 同上：索引不完整退回遍历时，预算从遍历开始计，不吃建索引的时间；
     // 索引兜底（截断 / 可能过期）或显式 fresh 默认给 60s，否则 10s 走不完整盘，
     // 结果会静默不全（fresh 的契约是「绝对最新」，不能 10s 就截断）。
-    let walk_budget_ms = if !budget_explicit && (fresh || index_fallback) {
+    let walk_budget_ms = if !budget_explicit && (fresh || index_fallback || include_excluded) {
         60_000u128
     } else {
         budget_ms
@@ -1324,8 +1362,9 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
             timeout_c.store(true, Ordering::Relaxed);
             return Step::Quit;
         }
-        if prune_system && info.depth > 0 && path_is_system_root(path) {
-            return if info.is_dir { Step::Skip } else { Step::Continue };
+        // 与 search_files 完全同一口径：盘根系统目录 + 默认排除的临时/缓存子树。
+        if let Some(step) = walk_prune_step(path, info.depth, info.is_dir, prune_system, &excluded_c) {
+            return step;
         }
         if is_skipped(path, &skip_c) {
             return if info.is_dir { Step::Skip } else { Step::Continue };
@@ -1396,7 +1435,7 @@ fn run_search_text(args: &Value) -> Result<String, ToolError> {
     let snap = snapshot_changed(cursor.as_ref(), count);
     finish_text(
         &ctx, start, &pattern, &roots, extras, entries, timed_out, truncated, reason, snap,
-        rank_mode, "page", &literals,
+        rank_mode, "page", &literals, &excluded_prefixes,
     )
 }
 
@@ -1633,6 +1672,9 @@ fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
     let budget_ms = arg_usize(args, "budget_ms", 10_000, 0, 600_000) as u128;
     let skip = skip_set(args);
     let (skip, prune_system) = relax_for_explicit_roots(skip, prune_system, &roots);
+    // 逃生口：include_excluded=true ⇒ 不套用「默认不搜」排除（索引里没有这些目录，只能遍历）。
+    let include_excluded = arg_bool(args, "include_excluded", false);
+    let excluded_prefixes = crate::searcher::excluded_prefix_snapshot(include_excluded);
     let unreadable_roots: Vec<String> = roots
         .iter()
         .filter(|r| std::fs::read_dir(r.as_str()).is_err())
@@ -1666,7 +1708,9 @@ fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
     // 整盘根才主动建索引；子目录根只在进程里已有索引时借用（索引是快照，
     // 刚改过的文件可能还没进去，所以不为了 recent 冷启动一趟 ~20s 的整盘建库）。
     let is_drive_query = roots_are_drives(&roots);
-    if is_drive_query {
+    // include_excluded=true 时整段跳过索引：索引建库时就剪掉了这些目录，
+    // 拿它当候选只会给出「权威地不存在」的假阴性（本轮要修的正是这个）。
+    if is_drive_query && !include_excluded {
         index::ensure_ready();
     }
     let budget = if budget_ms > 0 {
@@ -1674,22 +1718,24 @@ fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
     } else {
         None
     };
-    if let Some((hits, entries, age, trunc, complete)) = index::query_with(
-        &MatchAll,
-        &roots,
-        &exts,
-        RECENT_INDEX_CANDIDATE_CAP,
-        budget,
-    ) {
-        if complete {
-            source = "index";
-            cand_truncated = trunc;
-            extras_meta = Some((entries, age, complete));
-            files = hits
-                .into_iter()
-                .filter(|h| (include_dirs || !h.is_dir) && h.mtime >= since)
-                .map(|h| file_entry(&h))
-                .collect();
+    if !include_excluded {
+        if let Some((hits, entries, age, trunc, complete)) = index::query_with(
+            &MatchAll,
+            &roots,
+            &exts,
+            RECENT_INDEX_CANDIDATE_CAP,
+            budget,
+        ) {
+            if complete {
+                source = "index";
+                cand_truncated = trunc;
+                extras_meta = Some((entries, age, complete));
+                files = hits
+                    .into_iter()
+                    .filter(|h| (include_dirs || !h.is_dir) && h.mtime >= since)
+                    .map(|h| file_entry(&h))
+                    .collect();
+            }
         }
     }
 
@@ -1707,14 +1753,16 @@ fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
         let cap_c = cap_hit.clone();
         let skip_c = skip.clone();
         let exts_c = exts.clone();
+        let excluded_c = excluded_prefixes.clone();
         let walk_start = Instant::now();
         scanned = walk_roots(&roots, include_hidden, stop.clone(), move |path, info| {
             if budget_ms > 0 && walk_start.elapsed().as_millis() >= budget_ms {
                 timed_c.store(true, Ordering::Relaxed);
                 return Step::Quit;
             }
-            if prune_system && info.depth > 0 && path_is_system_root(path) {
-                return if info.is_dir { Step::Skip } else { Step::Continue };
+            // 与 search_files / search_text 同一口径：盘根系统目录 + 默认排除的临时/缓存子树。
+            if let Some(step) = walk_prune_step(path, info.depth, info.is_dir, prune_system, &excluded_c) {
+                return step;
             }
             if is_skipped(path, &skip_c) {
                 return if info.is_dir { Step::Skip } else { Step::Continue };
@@ -1803,6 +1851,7 @@ fn run_recent_modified_files(args: &Value) -> Result<String, ToolError> {
         rank_mode,
         rank_scope,
         &[],
+        &excluded_prefixes,
     )
 }
 
@@ -1882,6 +1931,33 @@ where
         background: false,
     };
     fastwalk::walk(&paths, &opts, &stop, visit)
+}
+
+/// 遍历回调的剪枝判定（search_files / search_text / recent_modified_files 共用一套口径）。
+///
+/// - 盘根系统目录（C:\Windows、Program Files…）：prune_system 为真时整棵剪掉；
+/// - 默认排除的临时/缓存子树（<盘>/cache/{temp,tmp,.temp}、系统临时目录）：与建索引时
+///   searcher::is_excluded_path 同一口径，prune_system 为真且没走逃生口时整棵剪掉；
+/// - roots 自身（depth 0）不剪：否则显式 --roots 一个子树会 0 命中。
+///
+/// 返回 None 表示不剪，由调用方继续走后续过滤（skip_dirs / exts / 匹配）。
+fn walk_prune_step(
+    path: &Path,
+    depth: usize,
+    is_dir: bool,
+    prune_system: bool,
+    excluded: &[String],
+) -> Option<Step> {
+    if depth == 0 {
+        return None;
+    }
+    let prune = prune_system
+        && (path_is_system_root(path) || crate::searcher::path_in_excluded_prefixes(path, excluded));
+    if prune {
+        Some(if is_dir { Step::Skip } else { Step::Continue })
+    } else {
+        None
+    }
 }
 
 // ---------- 参数解析 ----------
@@ -2600,6 +2676,209 @@ mod tests {
         assert!(!trust_index_result(true, true, false), "可疑且 delta 不新鲜 ⇒ 不可采信");
         assert!(!trust_index_result(false, false, true), "索引不完整 ⇒ 必须兜底遍历");
         assert!(!trust_index_result(false, true, true), "索引不完整 ⇒ 必须兜底遍历");
+    }
+
+    // ---------- T1.1q 排除口径：遍历侧统一 + 显式逃生口 + 零结果提示 ----------
+
+    /// 造一个「普通目录 + 默认排除子树」夹具：base/plain 与 base/cache/temp 各一个文件。
+    /// 返回 (base, excluded_dir)；调用方负责 remove_dir_all。
+    fn excluded_fixture(tag: &str, plain_name: &str, excluded_name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "rust-seek-incl-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let excluded = base.join("cache").join("temp");
+        write_fixture(&excluded.join(excluded_name), "needle body\n");
+        write_fixture(&base.join("plain").join(plain_name), "needle body\n");
+        (base, excluded)
+    }
+
+    /// 遍历剪枝判定：默认排除子树要剪；include_excluded（空集合）不剪；roots 自身不剪。
+    #[test]
+    fn walk_prune_step_prunes_excluded_prefix_only_when_asked() {
+        let ex = vec!["f:/cache/temp".to_string()];
+        assert!(matches!(
+            walk_prune_step(Path::new("F:/cache/temp/a"), 1, true, true, &ex),
+            Some(Step::Skip)
+        ));
+        assert!(matches!(
+            walk_prune_step(Path::new("F:/cache/temp/a.txt"), 1, false, true, &ex),
+            Some(Step::Continue)
+        ));
+        assert!(
+            walk_prune_step(Path::new("F:/cache/temp/a.txt"), 1, false, true, &[]).is_none(),
+            "include_excluded=true（空快照）⇒ 不剪"
+        );
+        assert!(
+            walk_prune_step(Path::new("F:/cache/temp/a.txt"), 0, false, true, &ex).is_none(),
+            "roots 自身不剪"
+        );
+        assert!(
+            walk_prune_step(Path::new("F:/cache/temp/a.txt"), 1, false, false, &ex).is_none(),
+            "prune_system=false ⇒ 不剪"
+        );
+        assert!(
+            walk_prune_step(Path::new("F:/cache/temp2/a.txt"), 1, false, true, &ex).is_none(),
+            "同名前缀不许误吃"
+        );
+    }
+
+    /// 索引零命中路径与遍历路径共用 finish_files/finish_text：直接验证渲染层的加性字段，
+    /// 保证「source:index + count 0」也会带 excluded_hint（正是审计里最误导的形态）。
+    #[test]
+    fn finish_files_zero_hit_carries_hint_for_index_source() {
+        let excluded = vec!["f:/cache/temp".to_string()];
+        let ctx = RenderCtx::new("search_files", OutputMode::Full, 0, 0, "fp", now_unix_secs(), None);
+        let roots = vec!["F:/".to_string()];
+        let render = |entries: Vec<FileEntry>, excluded: &[String]| {
+            let text = finish_files(
+                &ctx,
+                Instant::now(),
+                "p",
+                &roots,
+                json!({ "source": "index", "index_complete": true }),
+                entries,
+                false,
+                false,
+                None,
+                false,
+                RankMode::Path,
+                "global",
+                &[],
+                excluded,
+            )
+            .expect("渲染应成功");
+            serde_json::from_str::<Value>(&text).expect("输出必须是 JSON")
+        };
+
+        let zero = render(Vec::new(), &excluded);
+        assert_eq!(zero["count"], json!(0));
+        assert_eq!(zero["source"], json!("index"));
+        let hint = zero["excluded_hint"].as_str().expect("索引零命中 + 排除生效必须有 excluded_hint");
+        assert!(hint.contains("include_excluded=true") && hint.contains("--include-excluded"), "{hint}");
+
+        assert!(render(Vec::new(), &[]).get("excluded_hint").is_none(), "无排除生效不该有提示");
+        let one = FileEntry { path: "F:/a.txt".to_string(), size: 1, is_dir: false, mtime_unix: 0 };
+        assert!(render(vec![one], &excluded).get("excluded_hint").is_none(), "有命中不该有提示");
+    }
+
+    /// search_files：默认剪掉排除子树；include_excluded=true 时能搜到；普通目录行为不变。
+    #[test]
+    fn search_files_respects_exclusion_and_escape_hatch() {
+        let (base, excluded) = excluded_fixture("files", "needle_plain.txt", "needle_excluded.txt");
+        let ex = fwd(&excluded);
+        let _g = crate::searcher::set_test_excluded_prefixes(&[ex.as_str()]);
+
+        let dflt = result_doc(&call_tool_json(
+            "search_files",
+            json!({ "pattern": "needle", "roots": [fwd(&base)], "max_output_chars": 0 }),
+        ));
+        let paths = doc_paths(&dflt);
+        assert_eq!(paths.len(), 1, "默认必须剪掉排除子树: {paths:?}");
+        assert!(paths[0].ends_with("needle_plain.txt"), "普通目录行为不能变: {paths:?}");
+        assert!(dflt.get("excluded_hint").is_none(), "有命中时不该给提示");
+
+        let all = result_doc(&call_tool_json(
+            "search_files",
+            json!({ "pattern": "needle", "roots": [fwd(&base)], "max_output_chars": 0, "include_excluded": true }),
+        ));
+        let paths = doc_paths(&all);
+        assert_eq!(paths.len(), 2, "逃生口必须能搜到排除子树: {paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("needle_excluded.txt")), "{paths:?}");
+        assert!(all.get("excluded_hint").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 零命中且排除生效 ⇒ 有 excluded_hint；没有排除生效 ⇒ 无该字段（纯加性）。
+    #[test]
+    fn zero_hit_carries_excluded_hint_only_when_exclusions_applied() {
+        let (base, excluded) = excluded_fixture("hint", "needle_plain.txt", "needle_excluded.txt");
+        let ex = fwd(&excluded);
+
+        {
+            let _g = crate::searcher::set_test_excluded_prefixes(&[ex.as_str()]);
+            let doc = result_doc(&call_tool_json(
+                "search_files",
+                json!({ "pattern": "definitely_absent_token_xyz", "roots": [fwd(&base)], "max_output_chars": 0 }),
+            ));
+            assert_eq!(doc["count"], json!(0));
+            let hint = doc["excluded_hint"].as_str().expect("零命中 + 排除生效必须有 excluded_hint");
+            assert!(hint.contains("include_excluded=true"), "{hint}");
+            assert!(hint.contains("--include-excluded"), "{hint}");
+
+            // 同一查询走逃生口 ⇒ 能搜到被排除的文件，且不再需要提示
+            let hit = result_doc(&call_tool_json(
+                "search_files",
+                json!({ "pattern": "needle", "roots": [fwd(&base)], "max_output_chars": 0, "include_excluded": true }),
+            ));
+            assert_eq!(doc_paths(&hit).len(), 2, "逃生口应同时搜到普通目录与排除子树");
+            assert!(hit.get("excluded_hint").is_none());
+        }
+
+        // 没有排除生效（单测默认）⇒ 同样的零命中不带 excluded_hint
+        let _g = crate::searcher::set_test_excluded_prefixes(&[]);
+        let doc = result_doc(&call_tool_json(
+            "search_files",
+            json!({ "pattern": "definitely_absent_token_xyz", "roots": [fwd(&base)], "max_output_chars": 0 }),
+        ));
+        assert_eq!(doc["count"], json!(0));
+        assert!(doc.get("excluded_hint").is_none(), "无排除生效时不该有提示");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// search_text：与 search_files 同一口径（默认剪、逃生口放行）。
+    #[test]
+    fn search_text_respects_exclusion_and_escape_hatch() {
+        let (base, excluded) = excluded_fixture("text", "plain.txt", "excluded.txt");
+        let ex = fwd(&excluded);
+        let _g = crate::searcher::set_test_excluded_prefixes(&[ex.as_str()]);
+
+        let dflt = result_doc(&call_tool_json(
+            "search_text",
+            json!({ "pattern": "needle", "roots": [fwd(&base)], "max_output_chars": 0 }),
+        ));
+        let paths = doc_paths(&dflt);
+        assert_eq!(paths.len(), 1, "内容搜索默认也必须剪掉排除子树: {paths:?}");
+        assert!(paths[0].ends_with("plain.txt"), "{paths:?}");
+
+        let all = result_doc(&call_tool_json(
+            "search_text",
+            json!({ "pattern": "needle", "roots": [fwd(&base)], "max_output_chars": 0, "include_excluded": true }),
+        ));
+        let paths = doc_paths(&all);
+        assert_eq!(paths.len(), 2, "内容搜索的逃生口必须生效: {paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("excluded.txt")), "{paths:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// recent_modified_files：与另两条工具同一口径（默认剪、逃生口放行）。
+    #[test]
+    fn recent_modified_files_respects_exclusion_and_escape_hatch() {
+        let (base, excluded) = excluded_fixture("recent", "plain_recent.txt", "excluded_recent.txt");
+        let ex = fwd(&excluded);
+        let _g = crate::searcher::set_test_excluded_prefixes(&[ex.as_str()]);
+
+        let dflt = result_doc(&call_tool_json(
+            "recent_modified_files",
+            json!({ "roots": [fwd(&base)], "since_minutes": 60, "max_results": 10, "max_output_chars": 0 }),
+        ));
+        let paths = doc_paths(&dflt);
+        assert_eq!(paths.len(), 1, "默认必须剪掉排除子树: {paths:?}");
+        assert!(paths[0].ends_with("plain_recent.txt"), "{paths:?}");
+
+        let all = result_doc(&call_tool_json(
+            "recent_modified_files",
+            json!({ "roots": [fwd(&base)], "since_minutes": 60, "max_results": 10, "max_output_chars": 0, "include_excluded": true }),
+        ));
+        let paths = doc_paths(&all);
+        assert_eq!(paths.len(), 2, "逃生口应同时列出普通文件与被排除文件: {paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("excluded_recent.txt")), "{paths:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

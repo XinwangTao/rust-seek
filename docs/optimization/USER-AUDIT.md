@@ -76,3 +76,12 @@
 1. **修 P0-1**（一致性 bug，我引入的）：遍历侧统一排除口径 + 显式逃生口 + 零结果提示。工作量小、影响判定正确性。
 2. **修 P0-2**（自启降级）：检测 + 提示 + 文档三方对齐。工作量小、直接影响「为什么索引不新鲜」。
 3. 补齐 README 的 6 处错误 + Quick Start/TOC。纯文档。
+
+---
+
+## 已处理（2026-12-01，README 文档修复）
+
+- **P1-2 全部 6 条 README 事实错误已改**：`.gitignore` 口径（改为内置跳过名单、明确不读 .gitignore）、首次建索引耗时（Quick Start + Features 各补一句）、`--install-mcp` 无客户端返回 2 的退出码说明、架构树补齐 24 个模块（按职责分组表）、`ripgrep` 表述（同款 regex 引擎 + 自研并行遍历）、开机自启改计划任务口径（`schtasks /SC ONLOGON /RL HIGHEST`，并说明读 USN 需管理员）。
+- **P1-3 文档部分已补**：文件顶部新增 Quick Start（含 SmartScreen 提示）+ 10 条 TOC；CLI 段补「默认只搜当前目录（整机要 `--machine` / `--roots`）」；正则默认与 `--syntax` / `--literal` 提示纠正（说明错误文案里的 `regex:false` 是 MCP 参数名）。
+- **P0-1 文档侧已补**：新增「默认排除口径与逃生口」段，写明 `RUST_SEEK_INDEX_TEMP` / `RUST_SEEK_EXCLUDE` 与单次查询开关 `--include-excluded` / `include_excluded: true`（开关代码由另一路同时实现）。
+- 本轮只改文档（README.md + 本文件），未改代码、测试、CI；GUI 零命中提示与 `--stats` 排除字段（P1-1）不在本轮范围。

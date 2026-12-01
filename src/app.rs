@@ -966,7 +966,13 @@ pub struct App {
     active_hotkey_preset: usize,
     hotkey_error: Option<String>,
     tray: Option<integration::TraySetup>,
+    /// 勾选框/托盘用的「已启用」布尔（任一自启机制存在即真）
     autostart: bool,
+    /// 自启实际机制（None/Task/LegacyRun/Both）。探测要跑 schtasks 子进程，
+    /// 只在构造与显式刷新（点 ⚙ / 改勾选 / 点修复 / 托盘改动）时做，不进渲染循环。
+    autostart_mode: integration::AutostartMode,
+    /// 自启修复失败的详细原因 + 可执行步骤（与 hotkey_error 同类的错误展示位，在设置面板显示）
+    autostart_error: Option<String>,
     show_settings: bool,
     explorer_confirm: bool,
     /// 当前面板视图（搜索 / 剪切板历史）
@@ -1120,6 +1126,9 @@ impl App {
         // UI 线程只取 Arc 快照（零文件 I/O、读取失败静默降级）。
         let capsule = CapsuleReader::spawn(capsule_state_dir());
 
+        // 开机自启实际机制：构造时探测一次（此后只在显式刷新时重探，渲染循环不跑子进程）。
+        let autostart_mode = integration::autostart_mode();
+
         Self {
             pattern: String::new(),
             search_path: cwd,
@@ -1172,7 +1181,9 @@ impl App {
             active_hotkey_preset: 0,
             hotkey_error,
             tray,
-            autostart: integration::autostart_enabled(),
+            autostart: autostart_mode.enabled(),
+            autostart_mode,
+            autostart_error: None,
             show_settings: false,
             explorer_confirm: false,
             view: PanelView::Search,
@@ -1496,6 +1507,43 @@ impl App {
         }
     }
 
+    /// 重新探测开机自启的实际机制（会跑一次 schtasks，别在渲染循环里调）。
+    /// 勾选框与托盘状态一律以真实机制为准，不保留「点过就算」的乐观值。
+    fn refresh_autostart(&mut self) {
+        self.autostart_mode = integration::autostart_mode();
+        self.autostart = self.autostart_mode.enabled();
+    }
+
+    /// 状态栏 / 设置面板的「点此修复」：重建「登录触发 + 最高权限」计划任务，
+    /// 并删掉 HKCU\Run 的普通权限条目（set_autostart(true) 内部已做）。
+    ///
+    /// 非管理员进程建 /RL HIGHEST 任务会被 schtasks 拒绝（Access is denied），
+    /// 这时不假装修好了：把等价命令复制到剪贴板，并在设置面板给出可执行步骤。
+    fn fix_autostart(&mut self, ctx: &egui::Context) {
+        match integration::set_autostart(true) {
+            Ok(()) => {
+                self.autostart_error = None;
+                self.status = "已修复：开机自启改为管理员计划任务（增量索引可用）".to_string();
+            }
+            Err(e) => self.record_autostart_failure(ctx, &e),
+        }
+        self.refresh_autostart();
+        self.sync_tray_checks();
+    }
+
+    /// 自启修复失败：错误原因 + 两条可执行做法，并把等价命令放进剪贴板。
+    /// 展示位与 hotkey_error 同类（设置面板里的小号橙色文字）。
+    fn record_autostart_failure(&mut self, ctx: &egui::Context, err: &std::io::Error) {
+        let cmd = integration::autostart_repair_command();
+        ctx.copy_text(cmd.clone());
+        self.autostart_error = Some(format!(
+            "开机自启修复失败（需要管理员权限）：{err}\n做法 1：右键 rust-seek.exe → 以管理员身份运行，再点此修复。\n做法 2：把已复制的命令粘贴到「管理员」cmd 或 PowerShell 执行：\n{cmd}"
+        ));
+        self.status = "自启修复失败（需要管理员）：修复步骤见设置窗口，命令已复制到剪贴板".to_string();
+        // 失败必须让用户看到怎么修：直接把设置窗口打开（里面是完整原因 + 两条做法）。
+        self.show_settings = true;
+    }
+
     fn hide_window(&mut self, _ctx: &egui::Context) {
         // 与呼出对称走 Win32 直隐：本窗口样式/显示由 Win32 接管（热键 SW_SHOW 直调），
         // ViewportCommand::Visible 经 winit 的内部状态与真实窗口脱节，实测不生效
@@ -1508,6 +1556,12 @@ impl App {
     /// 消费外部事件（热键/托盘/其他实例）设置的桥接标志。
     /// 显示/隐藏本身由处理器用 Win32 直接完成，这里只做 egui 侧的善后。
     fn poll_bridge_events(&mut self) {
+        // 托盘菜单刚改过「开机自启」：重探实际机制（托盘处理器不持有 App，
+        // 且非管理员点「开启」会失败——界面不能只信托盘勾选态）。
+        if self.bridge.autostart_dirty.swap(false, Ordering::Relaxed) {
+            self.refresh_autostart();
+            self.sync_tray_checks();
+        }
         // 剪切板热键/托盘优先：切到剪切板面板并刷新历史。
         // 先于 pending_show 判断——同一批事件里两者都置位时，不能先按 pending_show
         // 清空关键词/结果再切视图，否则用户正在进行的搜索会被冲掉。
@@ -2942,6 +2996,28 @@ impl App {
                         ui.label(RichText::new(text).color(color).small());
                     }
                 }
+                // 开机自启降级警示（只在真降级时出现，正常/没开都不打扰）：
+                // HKCU\Run 残留 ⇒ 登录时普通权限启动 ⇒ 读不到 NTFS USN 增量日志。
+                // 点击尝试重建管理员计划任务；非管理员会失败并给修复步骤，不假装修好。
+                if self.autostart_mode.degraded() {
+                    let warn = Color32::from_rgb(255, 140, 0);
+                    let clicked = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new("⚠ 自启为普通权限（无 USN 增量，索引更旧）· 点此修复")
+                                    .color(warn)
+                                    .small(),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(
+                            "当前开机自启只挂在 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run：登录时以普通权限启动。\n读 NTFS USN 变更日志需要管理员，所以增量刷新降级为「目录监听 + 定期全盘巡兜底」：索引会更旧、偶尔更慢。\n点击尝试改为「登录时触发、最高权限」计划任务；非管理员进程会被系统拒绝，届时会把修复命令复制到剪贴板。",
+                        )
+                        .clicked();
+                    if clicked {
+                        self.fix_autostart(ctx);
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("▾").on_hover_text("收起（Esc / 热键 / 点其他地方）").clicked() {
                         self.hide_window(ctx);
@@ -2951,8 +3027,8 @@ impl App {
                     }
                     if ui.small_button("⚙").on_hover_text("系统集成设置（热键 / 开机自启 / 隐藏任务栏搜索框）").clicked() {
                         self.show_settings = !self.show_settings;
-                        // 托盘菜单可能改过注册表，打开设置时以注册表为准
-                        self.autostart = integration::autostart_enabled();
+                        // 托盘菜单可能改过注册表，打开设置时以系统实际状态为准
+                        self.refresh_autostart();
                     }
                     if let Some(ref hk) = self.hotkey {
                         ui.label(RichText::new(format!("热键: {}", hk.label)).color(Color32::DARK_GRAY).small());
@@ -3996,14 +4072,43 @@ impl App {
 
                 // 开机自启
                 if ui.checkbox(&mut self.autostart, "开机自启（后台隐藏运行，不占任务栏）").changed() {
-                    match integration::set_autostart(self.autostart) {
-                        Ok(()) => self.status = if self.autostart { "已开启开机自启".into() } else { "已关闭开机自启".into() },
-                        Err(e) => {
-                            self.autostart = !self.autostart;
-                            self.status = format!("设置开机自启失败: {e}");
-                        }
+                    let want = self.autostart;
+                    match integration::set_autostart(want) {
+                        Ok(()) => self.status = if want { "已开启开机自启".into() } else { "已关闭开机自启".into() },
+                        // 非管理员建 /RL HIGHEST 任务必被拒绝：给出可执行步骤并复制等价命令
+                        Err(e) => self.record_autostart_failure(ctx, &e),
                     }
+                    // 成功/失败都以实际机制为准：失败时勾选态回退，不留假的「已勾选」
+                    self.refresh_autostart();
                     self.sync_tray_checks();
+                }
+                // 自启降级说明 + 修复入口（与 hotkey_error 同类的小号橙色文字）
+                if self.autostart_mode.degraded() {
+                    ui.label(
+                        RichText::new("⚠ 当前自启为普通权限：没有管理员权限读不到 NTFS USN 变更日志，增量刷新降级为「目录监听 + 定期全盘巡兜底」（索引更旧、偶尔更慢）。")
+                            .color(Color32::from_rgb(255, 140, 0))
+                            .small(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("尝试改为管理员计划任务")
+                            .on_hover_text("重建「登录时触发 + 最高权限」计划任务并删除 HKCU\\Run 条目；非管理员会失败并给出修复命令")
+                            .clicked()
+                        {
+                            self.fix_autostart(ctx);
+                        }
+                        if ui
+                            .small_button("复制修复命令")
+                            .on_hover_text("粘贴到「管理员」cmd 或 PowerShell 执行一次即可")
+                            .clicked()
+                        {
+                            ctx.copy_text(integration::autostart_repair_command());
+                            self.status = "修复命令已复制：粘贴到管理员 cmd / PowerShell 执行".to_string();
+                        }
+                    });
+                }
+                if let Some(ref err) = self.autostart_error {
+                    ui.label(RichText::new(err).color(Color32::from_rgb(255, 140, 0)).small());
                 }
 
                 ui.separator();

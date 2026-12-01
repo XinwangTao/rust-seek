@@ -7,6 +7,29 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Version](https://img.shields.io/badge/version-6.1.0-brightgreen)
 
+## 🚀 Quick Start（30 秒上手）
+
+1. 到 [Releases](../../releases) 下载 `rust-seek_<version>_windows_x64.zip`（ARM 机器选 `arm64`）
+2. 解压到任意目录——单文件绿色版，无需安装、无运行时依赖
+3. 双击 `rust-seek.exe`；首次启动会在后台建整机索引（约几分钟），期间搜索走遍历、比较慢
+4. 按 `Alt+Space` 呼出/隐藏搜索面板，输入即搜（`Win+S` 可接管系统搜索，见[系统底栏集成](#-系统底栏集成windows)）
+5. 给 AI 用：`rust-seek.exe --mcp`，或 `rust-seek.exe --install-mcp` 一键接入（见 [MCP Server](#-mcp-server给-ai-agent-用)）
+
+> **SmartScreen 提示**：程序未做代码签名，首次运行可能弹「Windows 已保护你的电脑」——点「更多信息」→「仍要运行」即可。
+
+## 🧭 目录
+
+- [Quick Start](#-quick-start30-秒上手)
+- [三种使用方式](#-三种使用方式)
+- [搜索能力（Features）](#-features)
+- [系统底栏集成（Windows）](#-系统底栏集成windows)
+- [剪切板历史](#-剪切板历史)
+- [MCP Server（给 AI Agent）](#-mcp-server给-ai-agent-用)
+- [默认排除口径与逃生口](#-默认排除口径与逃生口)
+- [下载与运行（Download & Run）](#-download--run)
+- [性能（Performance）](#-performance)
+- [License](#-license)
+
 ---
 
 ## 🎬 演示视频
@@ -21,7 +44,7 @@
 
 Most search tools are either too slow, too complex, or require a runtime environment. **Rust Seek** is a single `.exe` file — no installation, no dependencies, no configuration. Just open it and search.
 
-- ⚡ **Parallel search engine** — uses every CPU core simultaneously via the same engine powering `ripgrep`
+- ⚡ **Parallel search engine** — 同款 Rust `regex` 引擎（`ripgrep` 用的也是这套）+ 自研并行目录遍历（`src/fastwalk.rs`，Win32 `FindFirstFileExW`），吃满所有 CPU 核
 - 🗺️ **Memory-mapped I/O** — reads large files without loading them fully into RAM
 - 🎯 **Full regex support** — powered by Rust's battle-tested `regex` crate
 - 🖥️ **Native GUI** — built with `egui`, renders at 60fps with zero web bloat
@@ -125,7 +148,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - **Regex search in text mode** — 文本内容模式默认按正则匹配（`F` 默认不勾），可用任意合法正则
 - **Literal string mode** (`F` checkbox) — 当前模式的覆盖开关：勾上 = 纯文本，取消 = 正则；切换模式或重启会回到该模式的默认
 - **Case-insensitive mode** (`Aa` checkbox) — match regardless of letter case
-- **Search scope** — 整机（所有本地磁盘，默认）/ 单个磁盘（`C:` `D:` …）/ 指定目录，顶部一键切换；整机与单盘都走索引（0.1s 量级），指定目录走遍历
+- **Search scope** — 整机（所有本地磁盘，默认）/ 单个磁盘（`C:` `D:` …）/ 指定目录，顶部一键切换；整机与单盘都走索引（**索引就绪后** 0.1s 量级），指定目录走遍历。**首次启动（无缓存）会在后台建整机索引（约几分钟），此期间搜索走遍历、20–40s 量级**，建完即恢复 0.1s
 - **File type filter** — 按「类型」分组过滤（文档 / 图片 / 视频 / 音频 / 代码 / 压缩包），或直接在「后缀」框输入 `rs,toml`（自定义后缀优先于类型）
 - **Live search** — 文件名模式下输入即出结果（150ms 防抖），无需按回车；整机范围改为回车触发，避免全盘反复空扫
 - **Sort results** — 按路径 / 修改时间（最新在前）/ 大小（最大在前）
@@ -137,7 +160,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - **Modified time & size** — 每条文件结果显示修改时间和大小
 - **Binary file detection** — automatically skips binary files, no garbage output
 - **Large file protection** — files over 10 MB are skipped to keep searches instant
-- **Respects `.gitignore`** — won't waste time searching `node_modules`, `target/`, etc.
+- **Built-in skip list (not `.gitignore`)** — 按内置名单跳过 `node_modules`、`target`、`.git`、`__pycache__`、`WinSxS` 等噪声目录；**不读 `.gitignore`**（自研遍历显式关闭了 ignore/gitignore 语义，名单见 `src/searcher.rs` 的 `SKIP_DIRS`）
 
 ### Results
 - **Real-time streaming** — results appear as they're found, no waiting for completion
@@ -153,6 +176,18 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - **Status bar** — shows total matches, files searched, and time elapsed
 - **Resizable window** — drag to any size that fits your workflow
 
+### 默认排除口径与逃生口
+
+为控制功耗，**临时/缓存子树默认既不建索引、也不参与搜索**（GUI / CLI / MCP 同一份口径）：
+
+- 默认排除 `<盘>/cache/temp`、`<盘>/cache/tmp`、`<盘>/cache/.temp`（例如 `F:/cache/temp`；remotion / puppeteer 这类工具会在这里高频重写，索引它们会让写者 CPU 长期 3–14%）
+- **全局恢复**：设环境变量 `RUST_SEEK_INDEX_TEMP=1` 后重启 GUI（恢复索引临时/缓存目录）
+- **追加排除**：`RUST_SEEK_EXCLUDE=D:\scratch;E:\build-cache`（分号分隔，绝对路径）
+- **单次查询放开**：CLI 加 `--include-excluded`，MCP 传 `include_excluded: true`（只影响本次查询，不改全局配置）
+- 排除清单只有一份（`searcher.rs` 的 `excluded_prefixes`）：索引与遍历都按它剪枝，单次查询开关也只对这一份清单生效
+
+> 排除目录不参与「索引不完整」判定，零命中时也不会专门提示；搜不到时先确认目标不在排除清单里，需要就临时用上面的逃生口。
+
 ---
 
 ## 🧩 系统底栏集成（Windows）
@@ -164,7 +199,7 @@ Rust Seek 把系统底栏（任务栏）的搜索接管过来，以「系统式�
 - **全局热键呼出** — 默认 `Alt+Space`，任意界面按下即呼出/隐藏（预设：`Alt+Space` / `Ctrl+Alt+Space` / `Ctrl+Alt+S`）
 - **隐藏原生任务栏搜索框** — 一键隐藏 Windows 自带搜索框；会记录你原来的显示方式，取消勾选即恢复
 - **接管系统搜索设置** — 对应「设置 → 隐私和安全性 → 搜索」：禁用开始/搜索框的 Bing 网络结果、关闭「搜索突出显示」
-- **开机自启** — 后台隐藏运行，不占任务栏（注册表 HKCU Run，可随时关闭）
+- **开机自启** — 通过计划任务 `RustSeek`（`schtasks /SC ONLOGON /RL HIGHEST`）在登录时以**最高权限**启动，后台隐藏运行、不占任务栏；提权是为了读 NTFS USN 变更日志做增量索引。托盘可随时关闭；旧版本写的 HKCU\Run 条目会在启用时迁移删除（迁移失败则退回普通权限，增量索引降级）
 - **托盘常驻** — 左键图标呼出/隐藏，右键菜单：显示/隐藏、开机自启、隐藏搜索框、退出
 - **单实例** — 重复启动会自动唤出已运行的搜索窗
 - **Esc 隐藏** — 呼出的搜索窗按 Esc 即回到后台
@@ -230,6 +265,8 @@ claude mcp add rust-seek -- "F:\path\to\rust-seek.exe" --mcp
 
 `roots` 省略时搜索 MCP server 的工作目录（客户端通常把它设成当前项目），
 传 `["C:/","D:/",…]` 才是整盘；`pattern` 默认按正则解释，`regex: false` 走纯文本子串。
+默认排除 `<盘>/cache/{temp,tmp,.temp}`；单次查询要放开传 `include_excluded: true`
+（对应 CLI 的 `--include-excluded`），全局口径见[默认排除口径与逃生口](#-默认排除口径与逃生口)。
 
 `pattern` 的处理跟 GUI 完全一致：先去掉 BOM / 零宽字符 / 首尾空白；
 含 `/` 或 `\` 时**按完整路径匹配**（否则只比文件名）。
@@ -448,8 +485,10 @@ seek --machine --search "*.mp4" --syntax --json
 
 - 与 GUI / MCP **同一套索引与搜索实现**：语法、`exts`、预算、`source` /
   `index_stale` / `index_complete` 等可信度字段完全一致。
-- 默认按**正则**解释 pattern；通配符请加 `--syntax`（Everything 语法）或 `--literal`。
-- 退出码：**0 = 有结果 / 成功，1 = 无结果，2 = 用法或搜索错误**。
+- **默认只搜当前目录**：`--search` / `--grep` 不传 `--roots` 和 `--machine` 时，搜索根就是进程的工作目录；要整机加 `--machine`，要指定范围加 `--roots F:/projects,D:/work`。
+- 默认按**正则**解释 pattern；`*.mp4`、`报告?.docx` 这类通配符要加 `--syntax`（Everything 语法）或 `--literal`，否则会报 `invalid regex`（错误提示里的 `regex:false` 是 MCP 参数名，CLI 对应 `--literal`）。
+- 默认排除口径见[默认排除口径与逃生口](#-默认排除口径与逃生口)；单次查询要搜被排除的目录，加 `--include-excluded`。
+- 退出码：**0 = 有结果 / 成功，1 = 无结果，2 = 用法或搜索错误**。注意 **`--install-mcp` 在没有可用客户端配置时同样返回 2**（表示「没有可写目标」，不是搜索失败），脚本不要把 2 一律当成执行出错。
 - 默认输出一行一个路径（可管道）；`--json` 输出完整 payload；`--count` 只输出数量。
 - CLI 进程**只读**（`RUST_SEEK_READONLY`）：绝不会变成索引写者、不会在退出时留下
   半成品缓存文件；GUI 在跑时直接 mmap 共享索引，整盘查询约 1 秒。
@@ -518,7 +557,10 @@ seek --machine --search "*.mp4" --syntax --json
 2. Download the zip for your machine:
    - `rust-seek_<version>_windows_x64.zip` — Intel / AMD 64-bit (most PCs)
    - `rust-seek_<version>_windows_arm64.zip` — Windows on ARM (Snapdragon 等)
-3. Unzip and double-click `rust-seek.exe` — that's it
+3. Unzip and double-click `rust-seek.exe` — that's it. 首次启动会在后台建整机索引（约几分钟），期间搜索走遍历、较慢
+4. 脚本 / AI 用包里的 `seek.exe`（console 子系统，能给 stdout 和退出码），用法见下文「命令行搜索 `seek.exe`」
+
+> **SmartScreen**：发布包未做代码签名，首次运行可能弹「Windows 已保护你的电脑」。点**更多信息 → 仍要运行**即可；企业环境可用 SmartScreen/AppLocker 白名单放行。
 
 Releases are built automatically by GitHub Actions on every `v*` tag, with the app icon and version info embedded in the executable.
 
@@ -561,17 +603,34 @@ Icon assets are generated by `assets/make_icon.py` (requires Pillow): `python as
 
 ## 🏗️ Architecture
 
-```
-src/
-├── main.rs         # Entry point, window setup
-├── app.rs          # GUI logic (egui), search orchestration, result rendering
-├── integration.rs  # System integration: global hotkey, tray, autostart, taskbar search toggle
-├── fastwalk.rs     # Parallel directory walk: FindFirstFileExW + FIND_FIRST_EX_LARGE_FETCH on Windows
-├── index.rs        # In-memory whole-drive name index + on-disk cache, used by the MCP server
-├── mcp.rs          # MCP server (`--mcp`): stdio JSON-RPC, tool schemas, walk orchestration
-├── icon.rs         # Embedded app icon (assets/rust-seek-64.png) → window / tray RGBA
-└── searcher.rs     # Core search engine: mmap I/O, regex matching, binary detection
-```
+`src/` 共 24 个模块，按职责分组（全部在 `src/` 下）：
+
+| 分组 | 模块 | 职责 |
+|------|------|------|
+| **入口 / GUI** | `main.rs` | 进程入口、窗口装配 |
+| | `lib.rs` | 导出可被 `seek.exe` 与单测复用的库接口 |
+| | `app.rs` | egui 界面、搜索编排、结果渲染、索引维护主循环 |
+| | `preview.rs` | 右侧预览抽屉的内容读取器（UI 线程零文件 I/O） |
+| | `clipboard.rs` | 剪切板历史：Win32 监听 + 本地存储 + 回填 |
+| | `frecency.rs` | 常用度（frecency）排序与置顶 |
+| | `fuzzy.rs` | 文件名容错：拼音首字母/全拼/路径缩写/子序列 |
+| | `icon.rs` | 编译期嵌入的应用图标 → 窗口 / 托盘 RGBA |
+| | `perf.rs` | 轻量帧计时（隐藏态空闲 CPU / 帧 P95 的可机测验收） |
+| **搜索 / 索引** | `searcher.rs` | 核心搜索引擎：mmap I/O、regex 匹配、二进制探测、目录剪枝名单 |
+| | `fastwalk.rs` | 并行目录遍历（Win32 `FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`） |
+| | `index.rs` | 整机文件名索引 + 磁盘缓存 + 增量刷新 + journal 回放 |
+| | `usn.rs` | NTFS USN 变更日志（拿不到管理员权限时回退全盘 stat 巡） |
+| | `ql.rs` | Everything 风格查询语法（AND/OR/NOT/通配/字段宏） |
+| | `rank.rs` | 相关性排序（纯函数、无 I/O） |
+| **CLI / MCP** | `cli.rs` | `--search` / `--grep` / `--stats` / `--install-mcp` 等 CLI 入口 |
+| | `mcp.rs` | MCP server（`--mcp`）：stdio JSON-RPC、工具 schema、遍历编排 |
+| | `mcp_output.rs` | MCP 输出契约 v3 渲染（结果集 → 文本，可单测） |
+| | `mcp_install.rs` | `--install-mcp`：把 rust-seek 注册进各 AI 客户端配置（幂等/备份） |
+| **系统集成 / 运行时** | `integration.rs` | 全局热键、托盘、开机自启（计划任务）、任务栏搜索接管 |
+| | `lease.rs` | 跨进程「重型 I/O 租约」（全盘巡/发布同一时刻只允许一份） |
+| | `qos.rs` | 后台 I/O 优先级 + 自适应 QoS 状态机（Turbo/Balanced/Eco/Freeze） |
+| | `telemetry.rs` | 系统遥测采样（CPU/内存/供电/空闲/全屏） |
+| | `updater.rs` | 自动更新：查 Releases → 确认 → 下载 + SHA-256 校验 → 替换重启 |
 
 | Component | Technology | Why |
 |-----------|-----------|-----|
@@ -586,7 +645,7 @@ src/
 
 ## ⚡ Performance
 
-Rust Seek uses the same parallel directory walking strategy as `ripgrep` — one of the fastest search tools ever benchmarked. On a modern machine:
+Rust Seek 用与 `ripgrep` 同款的 Rust `regex` 引擎做匹配，但目录遍历是自研的并行实现（`src/fastwalk.rs`，逐条记录不再一次系统调用）——足以对标最快的搜索工具。On a modern machine:
 
 - Searches a **100,000-file codebase** in under **2 seconds**
 - Handles **files up to 10 MB** with memory-mapped I/O
