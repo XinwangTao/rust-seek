@@ -98,6 +98,20 @@ fn main() -> eframe::Result {
             //   Eco            → 每 2 轮（60 s）
             //   Freeze         → 每 4 轮（120 s）
             // 心跳仍每 10 s 一次（下面 while 循环里），读者不会误判写者已死。
+            // T2.2 修正：**QoS 采样与维护节奏解耦**。
+            //
+            // 原来 `qos::tick()` 只在维护循环里跑，而维护轮是 30 s 一轮 —— 于是
+            // 「高负载 3 s 内降档」「恢复后 10 s 内升档」根本不可能满足：
+            // 现场实测降档要 **18.8 s**、恢复 20 s 内没升档，与 30 s 采样周期完全吻合。
+            // 现在用一个独立的轻量线程每 2 s 采一次（tick ≈0.3 ms + 写几十字节状态文件），
+            // 维护节奏仍由下方 30 s 轮次控制，两者互不影响。
+            let _ = std::thread::Builder::new()
+                .name("qos-sampler".into())
+                .spawn(|| loop {
+                    let _ = qos::tick();
+                    publish_state_snapshot();
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                });
             let mut round: u64 = 0;
             // T1.1j：积压消化的突发计数（连轮次数），消化完/超上限后归零回到常规节奏
             let mut drain_burst: u64 = 0;
