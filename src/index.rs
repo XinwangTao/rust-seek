@@ -734,10 +734,6 @@ fn catchup_batch_items() -> usize {
 const FG_DIR_BATCH_DEFAULT: usize = 256;
 /// 前台一轮的「已知子树条目数」预算（与后台同口径，但放宽，避免把用户搜索切得太碎）。
 const FG_ITEM_BUDGET_DEFAULT: usize = 400_000;
-/// T1.1w：系统空闲时的刷新窗口（毫秒）。滞后不可见，但能把空闲 CPU 压下来；
-/// 上限保持 30 s，避免触发零命中的兜底遍历（阈值 60 s）。
-const IDLE_REFRESH_WINDOW_MS: u64 = 30_000;
-
 /// 有积压时的去抖窗口（毫秒）：远小于正常 5–30 s，让维护轮能连起来消化。
 const DRAIN_WINDOW_MS_DEFAULT: u64 = 250;
 /// 一次唤醒最多连跑多少轮消化（防止持续 churn 把后台 CPU 永久钉住）。
@@ -1067,17 +1063,7 @@ fn auto_refresh_due() -> bool {
     // T1.1j：积压时用短窗口连轮消化。自适应当前是把窗口**放大**到 5→15→30 s，
     // 那是为「空闲时的环境噪声」省的；一旦积压（churn 超过消化能力），放大窗口只会
     // 让积压越滚越大，最后在前台一轮里集中爆掉（实测 12.3 s）。
-    let mut window = drain_aware_window_ms(
-        pending_backlog(),
-        catchup_batch_limit(),
-        current_refresh_interval_ms(),
-    );
-    // T1.1w：系统空闲 ≥60 s（没人在操作）时把窗口放大到 30 s —— 这时的「滞后」不可见，
-    // 但能把空闲 CPU 压下来；用户一回来 idle 归零，窗口立刻回到自适应值。
-    // 上限 30 s：超过 60 s 会触发零命中的兜底遍历（suspicious_miss 的 REFRESH_STALE_MS）。
-    if crate::qos::cached_idle_secs() >= 60 {
-        window = window.max(IDLE_REFRESH_WINDOW_MS);
-    }
+    let window = drain_aware_window_ms(pending_backlog(), catchup_batch_limit(), current_refresh_interval_ms());
     // T1.1k：把「这一轮判定用的窗口」落到 stats，线上不靠日志就能看出消化模式有没有生效。
     STATS_LAST_WINDOW_MS.store(window, Ordering::Relaxed);
     refresh_due(proc_ms(), LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed), window)
