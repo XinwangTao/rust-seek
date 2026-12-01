@@ -1,0 +1,78 @@
+# 用户视角问题清单（2026-12-01 审查，v6.1.0）
+
+审查方式：我自己跑真实命令 + 独立只读评审（file:line 取证）。以下每条都有实测或代码位置。
+
+## P0-1（引擎级不一致，我实测复现）同一文件，索引路径说「没有」，遍历路径说「有」
+
+文件：`F:/cache/temp/t11-audit-user/visible_to_user_9f3a.txt`（确实存在）
+
+| 路径 | 结果 |
+|---|---|
+| 索引路径（GUI 默认 / CLI 默认 / MCP `fresh=false`） | `count=0`、`index_complete=true`、`source=index` → 看起来是**权威的「不存在」** |
+| 遍历路径（CLI `--fresh` / MCP `fresh=true`） | `count=1`、`source=walk` → **找到了** |
+
+原因：T1.1q 把「temp/cache 排除」加进了 `searcher::path_in_noise_dir`（searcher.rs:491-495），
+但 **MCP/CLI 的遍历回调只判 `path_is_system_root` + `skip_dirs`，没有调用 `path_in_noise_dir`**（mcp.rs:1071-1077）；
+而 GUI 的遍历回调调用了它（app.rs:2169-2171）。所以：
+- GUI：索引=无、遍历=无（一致，一致地搜不到）
+- CLI/MCP：索引=无、遍历=有（**不一致**）
+
+影响：① 用户与 AI Agent 都会得到一个「完整索引、零命中」的错误确定性结论；
+② `fresh=true` 的语义变成「换一套覆盖面」，而文档只说「跳过索引、永远最新」（README:231 附近未提覆盖面差异）。
+
+**建议**：让遍历侧也走同一排除口径（一致），并提供显式逃生口（CLI `--include-excluded` / MCP `include_excluded`）；
+同时在零结果里带上 `excluded_hint`，告诉用户「有 N 个目录默认不搜」。
+
+## P0-2（我实测）开机自启的实际状态，与代码、与 README 三方不一致
+
+| 来源 | 说法 |
+|---|---|
+| 代码 | 创建计划任务 `RustSeek`（`schtasks /SC ONLOGON /RL HIGHEST`），并**删除** HKCU Run（integration.rs:731-826） |
+| README | 「注册表 HKCU Run，可随时关闭」（README:167） |
+| **本机实际** | `schtasks /Query /TN RustSeek` → **找不到任务**（exit 1）；HKCU Run **存在** `"...rust-seek.exe" --hidden` |
+
+后果（真实用户可见）：当前是**普通权限**自启 → 读 NTFS USN 变更日志需要管理员 →
+增量刷新拿不到 USN，只能靠监听 + 全盘巡兜底（这正是「索引落后、pending 涨、偶尔慢」的一类来源）。
+而托盘里的「开机自启」勾选框是 `task_exists() || legacy_run_present()`（integration.rs:769-772），
+所以**显示已勾选，但实际没拿到管理员权限** —— 用户看到的是「正常」，实际是降级运行。
+
+**建议**：① 启动时检测「自启存在但不是计划任务」→ 状态胶囊给一条可点击的修复提示；② 明确 README 写法（计划任务 + 失败回退 Run）；
+③ 在 `--stats` 暴露 `usn_trusted` 与 `autostart_mode`。
+
+## P1-1 排除目录造成的「静默假阴性」没有出口
+
+- 实测零结果时 `suggestion` / `hint` 均为空，`index_complete=true`。
+- GUI 只在 `incomplete_dirs` 为真时提示「部分目录未同步」，**排除目录不会置该标志**（index.rs:6043 附近）。
+- 排除清单只在 README:96 一句，GUI/CLI 都没有可视化或 `--stats` 字段暴露（`--stats` 39 个字段里无相关项，我逐个核过）。
+
+**建议**：零结果文案区分「确实没有」与「有目录默认不搜」；`--stats` 加 `excluded_prefixes`；GUI 设置页给只读展示 + 开关。
+
+## P1-2 README 与实现不符（我逐条核实）
+
+| README | 实际 |
+|---|---|
+| README:140 `Respects .gitignore` | **错**：fastwalk.rs:379-380 显式 `.git_ignore(false).ignore(false)`，靠硬编码名单（searcher.rs:363-382） |
+| README:128 「整机与单盘都走索引（0.1s 量级）」 | 首次无缓存时是遍历 20–40 s；README 全文没提「首次启动要建整机索引」 |
+| README:452 退出码只写 0/1/2 的搜索语义 | `--install-mcp` 无客户端时也返回 **2**（实测 exit=2），脚本会误判「失败」 |
+| README:521 「Unzip and double-click — that's it」 | release.yml 无签名步骤（静态推断），SmartScreen 拦截未被说明；**拦截弹窗我未能实测** |
+| README:562-574 架构树只有 8 个文件 | src 实际 23 个 `.rs`（缺 cli/mcp_install/lease/qos/telemetry/frecency/preview/updater/usn…） |
+| README:24 「same engine powering ripgrep」 | 遍历是自研 fastwalk.rs，`ignore` 仅非 Windows 兜底；应写「同款 regex 引擎 + 自研并行遍历」 |
+
+## P1-3 新用户路径缺失（评审结论，我抽查确认）
+
+- README 610 行，**没有 Quick Start、没有 TOC**；`Download & Run` 在 515 行，开头 34–132 行是两版发布说明。
+- 首次启动是**贴底无边框面板 + 失焦 300 ms 自动收起**（app.rs:324-326 / 2455-2465），README 只写「打开搜索窗口」。
+- CLI 段（README:436-457）**没写「默认只搜当前目录」**（cli.rs:191-197），用户 `seek --search foo` 搜不到别处文件会困惑。
+- `seek --search "*.mp4"` 报英文 `invalid regex`，且建议文案用的是 MCP 参数名（`regex:false`），不教 CLI 的 `--literal/--syntax`（cli.rs:227-230、mcp.rs:2623/315）。
+
+## P2 建议（不阻塞）
+
+- `RUST_SEEK_INDEX_TEMP` / `RUST_SEEK_EXCLUDE` 只有环境变量入口：Windows 用户要 `setx` + 重启 GUI，建议进 GUI 设置页并落到 prefs.json。
+- 自动更新已能正确识别 v6.1.0（update.log: `已是最新（本地 v6.1.0，远端 v6.1.0）`）。
+- `--install-mcp --dry-run` 在本机 4 个客户端全部「未找到配置文件」，exit=2 是既有设计（README:64 有说明，但文案可以更明确）。
+
+## 我的优先建议（如果要动手）
+
+1. **修 P0-1**（一致性 bug，我引入的）：遍历侧统一排除口径 + 显式逃生口 + 零结果提示。工作量小、影响判定正确性。
+2. **修 P0-2**（自启降级）：检测 + 提示 + 文档三方对齐。工作量小、直接影响「为什么索引不新鲜」。
+3. 补齐 README 的 6 处错误 + Quick Start/TOC。纯文档。
