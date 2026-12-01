@@ -2778,6 +2778,15 @@ fn stamp_publish() {
 /// 巡盘一次要 stat 35 万个目录：现场实测 **25.5 s**，90 s 窗口里它一个人就吃掉 28% CPU，
 /// 还会和查询抢 IO（门禁 hot P95 21 → 37 ms 全发生在巡盘窗口内）。
 /// 巡盘只是「覆盖完整性」的安全网，不是日常路径；churn 已被排除后更没必要频繁巡。
+/// T1.1t：进程启动后的巡盘宽限期（毫秒，默认 120 s，`RUST_SEEK_SWEEP_GRACE_SECS` 可覆盖）。
+fn sweep_startup_grace_ms() -> u64 {
+    std::env::var("RUST_SEEK_SWEEP_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120)
+        * 1000
+}
+
 fn full_sweep_min_interval() -> u64 {
     std::env::var("RUST_SEEK_SWEEP_SECS")
         .ok()
@@ -3190,6 +3199,14 @@ pub fn spawn_refresh_async() -> bool {
     // 退避闸：全盘巡很贵（30 万目录 × stat）。监听持续溢出时维护循环每 30 秒一轮，
     // 没有这道闸就会「巡 20s / 歇 10s」无限打盘。期间索引照常可用。
     if now_unix().saturating_sub(LAST_FULL_SWEEP_UNIX.load(Ordering::Relaxed)) < full_sweep_min_interval() {
+        return false;
+    }
+    // T1.1t：**启动宽限期**。刚启动时 NEED_FULL_SCAN 常为真（journal 边界/USN 未就绪），
+    // 巡盘立刻开跑并持续 7–25 s，正好压在「重启后第一次用」和自动化验收上，
+    // 现场表现为重启后前两跑门禁假性 FAIL（hot 54/57 ms，第三跑 18.9 ms）。
+    // 宽限期内不巡：增量刷新照常把 journal 里的变更补上，到期再补一次全盘对账。
+    if proc_ms() < sweep_startup_grace_ms() {
+        STATS_SWEEPS_DEFERRED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     // T1.1n：churn 期间**不做全盘巡**。
