@@ -2049,6 +2049,9 @@ pub struct IndexStats {
     pub ext_index_ms: u64,
     /// T1.2：倒排收录的文件条目数（未构建为 0）
     pub ext_index_postings: u64,
+    /// T1.1q：当前生效的「默认不搜」排除规则条数（0 = 没有排除；>0 时零命中可能被它影响）。
+    /// 之前审计指出「用户在 GUI/CLI/stats 里都看不到排除清单」，这是 stats 侧的只读出口。
+    pub excluded_rules: usize,
 }
 
 impl IndexStats {
@@ -2067,7 +2070,7 @@ impl IndexStats {
                 "\"keeper_wakes\":{},\"slot_busy\":{},\"refresh_skipped\":{},\"rate_limited\":{},",
                 "\"churn_cooling\":{},\"sweeps_deferred\":{},",
                 "\"query_lock_us\":{},\"query_lock_max_us\":{},",
-                "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},",
+                "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},\"excluded_rules\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
             ),
             self.entries,
@@ -2108,6 +2111,7 @@ impl IndexStats {
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
+            self.excluded_rules,
             self.utf8_verify,
             self.cache_corrupt,
         )
@@ -2116,7 +2120,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2155,6 +2159,7 @@ impl IndexStats {
             self.ext_index,
             self.ext_index_ms,
             self.ext_index_postings,
+            self.excluded_rules,
             self.utf8_verify,
             self.cache_corrupt,
         )
@@ -2229,6 +2234,7 @@ pub fn stats() -> IndexStats {
         ext_index,
         ext_index_ms,
         ext_index_postings,
+        excluded_rules: crate::searcher::excluded_prefix_snapshot(false).len(),
         utf8_verify: verify_mode_str(UTF8_VERIFY_MODE.load(Ordering::Relaxed)),
         cache_corrupt: CACHE_CORRUPT.load(Ordering::Relaxed),
     }
@@ -16336,6 +16342,25 @@ mod tests {
         assert_eq!(rate_window_step(5_000, 4, 6_000, 4), (true, 6_000, 1));
         // limit=0 按 1 处理，至少放行一轮（别把刷新彻底饿死）
         assert_eq!(rate_window_step(0, 0, 1_000, 0), (true, 1_000, 1));
+    }
+
+    /// T1.1q：`--stats` 必须能看到「当前生效的排除规则条数」——审计指出用户在 CLI/GUI 里
+    /// 都看不到排除清单，这是 stats 侧的只读出口（0 = 没有排除，>0 时零命中可能被它影响）。
+    #[test]
+    fn stats_exposes_excluded_rule_count() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *lock() = Some(Box::new(tiny_index()));
+        let st = stats();
+        let json = st.to_json();
+        assert!(json.contains("\"excluded_rules\":"), "JSON 必须暴露 excluded_rules：{json}");
+        let lines = st.to_lines();
+        assert!(lines.contains("\nexcluded_rules: "), "逐行输出必须带 excluded_rules");
+        // 与 searcher 的生效快照必须同源（同一个函数），否则两处会各说各话
+        assert_eq!(
+            st.excluded_rules,
+            crate::searcher::excluded_prefix_snapshot(false).len()
+        );
+        *lock() = None;
     }
     /// T1.1k：消化节奏必须能从 stats.json 观测（不靠日志）：积压/轮数/消化轮/窗口。
     #[test]
