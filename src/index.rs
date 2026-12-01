@@ -2778,6 +2778,30 @@ fn stamp_publish() {
 /// 巡盘一次要 stat 35 万个目录：现场实测 **25.5 s**，90 s 窗口里它一个人就吃掉 28% CPU，
 /// 还会和查询抢 IO（门禁 hot P95 21 → 37 ms 全发生在巡盘窗口内）。
 /// 巡盘只是「覆盖完整性」的安全网，不是日常路径；churn 已被排除后更没必要频繁巡。
+/// T1.1u：巡盘分片大小（目录数）与片间让路时间（毫秒）。
+fn sweep_chunk_dirs() -> usize {
+    std::env::var("RUST_SEEK_SWEEP_CHUNK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1_000)
+        .unwrap_or(20_000)
+}
+
+fn sweep_gap_ms() -> u64 {
+    std::env::var("RUST_SEEK_SWEEP_GAP_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(500)
+}
+
+fn sweep_threads() -> usize {
+    std::env::var("RUST_SEEK_SWEEP_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(2)
+}
+
 /// T1.1t：进程启动后的巡盘宽限期（毫秒，默认 120 s，`RUST_SEEK_SWEEP_GRACE_SECS` 可覆盖）。
 fn sweep_startup_grace_ms() -> u64 {
     std::env::var("RUST_SEEK_SWEEP_GRACE_SECS")
@@ -3253,7 +3277,20 @@ pub fn spawn_refresh_async() -> bool {
         // 扫盘阶段：不持锁。T1.1i：巡盘单独计时 —— 它不在 refresh 计时里，却是
         // 「一轮刷新看起来 8.7 s / 23 s」时真正贵的部分，必须能分开看。
         let t_sweep = Instant::now();
-        let (mut dirty, stat_failed) = scan_dirty_dirs(&dir_blob, &dirs, now_unix(), true);
+        // T1.1u：分片巡盘 —— 每片 4 万目录 × 4 线程，片间让路 200 ms。
+        // 目的不是省总时间，而是**压低瞬时 IO/CPU 峰值**：查询和巡盘抢同一块盘。
+        let chunk = sweep_chunk_dirs();
+        let mut dirty: Vec<(String, u64)> = Vec::new();
+        let mut stat_failed = false;
+        let total_chunks = dirs.len().div_ceil(chunk).max(1);
+        for (i, part) in dirs.chunks(chunk).enumerate() {
+            let (mut d, f) = scan_dirty_dirs_capped(&dir_blob, part, now_unix(), true, sweep_threads());
+            dirty.append(&mut d);
+            stat_failed |= f;
+            if i + 1 < total_chunks && sweep_gap_ms() > 0 {
+                std::thread::sleep(Duration::from_millis(sweep_gap_ms()));
+            }
+        }
         STATS_LAST_SWEEP_MS.store(t_sweep.elapsed().as_millis() as u64, Ordering::Relaxed);
         drop(dir_blob);
         if !dirty.is_empty() {
@@ -6945,6 +6982,18 @@ fn scan_dirty_dirs(
     started: u64,
     background: bool,
 ) -> (Vec<(String, u64)>, bool) {
+    scan_dirty_dirs_capped(dir_blob, old_dirs, started, background, 16)
+}
+
+/// T1.1u：带线程上限的同款巡盘。巡盘用少量线程（默认 4）跑，避免 16 条 stat 线程
+/// 瞬间把磁盘打满——查询和它抢的是同一块盘。
+fn scan_dirty_dirs_capped(
+    dir_blob: &str,
+    old_dirs: &[DirRec],
+    started: u64,
+    background: bool,
+    max_threads: usize,
+) -> (Vec<(String, u64)>, bool) {
     if old_dirs.is_empty() {
         return (Vec::new(), false);
     }
@@ -6954,7 +7003,7 @@ fn scan_dirty_dirs(
             old_dirs.len()
         );
     }
-    let threads = walk_threads(background).clamp(1, 16);
+    let threads = walk_threads(background).clamp(1, max_threads.max(1)).min(16);
     let chunk = ((old_dirs.len() + threads - 1) / threads).max(1);
     let failed = AtomicBool::new(false);
     let out: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
