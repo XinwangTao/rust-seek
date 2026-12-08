@@ -11,6 +11,21 @@
 //! - CPU 首次采样没有基准，返回 0（而不是瞎猜）；同一进程第二次起才有意义。
 //! - 采样只读：不碰索引、不落盘、不申请租约。
 //!
+//! ## 全屏判定为什么要交叉校验（2026-12-09 实测）
+//!
+//! 本机 `SHQueryUserNotificationState` **恒返回 `QUNS_BUSY(2)`**：机器空闲 5 小时、
+//! 前台只是普通 Chrome 窗口（`20,20,1300,920` / 显示器 `0,0,2560,1440`）时也照样返回 2。
+//! 只看 QUNS 值会把「用户正常写代码」折叠成 `fullscreen = true`，进而让 qos 状态机
+//! 在 Eco↔Freeze 之间每 6 秒翻转。因此 `fullscreen` 只用 QUNS 做**第一道**信号：
+//! - `QUNS_RUNNING_D3D_FULL_SCREEN(3)` / `QUNS_PRESENTATION_MODE(4)` 是真信号，直接认定；
+//! - `QUNS_BUSY(2)` 必须再由前台窗口几何**交叉校验**（窗口矩形覆盖它所在监视器的
+//!   `rcMonitor`，且不是 `Progman`/`WorkerW`/`Shell_TrayWnd` 这类 shell 窗口，
+//!   也不是普通最大化窗口）才认定为全屏；
+//! - 其余值、以及任何取不到几何信息的失败路径，一律 fail-safe 到「不是全屏」。
+//!
+//! 实测对照：真 borderless 全屏窗口（`0,0,2560,1440`）⇒ QUNS 仍是 2 但几何覆盖 → 判全屏；
+//! 普通最大化窗口（`-8,-8,2568,1400`，`IsZoomed=1`）⇒ 不覆盖显示器 → 不判全屏。
+//!
 //! 本模块只做「采样 + 纯函数分类」，**不接线**到索引/刷新行为（那是 T2.2 的活）。
 
 use std::sync::Mutex;
@@ -62,6 +77,19 @@ pub const BATTERY_ECO_MAX_PCT: u8 = 30;
 /// Turbo：距上次用户输入不短于这个秒数（`>=`）。
 pub const IDLE_TURBO_MIN_SECS: u64 = 60;
 
+// ---------- `SHQueryUserNotificationState` 的原始值（`QUERY_USER_NOTIFICATION_STATE`） ----------
+//
+// 只列出判定用得到的几个；数值定义按 Windows SDK（与 `qos::QUNS_BUSY` 同值同义）。
+// 不直接用 `windows_sys` 的常量，是为了让纯函数 `is_real_fullscreen` 在非 Windows
+// 构建下也能编译/单测（那些常量只出现在 `#[cfg(windows)]` 的 win 模块里）。
+
+/// 系统忙（本机恒返回它，**单独出现不代表全屏**）。
+const QUNS_BUSY: i32 = 2;
+/// 正在跑 D3D 全屏应用——真信号。
+const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+/// 演示模式（PROJECT / 复制屏幕）——真信号。
+const QUNS_PRESENTATION_MODE: i32 = 4;
+
 /// 四档工作模式。T2.2 的状态机在此基础上加滞回/驻留，本模块只做瞬时分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -102,7 +130,8 @@ pub struct SystemSample {
     pub battery_pct: Option<u8>,
     /// 距上次用户输入秒数（取不到时 0）
     pub idle_secs: u64,
-    /// 是否全屏 D3D / 演示模式 / 系统忙（取不到时为 false）
+    /// 是否**真的**在全屏（D3D 全屏 / 演示模式，或 `QUNS_BUSY` + 前台窗口铺满监视器）；
+    /// 取不到时 / 交叉校验失败时为 false（宁可少退让，不误判演示模式）
     pub fullscreen: bool,
     /// 采样时刻（进程内单调毫秒，仅供差分，不是墙钟）
     pub sampled_mono_ms: u64,
@@ -154,9 +183,30 @@ impl SystemSample {
     }
 }
 
+/// 纯判定：把 QUNS 原始值与前台窗口的几何事实**交叉校验**成「用户是否真在看全屏内容」。
+///
+/// 这是本模块唯一决定 `SystemSample::fullscreen` 语义的判定，抽成纯函数是为了能对
+/// 真值表单测（现场值受机器状态影响，不能拿来当断言）。
+///
+/// - `QUNS_RUNNING_D3D_FULL_SCREEN(3)` / `QUNS_PRESENTATION_MODE(4)`：系统给出的真信号，
+///   直接认定（不看几何，也不看窗口类名——全屏游戏/PPT 放映本身就该退让）；
+/// - `QUNS_BUSY(2)`：本机恒返回，**不再单独**构成全屏。只有前台窗口矩形确实覆盖它
+///   所在监视器的整个 `rcMonitor`（含任务栏区域，即真全屏而非最大化）**且**该窗口不是
+///   shell/桌面窗口时才算；
+/// - 其余值（含 1/5/6/7 与异常值）：一律 false。
+///
+/// 失败/信息不足一律 false（fail-safe：宁可少退让，不把用户正常工作误判成演示模式）。
+fn is_real_fullscreen(quns_state: i32, fg_covers_monitor: bool, fg_is_shell: bool) -> bool {
+    match quns_state {
+        QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE => true,
+        QUNS_BUSY => fg_covers_monitor && !fg_is_shell,
+        _ => false,
+    }
+}
+
 /// 瞬时分类（纯函数）：优先级 Freeze > Eco > Turbo > Balanced。
 ///
-/// - Freeze：全屏 D3D/演示/系统忙，或 CPU `>= 90%`
+/// - Freeze：真的在全屏（D3D/演示/几何校验过的 QUNS_BUSY），或 CPU `>= 90%`
 /// - Eco：电池供电且剩余 `<= 30%`，或 CPU `>= 70%`，或可用内存 `< 10%`
 /// - Turbo：接电 + 空闲 `>= 60 s` + CPU `< 15%`
 /// - 其余 Balanced
@@ -229,10 +279,11 @@ pub fn sample_over(window_ms: u64) -> SystemSample {
 
 /// 原始 `SHQueryUserNotificationState` 值（QUNS_* 数值）；非 Windows 或调用失败返回 None。
 ///
-/// `sample()` 的 `fullscreen` 已经把 2/3/4 折叠成一个 bool。T2.2 的状态机需要区分
-/// `QUNS_BUSY(2)`（本机环境恒返回它，不一定代表真全屏）与
-/// `QUNS_RUNNING_D3D_FULL_SCREEN(3)` / `QUNS_PRESENTATION_MODE(4)`，
-/// 因此这里单独暴露原始值；它与 `sample()` 里的 `fullscreen` 判定同源同语义。
+/// `sample()` 的 `fullscreen` 是从这个值 **加上前台窗口几何交叉校验** 得到的：
+/// `QUNS_RUNNING_D3D_FULL_SCREEN(3)` / `QUNS_PRESENTATION_MODE(4)` 折叠成 true，
+/// 而 `QUNS_BUSY(2)`（本机环境恒返回它，不代表真全屏）只有前台窗口真的铺满监视器
+/// 时才折叠成 true。T2.2 的状态机需要区分这条路径，所以这里单独暴露原始值；
+/// 判定逻辑见 `is_real_fullscreen`。
 pub fn notification_state() -> Option<i32> {
     win::notification_state()
 }
@@ -344,8 +395,10 @@ pub fn monotonic_ms() -> u64 {
 
 #[cfg(windows)]
 mod win {
-    use super::CpuTimes;
-    use windows_sys::Win32::Foundation::FILETIME;
+    use super::{
+        is_real_fullscreen, CpuTimes, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+    use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, RECT};
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::System::SystemInformation::{
         GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -354,15 +407,44 @@ mod win {
         GetCurrentProcess, GetProcessIoCounters, GetSystemTimes, IO_COUNTERS,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    use windows_sys::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY,
-        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible, IsZoomed,
     };
 
     /// `SYSTEM_POWER_STATUS::BatteryLifePercent` 的「未知」哨兵值
     const BATTERY_PCT_UNKNOWN: u8 = 255;
     /// `SYSTEM_POWER_STATUS::ACLineStatus` = 255：状态未知
     const AC_LINE_UNKNOWN: u8 = 255;
+    /// `MonitorFromWindow` 的兜底标志：取最近的监视器（不可靠输入也不返回 NULL 以外的东西）
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    /// 类名长度上限（Win32 类名最长 256，这里取 64 足够覆盖 shell 类名）
+    const WINDOW_CLASS_MAX: usize = 64;
+
+    /// `MONITORINFO`（Win32 `MONITORINFO`：cbSize + rcMonitor + rcWork + dwFlags）。
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
+    // `MonitorFromWindow` / `GetMonitorInfoW` 在 `windows-sys` 里属于 `Win32_Graphics_Gdi`
+    // feature（本 crate 未启用，且本切片不允许改 Cargo.toml）。这里是纯 user32 导出，
+    // 按 Win32 ABI 直接声明，做法与 `src/integration.rs` 的「免额外依赖」声明一致。
+    extern "system" {
+        fn MonitorFromWindow(hwnd: HWND, flags: u32) -> *mut core::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfo) -> BOOL;
+    }
+
+    /// `RECT` 的 POD 零值（避免对 `windows_sys` 结构体用 `mem::zeroed` 的 unsafe）。
+    const ZERO_RECT: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
 
     #[inline]
     fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -466,18 +548,100 @@ mod win {
         }
     }
 
-    /// 是否处于全屏 D3D / 演示模式 / 系统忙。API 失败一律 false（不误降档）。
-    pub(super) fn fullscreen() -> bool {
-        let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
-        // SAFETY: 出参指向本地 i32（该类型就是 i32）。
-        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
-        if hr < 0 {
-            return false;
+    /// 前台窗口的几何事实：`(是否铺满所在监视器, 是否 shell/桌面窗口)`。
+    ///
+    /// 返回 `None` = 取不到可信信息（无前台窗口 / 窗口不可见 / 任一 API 失败）。
+    /// 调用方必须按「不是全屏」处理（fail-safe）。
+    ///
+    /// 「铺满」指窗口矩形**覆盖监视器的整个 `rcMonitor`**（含任务栏区域）——真全屏窗口
+    /// 才是这个形状；普通最大化窗口只到 `rcWork`（任务栏之上），还要额外用 `IsZoomed`
+    /// 排除「任务栏自动隐藏时最大化窗口也会铺满」的情况。
+    pub(super) fn foreground_covers_monitor() -> Option<(bool, bool)> {
+        // SAFETY: 无参调用，返回当前前台窗口句柄（可能为 NULL，下面立即检查）。
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return None;
         }
-        matches!(
-            state,
-            QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_BUSY
-        )
+        // 不可见（最小化/隐藏/桌面切换中）的窗口不构成「用户在看全屏内容」。
+        // SAFETY: hwnd 是刚取到的前台窗口句柄，只读查询。
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return None;
+        }
+
+        // shell/桌面窗口不算全屏：Progman/WorkerW 是桌面（它本来就铺满整个屏幕），
+        // Shell_TrayWnd/Shell_SecondaryTrayWnd 是任务栏。
+        let mut class_buf = [0u16; WINDOW_CLASS_MAX];
+        // SAFETY: 缓冲区长度已按 u16 元素个数传入；API 至多写 nmaxcount-1 个字符。
+        let class_len =
+            unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), WINDOW_CLASS_MAX as i32) };
+        let class_name = if class_len > 0 {
+            let len = (class_len as usize).min(WINDOW_CLASS_MAX - 1);
+            String::from_utf16_lossy(&class_buf[..len])
+        } else {
+            String::new()
+        };
+        let is_shell = matches!(
+            class_name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        );
+
+        // 普通最大化窗口：任务栏未隐藏时它只覆盖 rcWork（本来就不会被判成覆盖 rcMonitor），
+        // 但任务栏自动隐藏时它会铺满整个 rcMonitor，所以这里显式排除。
+        // SAFETY: 只读查询窗口状态。
+        if unsafe { IsZoomed(hwnd) } != 0 {
+            return Some((false, is_shell));
+        }
+
+        // 窗口矩形（物理像素；本进程由 eframe/winit 声明为 per-monitor DPI aware，
+        // 与 GetMonitorInfoW 的物理像素口径一致）。
+        let mut rect = ZERO_RECT;
+        // SAFETY: 出参是本地栈上的正确大小 RECT。
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        // SAFETY: hwnd/标志合法；返回该窗口最近/所在的监视器句柄（可能为 NULL）。
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: ZERO_RECT,
+            rc_work: ZERO_RECT,
+            dw_flags: 0,
+        };
+        // SAFETY: cb_size 已按 Win32 约定填好，出参指向正确大小的本地结构体。
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } == 0 {
+            return None;
+        }
+        // 覆盖判定：窗口矩形包含监视器的整个 rcMonitor（允许越界，真全屏常见 ±8px 边框）。
+        let covers = rect.left <= mi.rc_monitor.left
+            && rect.top <= mi.rc_monitor.top
+            && rect.right >= mi.rc_monitor.right
+            && rect.bottom >= mi.rc_monitor.bottom;
+        Some((covers, is_shell))
+    }
+
+    /// 是否真的处于全屏（D3D 全屏 / 演示模式 / 几何校验通过的 QUNS_BUSY）。
+    ///
+    /// 现场证据（2026-12-09）：本机 QUNS 恒为 2，前台只是普通 Chrome 窗口
+    /// （`20,20,1300,920` vs 显示器 `0,0,2560,1440`）时也返回 2 —— 只看 QUNS 会
+    /// 把正常工作误判成演示模式。因此 2 必须由前台窗口几何交叉校验；任何失败
+    /// （含 `SHQueryUserNotificationState` 调用失败）一律 false（不误降档）。
+    pub(super) fn fullscreen() -> bool {
+        let Some(state) = notification_state() else {
+            return false;
+        };
+        match state {
+            // 真信号：直接认定，不依赖窗口几何（失败也不能漏掉真全屏）
+            QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE => true,
+            // 本机恒返回的「系统忙」：只有前台窗口真的铺满监视器才算全屏
+            QUNS_BUSY => match foreground_covers_monitor() {
+                Some((covers, is_shell)) => is_real_fullscreen(state, covers, is_shell),
+                None => false,
+            },
+            _ => false,
+        }
     }
 }
 
@@ -504,6 +668,10 @@ mod win {
         false
     }
     pub(super) fn notification_state() -> Option<i32> {
+        None
+    }
+    /// 非 Windows 没有 Win32 窗口几何：一律「取不到」（调用方 fail-safe 到非全屏）。
+    pub(super) fn foreground_covers_monitor() -> Option<(bool, bool)> {
         None
     }
     pub(super) fn process_write_bytes() -> Option<u64> {
@@ -757,21 +925,77 @@ mod tests {
         );
     }
 
-    /// 原始 QUNS 值与 fullscreen 折叠结果必须一致，且短窗口内重复采样稳定
-    /// （T2.2 状态机据 QUNS_BUSY 区分「真全屏」与「本机恒返回 2 的假全屏」）。
+    /// 真值表：QUNS 原始值 × 前台窗口几何 → 是否真全屏。
+    ///
+    /// 最关键的一行是 `(2, false, *) → false`：本机 `SHQueryUserNotificationState`
+    /// 恒返回 `QUNS_BUSY(2)`，但前台只是普通窗口（不铺满监视器），旧实现把它折叠成
+    /// `fullscreen = true`，导致 qos 在 Eco↔Freeze 间每 6 秒翻转。这里把「QUNS 值
+    /// 本身不是全屏证据」钉成契约，同时保证真信号（3/4）与真几何（2 + 铺满）仍判定为真。
+    #[test]
+    fn is_real_fullscreen_truth_table() {
+        // (quns, fg_covers_monitor, fg_is_shell, expected)
+        let cases = [
+            // --- QUNS_BUSY：必须由窗口几何决定，绝不单独构成全屏 ---
+            (2, false, false, false), // 本机现场：QUNS=2 + 普通窗口 ⇒ 不是全屏
+            (2, false, true, false),  // 桌面/shell 未铺满：不是全屏
+            (2, true, false, true),   // QUNS=2 + 前台真的铺满监视器 ⇒ 全屏（borderless 视频等）
+            (2, true, true, false),   // 铺满的是 shell/桌面窗口 ⇒ 不算全屏
+            // --- 真信号：D3D 全屏(3) / 演示模式(4) 直接认定，不受几何/类名影响 ---
+            (3, false, false, true),
+            (3, true, true, true),
+            (4, false, false, true),
+            (4, true, true, true),
+            // --- 其余 QUNS 值即使窗口铺满也不代表全屏 ---
+            (1, true, false, false), // QUNS_NOT_PRESENT
+            (5, true, false, false), // QUNS_ACCEPTS_NOTIFICATIONS
+            (6, true, false, false), // QUNS_QUIET_TIME
+            (7, true, false, false), // QUNS_APP
+            (0, false, false, false),
+            (-1, true, false, false), // 异常值：fail-safe 到非全屏
+        ];
+        for (quns, covers, shell, want) in cases {
+            assert_eq!(
+                is_real_fullscreen(quns, covers, shell),
+                want,
+                "is_real_fullscreen(quns={quns}, covers={covers}, shell={shell}) 应为 {want}"
+            );
+        }
+    }
+
+    /// 原始 QUNS 值与 fullscreen 判定必须一致，且短窗口内重复采样稳定。
+    ///
+    /// 新语义（2026-12-09 起）：`QUNS_BUSY(2)` 不再单独等于全屏，`fullscreen` 必须等于
+    /// 「`is_real_fullscreen(2, 当前前台窗口几何)`」；真信号 3/4 仍直接为 true。
+    /// 本机现场回归也在这里：QUNS=2 且前台窗口没铺满监视器时，`fullscreen` 必须是 false。
     #[test]
     fn notification_state_matches_fullscreen_and_is_stable() {
         let q = notification_state();
         // 会话级状态，连续三次调用不该跳变
         assert_eq!(q, notification_state(), "三次连续 QUNS 采样不一致");
         assert_eq!(q, notification_state(), "三次连续 QUNS 采样不一致");
+        // 几何事实与样本尽量紧挨着取（同一前台窗口，缩小竞态窗口）
+        let geo = win::foreground_covers_monitor();
         let s = sample();
-        match q {
-            // 2 = QUNS_BUSY, 3 = RUNNING_D3D_FULL_SCREEN, 4 = PRESENTATION_MODE
-            Some(2) | Some(3) | Some(4) => {
-                assert!(s.fullscreen, "QUNS={q:?} 时 fullscreen 必须为 true")
-            }
-            _ => assert!(!s.fullscreen, "QUNS={q:?} 时 fullscreen 必须为 false"),
+        let expected = match q {
+            // 真信号：D3D 全屏 / 演示模式直接认定
+            Some(QUNS_RUNNING_D3D_FULL_SCREEN) | Some(QUNS_PRESENTATION_MODE) => true,
+            // 本机恒返回 2：由前台窗口几何交叉校验决定，取不到几何就是「不是全屏」
+            Some(QUNS_BUSY) => match geo {
+                Some((covers, is_shell)) => is_real_fullscreen(QUNS_BUSY, covers, is_shell),
+                None => false,
+            },
+            _ => false,
+        };
+        assert_eq!(
+            s.fullscreen, expected,
+            "QUNS={q:?} geo={geo:?} 时 fullscreen 判定与实际不符"
+        );
+        // 本机现场回归：QUNS=2 且前台窗口明确没铺满监视器 ⇒ 绝不能判全屏
+        if let Some((false, false)) = geo {
+            assert!(
+                !s.fullscreen,
+                "QUNS_BUSY 且前台窗口未铺满其监视器时不得判全屏（假全屏回归）"
+            );
         }
     }
 

@@ -63,3 +63,47 @@
 3. 变更 1000 次（`tests/fixtures` 合成树）后：写盘 ≤ 20 MB，reader 进程 1 s 内命中新文件，`git diff` 无行为回归。
 4. 索引结果与全盘遍历结果在 5000 文件合成树上完全一致（含目录、隐藏项、剪枝规则）。
 5. 峰值 RSS 增量 ≤ 80 MB；无新增后台线程在空闲时唤醒（采样 5 分钟 CPU 时间）。
+
+## 5. compaction 持锁对查询延迟的实测（2026-12-09 复核）
+
+### 5.1 为什么要量
+`compact_and_publish_to_inner` 在**持 `INDEX` 锁期间**调用 `materialize_overlay`
+（函数名见 `src/index.rs`；就是「把内存覆盖层原地合并回 base 条目表」那一步）。
+旧文档凭经验估它 100–300 ms，这期间所有查询都卡在 `INDEX.lock()` 上
+（`query_with` 里的 `STATS_QUERY_LOCK_US/MAX_US` 就是为量这一段加的）。
+本节把两件事分开量清楚：**单次持锁多久**、**多久发生一次** —— 后者决定要不要为它改核心锁。
+
+### 5.2 怎么量（可复现）
+只读探针，**不进仓库**（临时 `#[ignore]` 测试，跑完即删；数据写 `C:\tmp\rust-seek-index\`）：
+
+1. 复制真实缓存到隔离目录：`%LOCALAPPDATA%\rust-seek\index-v1.bin` + `index-v1.delta` →
+   `C:\tmp\rust-seek-index\home\rust-seek\`，探针里把 `LOCALAPPDATA` 指向该副本并设 `RUST_SEEK_READONLY=1`。
+   读者模式才会载入 base **+ delta 覆盖层**；写者模式只载 base，覆盖层为空，量不到 `materialize_overlay`。
+2. `try_load()` 后先调一次 `items_mut()`，把 mmap→Owned 的一次性拷贝付掉（见 5.3 最后一行），不计入稳态。
+3. 顺序发 200 条同一查询（`\.rs$`，root `D:/`，`max=20`，budget 200 ms）当**窗口外基线**。
+4. 循环 20 轮量持锁：`lock()` → 用保存的覆盖层重置 `index.overlay` → `materialize_overlay` 计时 → 解锁。
+   每轮在**加锁前**向一条「尾随查询」线程发令牌：它的延迟就是「用户此刻搜索会被挡多久」。
+5. 量频次：不注入任何操作，每 30 s 读一次真实 `%LOCALAPPDATA%\rust-seek\stats.json`，
+   记录 `compactions` / `delta_compactions` / `overlay_entries`，连续 10 分钟。
+
+### 5.3 实测数字（2026-12-09 00:30–00:57，真实缓存 422 MB / 2,711,397 条目 / 7.6 万目录）
+| 指标 | 实测 |
+|---|---|
+| 窗口外查询 P50 / P95 / P99 / max | **4.50 / 7.27 / 7.61 / 7.82 ms** |
+| `materialize_overlay` 持锁（20 轮，覆盖层 4,535 条） | **P50 52.8 ms，49.1–112.8 ms**（重载采样 61–265 ms） |
+| 持锁期间发起的尾随查询 | **P50 57.7 / P95 62.7 / P99 117.6 ms**（20/20 轮 > 50 ms） |
+| base compaction（`compactions`）10 分钟增量 | **0**（原写者会话累计 1 次，早于窗口；重启后的新写者也是 0） |
+| delta 自压缩（`delta_compactions`）10 分钟增量 | 1（**不碰** `materialize_overlay`；重写 delta 文件 ~8–9 ms，持锁可忽略） |
+| 覆盖层增长（`overlay_entries`） | 9,762 → 10,206 / 9 分钟（**+49 条/分钟**，含开发者本机编译 churn；纯空闲时接近 0） |
+| 一次性 mmap→Owned 拷贝（仅读者进程首次 compaction） | 210–487 ms（一次性，生产写者索引本来就是 Owned，无此开销） |
+
+### 5.4 结论
+- 50 ms 级持锁尖峰**属实**：相对 P99 7.6 ms 是 ~8–15 倍、绝对 +50~110 ms，落在窗口里的查询会被挡到 ~57–120 ms。
+- 但它是 **base compaction 专属**，触发条件是覆盖层超过 `OVERLAY_COMPACT_ENTRIES_DEFAULT = 50_000`。
+  按实测 churn（+49 条/分钟）从 ~1 万条涨到 5 万条需 **≈14 小时**；纯空闲时覆盖层几乎不涨、更久。
+  ⇒ 发生频率是**小时～天级**，不是「每数分钟一次」。打字/搜索的间隔远小于这个量级。
+- 因此**不为此改核心锁**（明确决策，不是遗漏）：收益是每几小时一次、~50 ms 的排队；
+  代价是 1.8 万行文件里最核心的 `Mutex<Option<Box<Index>>>` 语义变更。真要收敛，唯一不违反
+  「不许克隆整份 400 MB Index」的路线是双缓冲 / 写时复制（结构级改造，需另立任务）。
+- 注意口径：上表持锁时长是在**覆盖层 4.5k 条**时量的；到 50k 触发时追加/归并部分会略增，
+  但主项是「O(2.7M 条目) 原地重建」，量级不变。

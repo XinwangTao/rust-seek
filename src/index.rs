@@ -464,6 +464,30 @@ static STATS_LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static STATS_REFRESH_ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// T1.1k：维护循环唤醒次数（区分「循环没跑」和「跑了但没刷」）。
 static STATS_KEEPER_WAKES: AtomicU64 = AtomicU64::new(0);
+/// 事件驱动刷新线程（`dirty-fast-refresh`）的唤醒次数。
+///
+/// 这个线程按「空轮询退避」的间隔醒（原先固定 500ms，现在 200→500→1000ms
+/// 自适应），所以它的增长速率就是**空闲态后台唤醒开销**的直接度量：
+/// 机器空闲 60s 的增量在退避生效时应当下降（约减半）。
+static STATS_USN_POLL_WAKES: AtomicU64 = AtomicU64::new(0);
+/// 事件驱动刷新线程当前使用的轮询间隔（毫秒，= `usn::PollBackoff::next_delay()`）。
+/// 0 = 还没跑过。用来确认退避确实生效（空闲时应收敛到 1000）。
+static STATS_USN_BACKOFF_MS: AtomicU64 = AtomicU64::new(0);
+/// 最近一轮增量刷新里 USN 轮询的结论（见 `USN_POLL_*`）。
+///
+/// 事件驱动刷新线程用它决定下一轮等待时长：真有变更 ⇒ 立刻回最快档抓突发；
+/// 连续空轮询 ⇒ 逐级退避；USN 不可信（`None`，要回退全盘巡）⇒ 不拿它退避。
+static USN_POLL_OUTCOME: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(USN_POLL_IDLE);
+/// 本轮没走到 USN 增量（走的是「脏目录/信任快照」路径）：等价于空闲。
+const USN_POLL_IDLE: u8 = 0;
+/// 走到 USN 增量，结果为空（没有变更）。
+const USN_POLL_EMPTY: u8 = 1;
+/// 走到 USN 增量，拿到了非空脏目录（本轮真的有变更）。
+const USN_POLL_RECORDS: u8 = 2;
+/// USN 返回 `None`：增量不可信（无权限/日志重建/被截断），调用方要回退全盘巡。
+/// **不能**用它退避（见 `usn::PollBackoff` 的调用方文档）。
+const USN_POLL_UNAVAILABLE: u8 = 3;
 /// T1.1k：因抢不到刷新权（别的刷新/巡盘在跑）而放弃的轮数。
 static STATS_SLOT_BUSY: AtomicU64 = AtomicU64::new(0);
 /// T1.1k：因去抖窗口未到而跳过的后台轮数。
@@ -2087,6 +2111,11 @@ pub struct IndexStats {
     pub dirty_dropped_total: u64,
     /// T1.1x：脏队列溢流被折叠的新事件累计数（>0 时 NEED_FULL_SCAN 由全盘巡兜底）。
     pub dirty_overflowed_total: u64,
+    /// 事件驱动刷新线程的唤醒次数（空闲态后台唤醒开销的直接度量；配合
+    /// `usn_backoff_ms` 看退避是否生效）。只在末尾追加，不动既有字段。
+    pub usn_poll_wakes: u64,
+    /// 事件驱动刷新线程当前的轮询间隔（毫秒；0 = 还没跑过）。
+    pub usn_backoff_ms: u64,
 }
 
 impl IndexStats {
@@ -2108,7 +2137,8 @@ impl IndexStats {
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},\"excluded_rules\":{},",
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{},",
                 "\"journal_bytes\":{},\"journal_cap\":{},\"journal_base\":{},",
-                "\"need_full_scan\":{},\"dirty_dropped_total\":{},\"dirty_overflowed_total\":{}}}"
+                "\"need_full_scan\":{},\"dirty_dropped_total\":{},\"dirty_overflowed_total\":{},",
+                "\"usn_poll_wakes\":{},\"usn_backoff_ms\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2157,13 +2187,15 @@ impl IndexStats {
             self.need_full_scan,
             self.dirty_dropped_total,
             self.dirty_overflowed_total,
+            self.usn_poll_wakes,
+            self.usn_backoff_ms,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2211,6 +2243,8 @@ impl IndexStats {
             self.need_full_scan,
             self.dirty_dropped_total,
             self.dirty_overflowed_total,
+            self.usn_poll_wakes,
+            self.usn_backoff_ms,
         )
     }
 }
@@ -2292,6 +2326,8 @@ pub fn stats() -> IndexStats {
         need_full_scan: NEED_FULL_SCAN.load(Ordering::Relaxed),
         dirty_dropped_total: DIRTY_DROPPED.load(Ordering::Relaxed),
         dirty_overflowed_total: DIRTY_OVERFLOWED.load(Ordering::Relaxed),
+        usn_poll_wakes: STATS_USN_POLL_WAKES.load(Ordering::Relaxed),
+        usn_backoff_ms: STATS_USN_BACKOFF_MS.load(Ordering::Relaxed),
     }
 }
 
@@ -3492,6 +3528,9 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // 调用线程可能已经被降到后台档（index-keeper / 后台刷新线程）：
     // 把这份身份传给遍历线程，它们才会同样按 Very Low I/O 跑。
     let background = crate::qos::is_background();
+    // 本轮 USN 轮询结论先归零：没走到下面 USN 调用（脏目录 / 信任快照路径 / 提前返回）
+    // 就是 `Idle`，事件刷新线程据此按「空闲」退避；不要沿用上一轮的结论。
+    USN_POLL_OUTCOME.store(USN_POLL_IDLE, Ordering::Relaxed);
     if integration::local_drives().len() as u64 != WATCHED_DRIVES.load(Ordering::Relaxed) {
         NEED_FULL_SCAN.store(true, Ordering::Relaxed);
     }
@@ -3522,6 +3561,16 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     let state = usn_state(index);
     let __t = Instant::now();
     let __usn = crate::usn::dirty_dirs_since_snapshot(&drives, &state);
+    // 记下本轮 USN 结论：供事件刷新线程决定下一轮的空闲等待时长
+    // （非空 ⇒ 回最快档；空 ⇒ 退避；None ⇒ 不退避，按原节奏交给全盘巡兜底）。
+    USN_POLL_OUTCOME.store(
+        match &__usn {
+            Some((dirty, _)) if !dirty.is_empty() => USN_POLL_RECORDS,
+            Some(_) => USN_POLL_EMPTY,
+            None => USN_POLL_UNAVAILABLE,
+        },
+        Ordering::Relaxed,
+    );
     if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
         eprintln!(
             "[debug] usn dirty={:?} in {:?}",
@@ -4766,11 +4815,11 @@ fn journal_flush_tick() {
     }
 }
 
-/// 缓冲落盘线程（懒启一次）：保证「已接受的脏目录」最多滞留 500ms 就落盘。
+/// 缓冲落盘线程（懒启一次）：保证「已接受的脏目录」最多滞留 ~750ms 就落盘。
 ///
 /// 需求是「进程正常退出 / 压缩前必须 flush」。压缩路径已自带 flush；正常退出在
 /// 本文件的写者侧没有可用的钩子（main.rs / mcp.rs 不属于本切片），所以用一条
-/// 500ms 心跳线程兜底：稳态下缓冲不会跨过一个 tick，异常退出最多丢最后 <500ms 的一批
+/// **250ms** 心跳线程兜底：稳态下缓冲不会跨过一个 tick，异常退出最多丢最后 <500ms 的一批
 /// （这些目录同时也在 DIRTY_DIRS 里，但仅内存——这一点在返回里如实说明）。
 fn ensure_journal_flusher() {
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -4782,6 +4831,14 @@ fn ensure_journal_flusher() {
         .spawn(|| {
             crate::qos::set_background();
             loop {
+                // 为什么是 250ms（而不是与批处理判据一样的 500ms）：
+                // 批处理闸 `JOURNAL_FLUSH_INTERVAL` = 500ms，但它是「攒够 500ms 才落盘」的
+                // **判据**，不是「多久检查一次」。心跳取判据的一半：某一批刚过 500ms 到期时，
+                // 最多再等 ≤250ms 就会被下一次 tick 看到并落盘 ⇒ 脏目录最坏滞留 500+250 = 750ms，
+                // 又不会让「停机丢事件」的窗口翻倍。
+                // 成本口径：pending 为空时一次 tick 只是「加锁 + 判空 + 返回」，隔离实例实测
+                // 空闲整机 CPU 仅 0.036~0.082 核（p75 0.036），4 次/秒可忽略；真要再放宽前
+                // 先量「journal 残留/丢事件窗口」的代价，别只按 CPU 砍。
                 std::thread::sleep(Duration::from_millis(250));
                 journal_flush_tick();
             }
@@ -5265,13 +5322,81 @@ fn nudge_fast_refresh() {
     ensure_fast_refresh_thread();
 }
 
+/// 一轮空闲轮询的结论（取值语义见 `USN_POLL_*`；消费方是
+/// [`fast_refresh_backoff_step`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsnPollOutcome {
+    /// 本轮没走到 USN 增量（脏目录 / 信任快照路径）：按空闲处理。
+    Idle,
+    /// 走到 USN 增量，结果为空（没有变更）。
+    Empty,
+    /// 走到 USN 增量，拿到了非空脏目录。
+    Records,
+    /// USN 不可信（`None`，要回退全盘巡）：不用于退避。
+    Unavailable,
+}
+
+/// 取走并清空本轮 USN 轮询结论（清成 `Idle`，避免同一结论被下一轮重复消费）。
+fn usn_poll_outcome_take() -> UsnPollOutcome {
+    match USN_POLL_OUTCOME.swap(USN_POLL_IDLE, Ordering::Relaxed) {
+        USN_POLL_RECORDS => UsnPollOutcome::Records,
+        USN_POLL_EMPTY => UsnPollOutcome::Empty,
+        USN_POLL_UNAVAILABLE => UsnPollOutcome::Unavailable,
+        _ => UsnPollOutcome::Idle,
+    }
+}
+
+/// 按本轮结论推进 [`crate::usn::PollBackoff`]，返回下一轮该等多久（毫秒）。
+///
+/// 纯状态机（不取时钟、不做 I/O），单测直接钉住三条规则：
+/// 有记录 ⇒ 回最快档；连续空轮询 ⇒ 逐级退避；`None`（回退全盘巡）⇒ 不动挡位。
+fn fast_refresh_backoff_step(
+    backoff: &mut crate::usn::PollBackoff,
+    outcome: UsnPollOutcome,
+) -> u64 {
+    match outcome {
+        UsnPollOutcome::Records => backoff.on_activity(),
+        UsnPollOutcome::Empty | UsnPollOutcome::Idle => backoff.on_empty(),
+        // 回退全盘巡的信号：拿它退避只会拖慢恢复，保持当前挡位。
+        UsnPollOutcome::Unavailable => {}
+    }
+    backoff.interval_ms()
+}
+
+/// 等一次「脏目录变更」通知，最多 `timeout`；返回是否被 notify 提前唤醒。
+///
+/// 参数化 Mutex/Condvar 是为了让单测用局部变量验证「notify 能立刻打断等待」，
+/// 不去碰生产用的全局标志（否则会和测试进程里的后台线程抢通知）。
+fn wait_dirty_notified_on(
+    flag: &Mutex<bool>,
+    condvar: &std::sync::Condvar,
+    timeout: Duration,
+) -> bool {
+    let g = flag.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut g, _res) = condvar.wait_timeout(g, timeout).unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *g, false)
+}
+
+/// [`wait_dirty_notified_on`] 的生产入口：等全局「脏目录变更」通知。
+fn wait_dirty_notified(timeout: Duration) -> bool {
+    wait_dirty_notified_on(&DIRTY_NOTIFY, &DIRTY_CONDVAR, timeout)
+}
+
 /// 懒启一次「事件驱动快速刷新」：把写者 journal 的更新延迟从维护循环的 30s
 /// 压到 ~2s，只读进程的 journal 回放因此接近实时（不用等下一次维护/发布）。
 ///
 /// T1.1x：等待**必须带超时**。这条线程同时负责「journal 缓冲落盘 / 消费脏目录 /
 /// 落盘 delta」，旧实现用无超时的 `Condvar::wait`：notify 丢一次（或事件源静默、
 /// 或进程根本没有维护循环，例如只读转写者的 MCP）它就永久阻塞，而它又是唯一的
-/// 推进者 ⇒ 整个写者侧停摆。现在每 500ms 必醒一次做兜底推进；去抖逻辑保持不变。
+/// 推进者 ⇒ 整个写者侧停摆。现在必须周期性醒来做兜底推进；去抖逻辑保持不变。
+///
+/// 空闲轮询退避（本次）：原先固定 500ms 醒一次 —— 机器空闲时那是每秒 2 次纯唤醒。
+/// 现在等待时长由 [`crate::usn::PollBackoff`] 给：USN 增量真有记录 ⇒ 回 200ms 抓突发，
+/// 连续空轮询 ⇒ 200 → 500 → 1000ms 退避，USN 返回 `None`（回退全盘巡）⇒ 不退避。
+/// `wait_timeout` 会被 notify 提前打断，所以「最长 1000ms」只影响**没有事件时**的
+/// 兜底推进节奏，不会拖慢有变更时的应用延迟（见单测
+/// `fast_refresh_wait_notified_returns_immediately`）。上限 1000ms 也远小于 30s
+/// 维护轮，不突破既有节流。
 fn ensure_fast_refresh_thread() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -5281,16 +5406,25 @@ fn ensure_fast_refresh_thread() {
         .name("dirty-fast-refresh".into())
         .spawn(|| {
             crate::qos::set_background();
+            let mut backoff = crate::usn::PollBackoff::new();
+            // 起步 500ms：与改动前的固定节奏一致，不在启动瞬间把唤醒变密；
+            // 只有真的看到 USN 记录才回到 200ms 的抓突发档。
+            backoff.on_empty();
+            // 排障/对照开关：强制固定间隔（= 改动前的行为），用于前后 A/B 实测。
+            // **仅用于 A/B 对照，生产不应设置**；正常路径的空闲轮询间隔由
+            // `usn::PollBackoff` 决定（200→500→1000ms），设了它就绕过退避。
+            let fixed_ms: Option<u64> = std::env::var("RUST_SEEK_FAST_REFRESH_FIXED_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|n| *n >= 1);
             loop {
-                // 等事件，最多 500ms：超时也要醒来做一次「兜底推进」。
-                let notified = {
-                    let g = DIRTY_NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
-                    let (mut g, _res) = DIRTY_CONDVAR
-                        .wait_timeout(g, Duration::from_millis(500))
-                        .unwrap_or_else(|e| e.into_inner());
-                    let pending = std::mem::replace(&mut *g, false);
-                    pending
-                };
+                // 等事件，最多 `timeout`：超时也要醒来做一次「兜底推进」。
+                let timeout = fixed_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or_else(|| backoff.next_delay());
+                STATS_USN_POLL_WAKES.fetch_add(1, Ordering::Relaxed);
+                STATS_USN_BACKOFF_MS.store(timeout.as_millis() as u64, Ordering::Relaxed);
+                let notified = wait_dirty_notified(timeout);
                 journal_flush_tick();
                 if notified {
                     // T1.1b 合并 + 去抖：不按事件批次刷，先等到「距上次刷新满一个间隔」。
@@ -5314,6 +5448,11 @@ fn ensure_fast_refresh_thread() {
                 // 或缓冲到期，它就是「不依赖 notify 的那条推进路径」。
                 let _ = refresh_now_mode(false);
                 persist_if_dirty();
+                // 本轮是否真的走到 USN、结果如何 ⇒ 决定下一轮的等待时长。
+                if fixed_ms.is_none() {
+                    let outcome = usn_poll_outcome_take();
+                    fast_refresh_backoff_step(&mut backoff, outcome);
+                }
             }
         });
 }
@@ -18745,6 +18884,73 @@ mod tests {
         assert!(index.items().len() >= 2, "新文件应已进索引");
         NEED_FULL_SCAN.store(prev, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 空闲轮询退避的接线规则：空轮询逐级退避、有记录回最快档、`None` 不动挡位。
+    #[test]
+    fn fast_refresh_backoff_follows_usn_poll_outcome() {
+        let mut b = crate::usn::PollBackoff::new();
+        // 线程起步：一步 on_empty → 500ms（与改动前的固定节奏一致）。
+        b.on_empty();
+        assert_eq!(b.interval_ms(), 500);
+        // 连续空轮询（含「没走到 USN」的 Idle）：500 → 1000 → 1000（封顶）。
+        assert_eq!(fast_refresh_backoff_step(&mut b, UsnPollOutcome::Empty), 1_000);
+        assert_eq!(fast_refresh_backoff_step(&mut b, UsnPollOutcome::Idle), 1_000);
+        // USN 不可信（None，回退全盘巡）：保持当前挡位，不许拿它退避。
+        assert_eq!(fast_refresh_backoff_step(&mut b, UsnPollOutcome::Unavailable), 1_000);
+        // 真有变更：立刻回最快档 200ms（抓突发）。
+        assert_eq!(fast_refresh_backoff_step(&mut b, UsnPollOutcome::Records), 200);
+        // 之后空一轮：200 → 500。
+        assert_eq!(fast_refresh_backoff_step(&mut b, UsnPollOutcome::Empty), 500);
+    }
+
+    /// notify 必须能立刻打断等待：退避只影响「没有事件」时的兜底节奏，
+    /// 不能拖慢有变更时的应用延迟。
+    #[test]
+    fn fast_refresh_wait_notified_returns_immediately() {
+        let flag = std::sync::Arc::new(Mutex::new(false));
+        let cv = std::sync::Arc::new(std::sync::Condvar::new());
+        let f2 = flag.clone();
+        let c2 = cv.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut g = f2.lock().unwrap();
+            *g = true;
+            c2.notify_one();
+        });
+        let t = Instant::now();
+        assert!(
+            wait_dirty_notified_on(flag.as_ref(), cv.as_ref(), Duration::from_millis(1_000)),
+            "notify 必须唤醒等待"
+        );
+        let elapsed = t.elapsed();
+        notifier.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "notify 后必须立刻返回（否则事件延迟被退避拖慢）：{elapsed:?}"
+        );
+        // 没有通知时必须真的等满超时（不是忙等立刻返回）。
+        let t = Instant::now();
+        assert!(
+            !wait_dirty_notified_on(flag.as_ref(), cv.as_ref(), Duration::from_millis(80)),
+            "没有通知时不应返回 true"
+        );
+        assert!(t.elapsed() >= Duration::from_millis(70), "没有通知时必须等满超时");
+    }
+
+    /// stats 必须暴露退避观测字段（追加在末尾，不破坏 JSON 合法性）。
+    #[test]
+    fn stats_exposes_usn_backoff_counters() {
+        let st = stats();
+        let json = st.to_json();
+        serde_json::from_str::<serde_json::Value>(&json)
+            .unwrap_or_else(|e| panic!("stats JSON 必须合法：{e}: {json}"));
+        assert!(json.contains("\"usn_poll_wakes\":"), "JSON 必须暴露 usn_poll_wakes：{json}");
+        assert!(json.contains("\"usn_backoff_ms\":"), "JSON 必须暴露 usn_backoff_ms：{json}");
+        assert!(
+            st.to_lines().contains("\nusn_poll_wakes: "),
+            "逐行输出必须带 usn_poll_wakes"
+        );
     }
 
 }

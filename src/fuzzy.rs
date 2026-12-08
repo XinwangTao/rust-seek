@@ -114,6 +114,16 @@ fn normalize(s: &str) -> std::borrow::Cow<'_, str> {
 /// 提前返回，避免每条都生成小写串/拼音串。
 fn may_start_with(name: &str, first: char) -> bool {
     for c in name.chars() {
+        // ASCII 快路径：ASCII 的 `to_lowercase()` 恰好只产出一个字符且等于
+        // `to_ascii_lowercase()`，省掉每字符一次迭代器构造；ASCII 也不可能是 CJK，
+        // 无需查拼音表。非 ASCII 仍走原口径，语义逐输入不变（等价性测试见下方
+        // `may_start_with_fast_path_is_equivalent`）。
+        if c.is_ascii() {
+            if c.to_ascii_lowercase() == first {
+                return true;
+            }
+            continue;
+        }
         // 大小写折叠（首字符已在 normalize 里小写化，这里覆盖原串的大写）
         if c.to_lowercase().next() == Some(first) {
             return true;
@@ -420,5 +430,174 @@ mod tests {
         // 目录（无扩展名）：字面前缀与拼音首字母分别命中各自档位
         assert_eq!(fuzzy_score("项", "项目", "F:/a/项目"), Some(SCORE_PREFIX));
         assert_eq!(fuzzy_score("xm", "项目", "F:/a/项目"), Some(SCORE_PINYIN_INITIALS));
+    }
+    /// 优化前口径的参考实现（仅测试用）：ASCII 快路径必须与它逐输入一致。
+    fn may_start_with_ref(name: &str, first: char) -> bool {
+        name.chars().any(|c| c.to_lowercase().next() == Some(first)
+            || (is_cjk(c) && pinyin_of(c).is_some_and(|py| py.chars().any(|x| x == first))))
+    }
+
+    #[test]
+    fn may_start_with_fast_path_is_equivalent() {
+        // 输入面：全部 ASCII 单字符 + 大写/全角/表外汉字/CJK 混合名 + 合成集 5000 条
+        let mut names: Vec<String> = (0u8..=127).map(|b| (b as char).to_string()).collect();
+        names.extend(["项目文档.docx", "Ünïcode_MiX.md", "A中\u{20000}", "Ｗｉｄｅ全角_12.TXT", ""].map(String::from));
+        names.extend(synth_corpus(5_000, BENCH_SEED).into_iter().map(|c| c.name));
+        for name in &names {
+            for first in ['z', 'd', 'w', 'x', 's', 'B', '项', '文', '\u{20000}'] {
+                assert_eq!(may_start_with(name, first), may_start_with_ref(name, first), "name={name:?} first={first:?}");
+            }
+        }
+    }
+
+    // ===== M5 GUI 级模糊匹配基准（CI 可跑：无 #[ignore]、不读磁盘、不断言绝对时间）=====
+    // 生产热点：`app.rs::FilePlanMatcher::matches` 在字面量正则没命中时，对每一条候选都要算一次
+    // `fuzzy_score`；GUI 每敲一个字符 = 全索引扫一遍，多数候选不命中，所以「未命中路径」成本直接
+    // 决定手感。入口 `cargo test --release --lib fuzzy -- --nocapture`；基线见 M5-fuzzy-bench.md。
+    const BENCH_SEED: u64 = 0x5EED_0F16;
+    const BENCH_K: usize = 100;
+    struct BenchRng(u64);
+    impl BenchRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize { (self.next_u64() % n as u64) as usize }
+        fn pick<'a>(&mut self, xs: &'a [&'a str]) -> &'a str { xs[self.below(xs.len())] }
+    }
+    struct Cand { name: String, path: String }
+    /// 固定种子合成语料。类别按 i%20 轮转：0-5 长 ASCII、6-9 短 ASCII、10-11 含大写、
+    /// 12-15 CJK、16-17 CJK+路径、18-19 纯数字；约 60% 带多级路径。确定性、不读盘。
+    fn synth_corpus(n: usize, seed: u64) -> Vec<Cand> {
+        use std::fmt::Write as _;
+        const WORD: &[&str] = &["report", "project", "document", "photo", "main", "index", "config", "build"];
+        const CJK: &[&str] = &["项目", "文档", "工作", "报告", "图片", "备份", "设计", "测试"];
+        const EXT: &[&str] = &["rs", "md", "docx", "png", "json", "txt", "pdf"];
+        const DIR: &[&str] = &["projects", "src", "docs", "assets", "backup"];
+        let mut rng = BenchRng(seed | 1);
+        (0..n).map(|i| {
+            let (k, mut name) = (i % 20, String::new());
+            match k {
+                0..=5 => { for _ in 0..(2 + rng.below(3)) { let _ = write!(name, "{}_", rng.pick(WORD)); } let _ = write!(name, "{i}.{}", rng.pick(EXT)); }
+                // 10-11 含大写：覆盖 normalize() 的 to_lowercase 分配路径（Windows 上不罕见）
+                6..=9 => { let _ = write!(name, "{}.{}", rng.pick(WORD), rng.pick(EXT)); }
+                10..=11 => { let w = rng.pick(WORD); let _ = write!(name, "{}{}", &w[..1].to_uppercase(), &w[1..]); }
+                12..=15 => { for _ in 0..(1 + rng.below(3)) { name.push_str(rng.pick(CJK)); } let _ = write!(name, "_{i}.{}", rng.pick(EXT)); }
+                16..=17 => { let _ = write!(name, "{}{}.{}", rng.pick(CJK), rng.pick(CJK), rng.pick(EXT)); }
+                _ => { let _ = write!(name, "{}-{:06}.txt", 2020 + rng.below(6), rng.next_u64() % 1_000_000); }
+            }
+            let mut path = String::new();
+            if k >= 16 || rng.below(10) < 6 {
+                path.push_str("F:/");
+                for _ in 0..(1 + rng.below(3)) { let _ = write!(path, "{}/", rng.pick(DIR)); }
+                path.push_str(&name);
+            }
+            Cand { name, path }
+        }).collect()
+    }
+    /// 多轮取最小值：调度抖动只会让某轮更慢，min 最接近纯计算成本，比例断言也因此跨机器稳定。
+    fn min_ns_per_op(rounds: usize, ops: usize, mut run: impl FnMut()) -> f64 {
+        let mut best = f64::INFINITY;
+        for _ in 0..rounds {
+            let t = std::time::Instant::now();
+            run();
+            best = best.min(t.elapsed().as_nanos() as f64 / ops as f64);
+        }
+        best
+    }
+    /// 整集扫描：GUI 一次按键的真实热点（全部候选各打一次分，命中才收集）。
+    fn bench_scan<'a>(it: impl Iterator<Item = &'a Cand>, pattern: &str, out: &mut Vec<(i32, usize)>) {
+        out.clear();
+        for (i, c) in it.enumerate() {
+            if let Some(s) = fuzzy_score(pattern, &c.name, &c.path) { out.push((s, i)); }
+        }
+    }
+    /// 排序口径：分数降序、同分按索引升序 → 全序唯一，top-K 前缀可逐条比对。
+    fn bench_cmp(a: &(i32, usize), b: &(i32, usize)) -> std::cmp::Ordering {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    }
+    fn bench_hits<'a>(xs: &[&'a Cand], pattern: &str) -> Vec<&'a Cand> {
+        xs.iter().copied().filter(|c| fuzzy_score(pattern, &c.name, &c.path).is_some()).collect()
+    }
+    #[test]
+    fn fuzzy_bench_gui_scale() {
+        use std::hint::black_box;
+        // debug 缩到 1/10：开发者跑 `cargo test` 不被基准拖住；release（CI / 脚本）用全量。
+        let debug = cfg!(debug_assertions);
+        let corpus_n = if debug { 20_000 } else { 200_000 };
+        let cands = synth_corpus(corpus_n, BENCH_SEED);
+        let ascii_all: Vec<&Cand> = cands.iter().enumerate().filter(|(i, _)| *i % 20 <= 5).map(|(_, c)| c).collect();
+        let cjk_all: Vec<&Cand> = cands.iter().enumerate().filter(|(i, _)| (12..16).contains(&(*i % 20))).map(|(_, c)| c).collect();
+        let (ascii, cjk) = (bench_hits(&ascii_all, "doc"), bench_hits(&cjk_all, "wd"));
+        assert!(!ascii.is_empty() && !cjk.is_empty(), "语料必须含 ASCII/CJK 命中样本");
+        println!("[fuzzy-bench] corpus={corpus_n} seed=0x{BENCH_SEED:016x} {}", if debug { "profile=debug(1/10)" } else { "profile=release" });
+        // A. 单条 fuzzy_score（ns/条）：命中 / 未命中（GUI 上未命中占绝大多数）
+        let ops = if debug { 10_000 } else { 100_000 };
+        let one = |s: &[&Cand], p: &str| min_ns_per_op(5, ops, || {
+            for k in 0..ops {
+                let c = s[k % s.len()];
+                black_box(fuzzy_score(black_box(p), black_box(&c.name), black_box(&c.path)));
+            }
+        });
+        let (a_hit, a_miss, c_hit) = (one(&ascii, "doc"), one(&ascii, "zzq"), one(&cjk, "wd"));
+        let c_miss = one(&cjk, "zzq");
+        // C 的前置：同一查询 "xmwd"（中文首字母）分别在 ASCII / CJK 样本上的单条成本
+        let (ascii_xmwd, cjk_xmwd) = (one(&ascii_all, "xmwd"), one(&cjk_all, "xmwd"));
+        // B. 整集扫描（ns/条）：doc 有命中；zzq 零命中 = GUI 最坏情况
+        let mut hits: Vec<(i32, usize)> = Vec::new();
+        let scan = |p: &str, out: &mut Vec<(i32, usize)>, rounds: usize| min_ns_per_op(rounds, corpus_n, || {
+            bench_scan(cands.iter(), p, out);
+            black_box(out.len());
+        });
+        let scan_doc = scan("doc", &mut hits, 5);
+        let mut again = Vec::new();
+        bench_scan(cands.iter(), "doc", &mut again);
+        assert_eq!(again, hits, "同一输入重复扫描必须逐条一致");
+        let scan_zero = scan("zzq", &mut Vec::new(), 3);
+        let scan_xmwd = scan("xmwd", &mut Vec::new(), 3);
+        // D. 已有分数列表取 top-K：全排序 vs select_nth（ns/元素）
+        let mut sorted = hits.clone();
+        sorted.sort_unstable_by(bench_cmp);
+        let expect: Vec<(i32, usize)> = sorted[..BENCH_K].to_vec();
+        let sort_ns = min_ns_per_op(5, hits.len(), || {
+            let mut v = hits.clone();
+            v.sort_unstable_by(bench_cmp);
+            v.truncate(BENCH_K);
+            black_box(&v);
+        });
+        let select_ns = min_ns_per_op(5, hits.len(), || {
+            let mut v = hits.clone();
+            v.select_nth_unstable_by(BENCH_K, bench_cmp);
+            v.truncate(BENCH_K);
+            v.sort_unstable_by(bench_cmp);
+            assert_eq!(v, expect);
+            black_box(&v);
+        });
+        // 端到端 = 整集打分 + 取 K（两项都已单独实测）；6M 按零命中最坏情况推算
+        let e2e_sort = scan_doc * corpus_n as f64 / 1e6 + sort_ns * hits.len() as f64 / 1e6;
+        let e2e_select = scan_doc * corpus_n as f64 / 1e6 + select_ns * hits.len() as f64 / 1e6;
+        let per6m_ms = scan_zero * 6_000_000.0 / 1e6;
+        let ns_rows = [
+            ("单条 ascii 命中(doc)", a_hit), ("单条 ascii 未命中(zzq)", a_miss), ("单条 cjk 命中(wd)", c_hit),
+            ("单条 cjk 未命中(zzq)", c_miss),
+            ("单条 仅ascii(xmwd)", ascii_xmwd), ("单条 仅cjk(xmwd)", cjk_xmwd),
+            ("整集扫描 有命中(doc)", scan_doc), ("整集扫描 零命中(zzq)", scan_zero),
+            ("整集扫描 中文首字母(xmwd)", scan_xmwd),
+            ("top-K 全排序/元素", sort_ns), ("top-K select_nth/元素", select_ns),
+        ];
+        for (k, v) in ns_rows { println!("[fuzzy-bench] {k:<22}{v:>9.2} ns/条"); }
+        for (k, v) in [("端到端 扫描+全排序取K", e2e_sort), ("端到端 扫描+选择取K", e2e_select), ("整集扫描 6M 16线程推算", per6m_ms / 16.0)] {
+            println!("[fuzzy-bench] {k:<22}{v:>9.3} ms/次");
+        }
+        println!("[fuzzy-bench] {:<22}{:>9.2}x (断言≤20)", "比值 cjk/ascii 单条", c_hit / a_hit);
+        println!("[fuzzy-bench] {:<22}{:>9.2}x (断言≤1.2)", "比值 选K/全排序", select_ns / sort_ns);
+        // 只断言相对不变量（绝对时间会 flaky，不断言）
+        assert!(c_hit <= a_hit * 20.0, "CJK 单条命中应 ≤ ASCII×20：{c_hit:.2} vs {a_hit:.2} ns");
+        assert!(select_ns <= sort_ns * 1.2, "取 top-K 时 select_nth 不应慢于全排序×1.2：{select_ns:.2} vs {sort_ns:.2}");
+        assert!(e2e_select <= e2e_sort * 1.2, "端到端取 top-K 不应慢于全排序×1.2：{e2e_select:.3} vs {e2e_sort:.3} ms");
     }
 }
