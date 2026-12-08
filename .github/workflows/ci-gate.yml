@@ -53,6 +53,37 @@ jobs:
       # runner 上没有用户缓存可播种，走冷启动：先全盘建一次索引（实测 ~75 s / 2.7M 条目），
       # 所以把等稳态的上限放到 240 s；整步约 4 min。
       # 本步骤只写 C:\tmp\rust-seek-gate 下的隔离目录，不碰任何用户数据，也不上传任何产物。
+      #
+      # 退出码分流（重要）：GitHub runner 是 headless 的，GUI 起不来 ⇒ 门报 GATE UNMEASURABLE
+      # 并 exit 2。这不是回归，但也**不能算绿**：这里把 2 转成 annotation warning 后放行，
+      # 把 1（真突破红线）保持为红。能力边界写在下面这个 step 的结论里，不假装跑过了。
       - name: Idle overhead + liveness gate
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run-gate.ps1 -SkipBuild -Samples 30 -SettleTimeoutSec 240
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run-gate.ps1 -SkipBuild -Samples 30 -SettleTimeoutSec 240
+          $rc = $LASTEXITCODE
+          if ($rc -eq 0) { Write-Host '::notice title=gate::GATE PASSED'; exit 0 }
+          if ($rc -eq 2) {
+            # 测不了 = 无交互桌面。降级为 warning，并明确标注「本次未验证常驻开销」。
+            Write-Host '::warning title=gate::GATE UNMEASURABLE (headless runner): 本次未验证常驻 CPU/写 I-O 红线，需在有桌面的机器上跑 scripts/run-gate.ps1'
+            exit 0
+          }
+          Write-Host "::error title=gate::GATE FAILED (exit $rc)：常驻开销红线被突破，见上方 CPU_PCT_MACHINE / CPU_CORES / WRITE_MB_S 与 NO_FORWARD_PROGRESS / JOURNAL_UNBOUNDED_GROWTH"
+          exit 1
+
+      # headless 也能跑的最小结构断言：确保「能看见停滞」的可观测字段没被删掉。
+      # 今天「停滞」被误读成「修好」，就是因为这些字段以前一个都看不到。
+      - name: Observability fields present (headless-safe)
+        shell: pwsh
+        run: |
+          $stats = & .\target\release\seek.exe --stats --json 2>&1 | Out-String
+          Write-Host $stats
+          $missing = @()
+          foreach ($k in 'journal_bytes','journal_cap','journal_base','need_full_scan','dirty_dropped_total','pending_dirty') {
+            if ($stats -notmatch [regex]::Escape('"' + $k + '"')) { $missing += $k }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host ("::error title=observability::stats 缺少可观测字段: " + ($missing -join ', '))
+            exit 1
+          }
+          Write-Host '::notice title=observability::stats 可观测字段齐全'
