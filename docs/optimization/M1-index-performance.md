@@ -93,7 +93,7 @@
 | `materialize_overlay` 持锁（20 轮，覆盖层 4,535 条） | **P50 52.8 ms，49.1–112.8 ms**（重载采样 61–265 ms） |
 | 持锁期间发起的尾随查询 | **P50 57.7 / P95 62.7 / P99 117.6 ms**（20/20 轮 > 50 ms） |
 | base compaction（`compactions`）10 分钟增量 | **0**（原写者会话累计 1 次，早于窗口；重启后的新写者也是 0） |
-| delta 自压缩（`delta_compactions`）10 分钟增量 | 1（**不碰** `materialize_overlay`；重写 delta 文件 ~8–9 ms，持锁可忽略） |
+| delta 自压缩（`delta_compactions`）10 分钟增量 | 1（**不碰** `materialize_overlay`：持锁只是把覆盖层拷成 ops（毫秒级 `O(overlay)`），编码/写盘/rename 全在锁外；全程实测 8–9 ms） |
 | 覆盖层增长（`overlay_entries`） | 9,762 → 10,206 / 9 分钟（**+49 条/分钟**，含开发者本机编译 churn；纯空闲时接近 0） |
 | 一次性 mmap→Owned 拷贝（仅读者进程首次 compaction） | 210–487 ms（一次性，生产写者索引本来就是 Owned，无此开销） |
 
