@@ -16237,6 +16237,25 @@ mod tests {
         let mut targeted = t11h_delta_index(&root);
         let _ = delta_take_local();
 
+        // 索引侧 mtime 只到秒级（unix_secs）。若基线快照与下面这批改动落在同一秒内，
+        // `sub` 的 mtime 看起来「没变」，整目录枚举就不会产出它的 set 操作；而定点路径
+        // 按名字 stat 仍会产出 ⇒ 等价性断言偶发不等。等到下一秒再改盘，让两侧看到
+        // 同一份「确实变了」的证据。（2026-12-08 在 GitHub runner 上必现，本机跨秒侥幸通过。）
+        {
+            let now_sec = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            };
+            let base_sec = now_sec();
+            let mut waited = 0u32;
+            while now_sec() <= base_sec && waited < 200 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                waited += 1;
+            }
+        }
+
         std::fs::write(root.join("added.txt"), "aaa").unwrap();
         std::fs::write(root.join("existing.txt"), "1234567890").unwrap();
         std::fs::remove_file(root.join("del.txt")).unwrap();
