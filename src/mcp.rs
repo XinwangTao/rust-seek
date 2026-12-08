@@ -2245,9 +2245,26 @@ mod tests {
     /// 裸盘符必须在 resolve 阶段补齐斜杠，否则整盘查询绕过索引（4s+ vs 80ms）。
     #[test]
     fn bare_drive_root_is_normalised() {
-        let args = serde_json::json!({ "roots": ["F:", "D:\\"] });
-        let roots = resolve_roots(&args).expect("roots 应有效");
-        assert_eq!(roots, vec!["F:/".to_string(), "D:/".to_string()]);
+        // 不能硬编码盘符：`resolve_roots` 会过滤掉不存在的路径（mcp.rs:2143），
+        // 而 CI runner 通常只有 C:/D:，写死 "F:" 会必然失败（2026-12-08 CI 实测）。
+        // 这里取「当前工作目录所在盘」，只断言归一化语义本身。
+        let drive = std::env::current_dir()
+            .ok()
+            .and_then(|d| {
+                // 必须在闭包内把 Component 转成 owned String：Component 借用了 `d`，
+                // 若直接 `and_then(|d| d.components().next())` 会返回借用值（E0515）。
+                match d.components().next()? {
+                    std::path::Component::Prefix(p) => {
+                        Some(p.as_os_str().to_string_lossy().replace('\\', "/"))
+                    }
+                    _ => None,
+                }
+            })
+            .filter(|p| p.len() == 2 && p.ends_with(':'))
+            .expect("当前工作目录应带盘符前缀");
+        let want = format!("{drive}/");
+        let roots = resolve_roots(&serde_json::json!({ "roots": [drive] })).expect("roots 应有效");
+        assert_eq!(roots, vec![want], "裸盘符必须补尾斜杠，否则整盘查询绕过索引退化成全盘遍历");
         assert!(roots_are_drives(&roots));
     }
 
@@ -2470,12 +2487,16 @@ mod tests {
 
     #[test]
     fn cursor_fingerprint_mismatch_is_rejected() {
-        let names: Vec<String> = (0..30).map(|i| format!("fp_{i:03}.txt")).collect();
+        // 结果条数要足够多、预算要足够稳，才能保证「一定被截断并给出 cursor」：
+        // 原来 30 条 + 900B 依赖路径长度（CI 的临时目录比本机短），
+        // 在短路径下可能一页放完 ⇒ 没有 next_cursor ⇒ expect 失败（2026-12-08 CI 实测）。
+        // 200 条 × 每条约 60B ≈ 12KB 远超 2000B，且 2000B 又远高于 E_OUTPUT_TOO_SMALL 的头部下限。
+        let names: Vec<String> = (0..200).map(|i| format!("fp_{i:03}.txt")).collect();
         let root = fixture_dir("fp", &names);
         let p = fwd(&root);
         let first = call_tool_json(
             "search_files",
-            json!({ "pattern": "fp_", "roots": [p.clone()], "max_output_chars": 900 }),
+            json!({ "pattern": "fp_", "roots": [p.clone()], "max_output_chars": 2000 }),
         );
         let doc = result_doc(&first);
         let tok = doc["next_cursor"].as_str().expect("应被预算截断").to_string();
