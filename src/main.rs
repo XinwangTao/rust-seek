@@ -1,7 +1,7 @@
 //! Rust Seek GUI 入口（Windows 子系统：双击不弹黑框，托盘常驻）。
 //! MCP server 走 --mcp；命令行搜索请用同一程序目录下的 seek.exe。
 
-use rust_seek::{app, cli, icon, index, integration, mcp, qos, updater};
+use rust_seek::{app, cli, icon, index, integration, mcp, qos, telemetry, updater};
 
 /// 写者侧状态旁路的输出目录（M2 · T2.2）。
 ///
@@ -36,8 +36,18 @@ fn write_state_file(dir: &std::path::Path, name: &str, body: &str) -> std::io::R
 ///
 /// CLI 是只读进程，读不到写者的计数器；这份旁路就是给验收脚本/排障读的。
 /// 任何失败都静默跳过：状态旁路绝不能反过来把维护拖死。
+///
+/// **落盘节流（稳态 ≤ 1 次/60 s）**：调用方 `qos-sampler` 线程每秒调一次，但这两个
+/// 文件只是诊断旁路——内存里的档位/统计每轮都在更新，读侧（`qos::level()` /
+/// `index::stats()`）走的也是内存，不需要 1 Hz 的文件新鲜度。现场实测（2026-12-01）
+/// 这种 1 Hz 重写把 journal 写放大叠加到 374 MB/s，因此这里用
+/// `telemetry::state_persist_due` 门控：没到间隔就**只更新内存、不落盘**。
 fn publish_state_snapshot() {
     let Some(dir) = state_dir() else { return };
+    // 距上次落盘不足 60 s：内存已是最新，跳过 qos.json / stats.json 的写入。
+    if !telemetry::state_persist_due(telemetry::monotonic_ms()) {
+        return;
+    }
     let _ = write_state_file(&dir, "qos.json", &qos::snapshot_json());
     let _ = write_state_file(&dir, "stats.json", &index::stats().to_json());
 }
@@ -217,4 +227,57 @@ fn main() -> eframe::Result {
         cc.egui_ctx.set_fonts(fonts);
         Ok(Box::new(app::App::new(start_hidden)))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 端到端节流验收（真写文件，但不是睡眠一分钟）：
+    /// 首次调用必须落盘，随后 59 次 1 Hz 级别的重复调用**只更新内存、不得重写文件**。
+    /// 状态目录用 `RUST_SEEK_STATE_DIR` 指到隔离目录，不碰 `%LOCALAPPDATA%` 真实数据。
+    #[test]
+    fn publish_state_snapshot_is_throttled_to_once_per_minute() {
+        let dir = std::path::PathBuf::from(r"C:\tmp\rust-seek-w3\state-persist");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("RUST_SEEK_STATE_DIR", &dir);
+
+        publish_state_snapshot();
+        let qos_path = dir.join("qos.json");
+        let stats_path = dir.join("stats.json");
+        assert!(qos_path.is_file(), "首次调用必须落盘 qos.json");
+        assert!(stats_path.is_file(), "首次调用必须落盘 stats.json");
+        let first_qos = std::fs::read(&qos_path).expect("读 qos.json");
+        let first_stats = std::fs::read(&stats_path).expect("读 stats.json");
+        let qos_mtime = std::fs::metadata(&qos_path).unwrap().modified().unwrap();
+        let stats_mtime = std::fs::metadata(&stats_path).unwrap().modified().unwrap();
+
+        // 模拟 qos-sampler 线程：连来 59 次，60 s 窗口内必须全部被节流掉。
+        for _ in 0..59 {
+            publish_state_snapshot();
+        }
+        assert_eq!(
+            std::fs::read(&qos_path).unwrap(),
+            first_qos,
+            "60 s 窗口内重复调用不得重写 qos.json"
+        );
+        assert_eq!(
+            std::fs::read(&stats_path).unwrap(),
+            first_stats,
+            "60 s 窗口内重复调用不得重写 stats.json"
+        );
+        assert_eq!(
+            std::fs::metadata(&qos_path).unwrap().modified().unwrap(),
+            qos_mtime,
+            "qos.json mtime 不得被重复调用刷新"
+        );
+        assert_eq!(
+            std::fs::metadata(&stats_path).unwrap().modified().unwrap(),
+            stats_mtime,
+            "stats.json mtime 不得被重复调用刷新"
+        );
+        // 读侧（验收脚本/GUI 的 tooltip 之外）走内存，仍然是「最新值」
+        let _ = index::stats();
+        let _ = qos::level();
+    }
 }

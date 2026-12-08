@@ -237,6 +237,88 @@ pub fn notification_state() -> Option<i32> {
     win::notification_state()
 }
 
+/// 本进程**累计**写盘字节数（Windows `GetProcessIoCounters().WriteTransferCount`）。
+///
+/// 给「自身写放大」自省用（M2 红线：自身 I/O 压力要进 EWMA，而不是只看整机）。
+/// 注意返回的是累计值，调用方必须按时间做差分；非 Windows 或调用失败返回 None，
+/// 调用方应保持原档（不因为「测不到」而误降档）。
+pub fn process_write_bytes() -> Option<u64> {
+    win::process_write_bytes()
+}
+
+// ---------- 元数据旁路落盘节流 ----------
+//
+// 现场证据（2026-12-01）：`%LOCALAPPDATA%\rust-seek\` 下 qos.json / stats.json 被
+// GUI 的采样线程以 1 Hz 重写，一天里叠加成 journal 写放大。这两个文件只是给
+// 验收脚本/排障读的**旁路**，稳态下没有 1 Hz 的新信息价值：读侧本来就应走内存
+// （`qos::level()` / `index::stats()`），不依赖文件新鲜度。
+//
+// 本模块只提供**判定**、不碰文件：真正的写入点是 GUI 的
+// `main.rs::publish_state_snapshot()`；把 `state_persist_due(now_ms)` 挂在写入之前，
+// 就能把这三个文件降到一个间隔最多一次。时钟由调用方注入，便于单测。
+
+/// 元数据旁路的落盘最小间隔：60 s（红线：稳态 ≤ 1 次/60 s）。
+pub const STATE_PERSIST_MIN_INTERVAL_MS: u64 = 60_000;
+
+/// 可注入时钟的落盘节流器（纯逻辑：不持文件句柄、不做 I/O，不自己取时钟）。
+#[derive(Debug)]
+pub struct PersistThrottle {
+    min_interval_ms: u64,
+    last_persist_ms: Option<u64>,
+}
+
+impl PersistThrottle {
+    /// `min_interval_ms = 0` 表示每次都放行。
+    pub const fn new(min_interval_ms: u64) -> Self {
+        Self {
+            min_interval_ms,
+            last_persist_ms: None,
+        }
+    }
+
+    /// 现在该不该落盘？放行时**记录本次时刻**（调用方随即写盘）。
+    ///
+    /// 时间轴回退（`now < last`）也放行一次：宁可多写一次，也不要因为时钟异常
+    /// 把状态文件永久锁死在「再也不落盘」。
+    pub fn due(&mut self, now_ms: u64) -> bool {
+        let due = match self.last_persist_ms {
+            None => true,
+            Some(last) if now_ms < last => true,
+            Some(last) => now_ms - last >= self.min_interval_ms,
+        };
+        if due {
+            self.last_persist_ms = Some(now_ms);
+        }
+        due
+    }
+
+    /// 上次放行的时刻（从未放行过为 None）。
+    pub fn last_persist_ms(&self) -> Option<u64> {
+        self.last_persist_ms
+    }
+
+    /// 复位：下一次调用必放行（落盘失败后调用方可立刻重试）。
+    pub fn reset(&mut self) {
+        self.last_persist_ms = None;
+    }
+}
+
+/// 全局落盘节流器（本进程一份；GUI 采样线程 1 Hz 调用 `state_persist_due`）。
+static STATE_PERSIST: Mutex<PersistThrottle> =
+    Mutex::new(PersistThrottle::new(STATE_PERSIST_MIN_INTERVAL_MS));
+
+/// 元数据旁路（qos.json / stats.json）现在是否该落盘。
+///
+/// `now_ms` 由调用方给（任意单调毫秒，例如 `sample().sampled_mono_ms`）——本模块
+/// 不自己取时钟，单测才能注入。「只更新内存、不落盘」由调用方在返回 false 时完成，
+/// 本函数本身零副作用（除记录放行时刻）。
+pub fn state_persist_due(now_ms: u64) -> bool {
+    STATE_PERSIST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .due(now_ms)
+}
+
 /// 更新进程内 CPU 基准并返回本次利用率。锁中毒不 panic：取回内部值继续用
 /// （遥测不该因为别的线程 panic 一次就永久失效）。
 fn update_cpu(cur: CpuTimes) -> f32 {
@@ -250,7 +332,10 @@ fn update_cpu(cur: CpuTimes) -> f32 {
 }
 
 /// 进程内单调毫秒（`Instant` 保证不回绕；以首次调用为 0 点）。
-fn monotonic_ms() -> u64 {
+///
+/// 公开它是为了给「元数据旁路落盘节流」这类**只关心间隔**的调用方一个统一时间轴
+/// （`state_persist_due(monotonic_ms())`），避免各处自建基准导致节流判断不一致。
+pub fn monotonic_ms() -> u64 {
     static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -265,7 +350,9 @@ mod win {
     use windows_sys::Win32::System::SystemInformation::{
         GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
-    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, GetSystemTimes, IO_COUNTERS,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows_sys::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY,
@@ -366,6 +453,19 @@ mod win {
         }
     }
 
+    /// 进程自身累计写字节数（`GetProcessIoCounters`）；失败返回 None。
+    pub(super) fn process_write_bytes() -> Option<u64> {
+        // SAFETY: IO_COUNTERS 是 POD；出参是本地栈结构，GetCurrentProcess() 返回的
+        // 伪句柄恒有效且无需关闭。
+        let mut counters: IO_COUNTERS = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) };
+        if ok == 0 {
+            None
+        } else {
+            Some(counters.WriteTransferCount)
+        }
+    }
+
     /// 是否处于全屏 D3D / 演示模式 / 系统忙。API 失败一律 false（不误降档）。
     pub(super) fn fullscreen() -> bool {
         let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
@@ -404,6 +504,9 @@ mod win {
         false
     }
     pub(super) fn notification_state() -> Option<i32> {
+        None
+    }
+    pub(super) fn process_write_bytes() -> Option<u64> {
         None
     }
 }
@@ -684,5 +787,80 @@ mod tests {
         let per_call = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
         println!("sample cost: {per_call:.2} us/call over {N} calls");
         assert!(per_call < 1000.0, "单次采样过贵: {per_call:.2} us");
+    }
+
+    // --- 元数据旁路落盘节流（稳态 ≤ 1 次/60 s） ---
+
+    /// 头号验收：1 Hz 的调用方在 5 分钟里只能真的写 5 次（t=0/60/120/180/240 s）。
+    /// 用注入时钟，不睡觉、不碰磁盘。
+    #[test]
+    fn persist_gate_keeps_1hz_caller_to_one_write_per_minute() {
+        let mut gate = PersistThrottle::new(STATE_PERSIST_MIN_INTERVAL_MS);
+        let mut written: Vec<u64> = Vec::new();
+        for sec in 0..300u64 {
+            let now_ms = sec * 1_000;
+            // 模拟 main.rs::publish_state_snapshot()：只有放行时才真的落盘。
+            if gate.due(now_ms) {
+                written.push(now_ms);
+            }
+        }
+        assert_eq!(
+            written,
+            vec![0, 60_000, 120_000, 180_000, 240_000],
+            "1 Hz 调用方必须被压到每分钟最多 1 次落盘"
+        );
+    }
+
+    /// 60 s 窗口内重复调用落盘判定只放行一次；满 60 s 才放行第二次。
+    #[test]
+    fn persist_throttle_allows_once_per_60s() {
+        let mut gate = PersistThrottle::new(STATE_PERSIST_MIN_INTERVAL_MS);
+        let mut writes = 0u32;
+        for t_ms in (0..60_000).step_by(1_000) {
+            if gate.due(t_ms) {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 1, "60 s 内每秒调用一次也只能落盘一次");
+        // 恰好满 60 s：放行第二次
+        assert!(gate.due(60_000));
+        // 之后 59.999 s 内全部拒绝
+        assert!(!gate.due(119_999));
+        assert!(gate.due(120_000));
+        assert_eq!(gate.last_persist_ms(), Some(120_000));
+    }
+
+    /// 时钟回退/复位：宁可多写一次，也不能把状态文件永久锁死在「再也不落盘」。
+    #[test]
+    fn persist_throttle_survives_clock_rollback_and_reset() {
+        let mut gate = PersistThrottle::new(60_000);
+        assert!(gate.due(1_000_000));
+        assert!(!gate.due(1_030_000));
+        // 时间轴回退（异常时钟/不同基准）→ 放行一次
+        assert!(gate.due(5));
+        // 落盘失败后复位 → 下一次必放行
+        gate.reset();
+        assert_eq!(gate.last_persist_ms(), None);
+        assert!(gate.due(5));
+    }
+
+    /// 间距为 0 的节流器等价于「不节流」（调用方显式关掉时不能反而不写）。
+    #[test]
+    fn persist_throttle_zero_interval_always_allows() {
+        let mut gate = PersistThrottle::new(0);
+        for t in [0u64, 0, 1, 1] {
+            assert!(gate.due(t));
+        }
+    }
+
+    /// 自身写 I/O 计数器冒烟：Windows 上必须拿得到一个单调不减的累计值。
+    #[test]
+    fn process_write_bytes_is_monotonic_when_available() {
+        let Some(a) = process_write_bytes() else {
+            println!("process_write_bytes: 不可用（非 Windows 或 API 失败），按设计返回 None");
+            return;
+        };
+        let b = process_write_bytes().unwrap_or(a);
+        assert!(b >= a, "累计写字节数不得倒退: {a} -> {b}");
     }
 }

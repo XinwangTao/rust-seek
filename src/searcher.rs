@@ -297,7 +297,11 @@ fn decode(bytes: &[u8]) -> String {
 
 fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
     let mut matches = Vec::new();
-    let mut prev: Option<Arc<String>> = None;
+    // 上一行的**原文**（借自 content，不分配）。只有它真要当 `context_before` 时才
+    // 截断成 String —— 原先每行进循环就 `Arc::new(truncate(line))`，一个 20 万行、
+    // 零命中的文件会白做 40 万次「String + Arc」分配（实测内容搜索 P50 106 ms 的
+    // 大部分开销在这里）。渲染输出逐字节不变：truncate 是纯函数，延迟调用等价。
+    let mut prev: Option<&str> = None;
     let mut lines_iter = content.lines().enumerate().peekable();
 
     while let Some((i, line)) = lines_iter.next() {
@@ -306,8 +310,7 @@ fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
             break;
         }
         if pattern.find(line).is_none() {
-            // Reuse allocation via Rc — context_before of next match shares this
-            prev = Some(Arc::new(truncate(line)));
+            prev = Some(line);
             continue;
         }
         // 长行（压缩后的 js/css、单行 JSON、大日志）照样要匹配：以前整行丢弃，
@@ -328,8 +331,9 @@ fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
                 ranges.push((start, display.len()));
             }
         }
-        let context_before = prev.clone();
-        let context_after = lines_iter.peek()
+        let context_before = prev.map(|l| Arc::new(truncate(l)));
+        let context_after = lines_iter
+            .peek()
             .map(|(_, next)| Arc::new(truncate(next)));
         matches.push(Match {
             line_num: i + 1,
@@ -338,7 +342,7 @@ fn collect_matches(content: &str, pattern: &Regex) -> Vec<Match> {
             context_before,
             context_after,
         });
-        prev = Some(Arc::new(truncate(line)));
+        prev = Some(line);
     }
     matches
 }
@@ -1227,6 +1231,105 @@ mod tests {
         let ms = collect_matches(&content, &re);
         assert!(ms.len() <= MAX_MATCHES_PER_FILE, "单文件匹配条数没有上限");
         assert_eq!(ms.len(), MAX_MATCHES_PER_FILE);
+    }
+
+    /// 优化前逐字保留的参考实现（每行无条件 `Arc::new(truncate(line))`）。
+    /// 只用于证明优化后的惰性截断输出**完全一致**——任何字段不同都说明语义被改了。
+    fn collect_matches_legacy_reference(content: &str, pattern: &Regex) -> Vec<Match> {
+        let mut matches = Vec::new();
+        let mut prev: Option<Arc<String>> = None;
+        let mut lines_iter = content.lines().enumerate().peekable();
+        while let Some((i, line)) = lines_iter.next() {
+            if matches.len() >= MAX_MATCHES_PER_FILE {
+                break;
+            }
+            if pattern.find(line).is_none() {
+                prev = Some(Arc::new(truncate(line)));
+                continue;
+            }
+            let display = truncate(line);
+            let mut ranges: Vec<(usize, usize)> = pattern
+                .find_iter(&display)
+                .take(100)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            if ranges.is_empty() {
+                if let Some(m) = pattern.find(line) {
+                    let start = clamp_char_boundary(&display, m.start());
+                    ranges.push((start, display.len()));
+                }
+            }
+            let context_before = prev.clone();
+            let context_after = lines_iter.peek().map(|(_, next)| Arc::new(truncate(next)));
+            matches.push(Match {
+                line_num: i + 1,
+                line: display,
+                ranges,
+                context_before,
+                context_after,
+            });
+            prev = Some(Arc::new(truncate(line)));
+        }
+        matches
+    }
+
+    fn assert_matches_equivalent(content: &str, pat: &str) {
+        let re = Regex::new(pat).unwrap();
+        let got = collect_matches(content, &re);
+        let want = collect_matches_legacy_reference(content, &re);
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "命中条数不一致（pattern={pat:?}, content_len={}）",
+            content.len()
+        );
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.line_num, w.line_num, "line_num 不一致");
+            assert_eq!(g.line, w.line, "line 展示文本不一致");
+            assert_eq!(g.ranges, w.ranges, "ranges 不一致（pattern={pat:?}）");
+            assert_eq!(
+                g.context_before.as_deref().map(String::as_str),
+                w.context_before.as_deref().map(String::as_str),
+                "context_before 不一致（line_num={}）",
+                g.line_num
+            );
+            assert_eq!(
+                g.context_after.as_deref().map(String::as_str),
+                w.context_after.as_deref().map(String::as_str),
+                "context_after 不一致（line_num={}）",
+                g.line_num
+            );
+        }
+    }
+
+    /// 惰性截断（优化）必须与逐行分配（旧实现）**逐字段等价**。
+    #[test]
+    fn lazy_context_materialization_is_equivalent_to_eager() {
+        let long = "x".repeat(MAX_LINE_LEN + 100);
+        let long_cjk = "中".repeat(MAX_LINE_LEN + 50);
+        let cases: Vec<(String, &str)> = vec![
+            (String::new(), "hit"),
+            ("no match here\nat all\n".to_string(), "hit"),
+            ("hit first line\nthen\n".to_string(), "hit"),
+            ("a\nhit\nhit\nhit\nz\n".to_string(), "hit"),
+            (format!("{long}\nhit after long\n"), "hit"),
+            (format!("head\n{long_cjk}\nhit\n"), "hit"),
+            (format!("hit\n{long}\n"), "hit"),
+            ("line\r\nhit here\r\nnext\r\n".to_string(), "hit"),
+            ("one two\nthree hit\nfour\nfive hit six\n".to_string(), "hit"),
+            // 命中只落在被截断的部分：ranges 走 clamp 分支
+            (format!("a\n{}hit\n", "z".repeat(MAX_LINE_LEN + 10)), "hit"),
+            // 大写/大小写不敏感
+            ("Cargo\nHIT\nhit\n".to_string(), "(?i)hit"),
+            // 锚定与空匹配
+            ("alpha\nbeta\n".to_string(), "^a"),
+            ("alpha\nbeta\n".to_string(), "a*"),
+            // 多命中行（ranges 取前 100）
+            (format!("{}\n", "term ".repeat(200)), "term"),
+        ];
+        for (content, pat) in cases {
+            assert_matches_equivalent(&content, pat);
+        }
     }
 }
 #[cfg(test)]

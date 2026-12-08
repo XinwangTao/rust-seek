@@ -1,0 +1,58 @@
+# 常驻开销回归门（idle CPU / 写 I/O）。判据与本地跑法见 scripts/run-gate.ps1 头部注释。
+#
+# 为什么要有这道门：rust-seek 常驻时曾持续吃 ~10% 整机 CPU + 数百 MB/s 缓存 I/O（journal 写放大），
+# 而 docs/optimization/M4-idle-cpu-finding.md 与 M2-adaptive-qos.md 早已写死红线
+# 「高负载/隐藏态自身 CPU ≤ 2%」——但没有一条能自动跑的断言，所以没人发现。这里把它变成 CI 红。
+#
+# 闸门退出码：0 = 通过；1 = 红线被突破（真回归，必须拦）；2 = 测不了（缺 exe / GUI 起不来 /
+# 计数器缺失 / 索引在超时内没收敛）。测不了也判红——测不了的门不算绿门。
+name: ci-gate
+
+on:
+  push:
+    # 默认分支是 master；推 master 交给既有 release/CI，这里只拦功能分支
+    branches-ignore:
+      - master
+  pull_request:
+
+# 同一 ref 只保留最新一次：推两个 commit 时别让旧的那次继续烧 runner
+concurrency:
+  group: ci-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  idle-overhead-gate:
+    name: idle-overhead gate (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (release, locked)
+        shell: pwsh
+        run: cargo test --release --locked
+
+      - name: Build (release, locked)
+        shell: pwsh
+        run: cargo build --release --locked
+
+      # 三条静默红线（CPU_PCT_MACHINE <= 2%、CPU_CORES <= 0.10、WRITE_MB_S <= 0.5）+ 前进性 liveness：
+      # 卡死/停滞态的 CPU 和写 I/O 同样很低，只卡静默红线会被骗成 PASS——所以还要证明 90 s 内
+      # journal/delta/publish-stamp 有变化或 refresh_rounds/drain_rounds 在涨（否则 NO_FORWARD_PROGRESS），
+      # 且 journal 净增长超 256KB 不回落即判 JOURNAL_UNBOUNDED_GROWTH。
+      # runner 上没有用户缓存可播种，走冷启动：先全盘建一次索引（实测 ~75 s / 2.7M 条目），
+      # 所以把等稳态的上限放到 240 s；整步约 4 min。
+      # 本步骤只写 C:\tmp\rust-seek-gate 下的隔离目录，不碰任何用户数据，也不上传任何产物。
+      - name: Idle overhead + liveness gate
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run-gate.ps1 -SkipBuild -Samples 30 -SettleTimeoutSec 240

@@ -55,6 +55,31 @@ const FREEZE_ESCAPE_MS: u64 = FREEZE_ESCAPE_SECS * 1_000;
 pub const FREEZE_HOLDOFF_SECS: u64 = 5 * 60;
 const FREEZE_HOLDOFF_MS: u64 = FREEZE_HOLDOFF_SECS * 1_000;
 
+/// 进入 Freeze 后的**最低驻留**：这段时间内不允许退出 Freeze。
+///
+/// 动机（2026-12-08 实测 qos.json）：本机 `SHQueryUserNotificationState` 恒返回
+/// QUNS_BUSY(2)，于是 `fullscreen` 恒 true，`effective_level` 的逃生阀退化成
+/// 「CPU > 50 就 Freeze、否则 Eco」。CPU 在 34~60 之间漂移时，进出口都只有 5 s
+/// 判定窗口：进 Freeze 立即、退 Freeze 只需候选 5 s，于是约每 6 秒 eco↔freeze 翻一次。
+/// 驻留下限把「进 → 出」的最短周期抬到 10 s；入口侧再由
+/// `FREEZE_VALVE_CONFIRM_SECS` 要求持续满足（见 step()），两侧合力止住抖动。
+pub const FREEZE_MIN_DWELL_SECS: u64 = 10;
+const FREEZE_MIN_DWELL_MS: u64 = FREEZE_MIN_DWELL_SECS * 1_000;
+
+/// QUNS_BUSY 逃生阀的「CPU > 50 → Freeze」子条件需**持续**这么久才真正切 Freeze。
+///
+/// 仅作用于 `quns_state == Some(2)` 的误判路径：真全屏(3)/演示(4)、CPU≥90、
+/// 以及 idle<30（用户确实在动）仍是立即退让，不受此门槛影响。
+pub const FREEZE_VALVE_CONFIRM_SECS: u64 = 5;
+const FREEZE_VALVE_CONFIRM_MS: u64 = FREEZE_VALVE_CONFIRM_SECS * 1_000;
+
+/// 自身写 I/O 的 EWMA 平滑系数（0.3 ≈ 3 个采样点收敛，单次突发不致降档）。
+pub const SELF_IO_EWMA_ALPHA: f64 = 0.3;
+/// 自身写 I/O 过载阈值：2 MB/s（M2 红线：自身 I/O 压力要进 EWMA 并参与降档）。
+pub const SELF_IO_OVERLOAD_BPS: f64 = 2.0 * 1024.0 * 1024.0;
+/// 过载要**持续**这么久才降档（防一次突发抖动）。
+pub const SELF_IO_SUSTAIN_MS: u64 = 3_000;
+
 /// QUNS_BUSY 的原始值（SHQueryUserNotificationState，见 telemetry）。
 pub const QUNS_BUSY: i32 = 2;
 /// QUNS_BUSY 引起的 fullscreen 还要「距上次输入 < 30 s」才判 Freeze。
@@ -113,7 +138,7 @@ pub struct SwitchRecord {
     /// 切换后档位
     pub to: Level,
     /// 原因（稳定短串：freeze_enter / freeze_exit / conservative_immediate /
-    /// eager_upgrade_5s / freeze_escape_30min / force）
+    /// eager_upgrade_5s / freeze_escape_30min / self_io_overload / force）
     pub reason: &'static str,
     /// 触发这次切换的采样快照
     pub sample: SystemSample,
@@ -196,6 +221,11 @@ struct Machine {
     freeze_since_ms: Option<u64>,
     /// 本时刻之前禁止进入 Freeze（30 分钟护栏 Escape 后的冷却）
     freeze_holdoff_until_ms: u64,
+    /// 本轮「自身写 I/O 过载」判定（tick() 每轮写入；单测可直接注入，默认 false）。
+    /// 只作为**在既有档位判定之上再降一档**的理由，不改变 effective_level 语义。
+    self_io_overload: bool,
+    /// QUNS_BUSY 逃生阀「CPU>50 判 Freeze」这条子条件连续成立起点（未成立为 None）
+    valve_freeze_since_ms: Option<u64>,
     switches: VecDeque<SwitchRecord>,
     /// 最近一次采样（qos.json 用）
     last: Option<SystemSample>,
@@ -211,6 +241,8 @@ impl Machine {
             candidate_since_ms: 0,
             freeze_since_ms: None,
             freeze_holdoff_until_ms: 0,
+            self_io_overload: false,
+            valve_freeze_since_ms: None,
             switches: VecDeque::new(),
             last: None,
             last_quns: None,
@@ -281,9 +313,41 @@ impl Machine {
         }
 
         let mut target = effective_level(sample, quns_state);
+        // 2.2) QUNS_BUSY 逃生阀的**入口**防护（只限这条误判路径）：
+        //      QUNS_BUSY 不是真全屏（本机恒返回 2），「CPU > 50 就把假全屏判成 Freeze」
+        //      会在 CPU 于 50 上下漂移时每 5~6 s 翻一次档。因此这条子条件要求
+        //      **持续 ≥5 s** 才真正进 Freeze；确认期间先按 Eco 让路。
+        //      边界：真 D3D 全屏(3)/演示模式(4)、CPU≥90、以及 idle<30（用户确实在动）
+        //      全部保持立即，不受此门槛影响。
+        let valve_cpu_freeze = sample.fullscreen
+            && quns_state == Some(QUNS_BUSY)
+            && sample.idle_secs >= QUNS_BUSY_IDLE_SECS
+            && sample.cpu_pct > QUNS_BUSY_CPU_PCT
+            && sample.cpu_pct < telemetry::CPU_FREEZE_PCT;
+        if valve_cpu_freeze {
+            self.valve_freeze_since_ms.get_or_insert(now_ms);
+        } else {
+            self.valve_freeze_since_ms = None;
+        }
+        if target == Level::Freeze && valve_cpu_freeze {
+            let confirmed = self
+                .valve_freeze_since_ms
+                .is_some_and(|since| now_ms.saturating_sub(since) >= FREEZE_VALVE_CONFIRM_MS);
+            if !confirmed {
+                target = Level::Eco;
+            }
+        }
         // 2) 冷却期内不许再进 Freeze（Eco = 「别真停」的保守解）
         if target == Level::Freeze && now_ms < self.freeze_holdoff_until_ms {
             target = Level::Eco;
+        }
+        // 2.5) 自身写 I/O 过载：在既有判定之上再降一档（Turbo/Balanced → Eco）。
+        //      写放大是我们自己的问题，用「降低自己的节奏」治，不用 Freeze 停维护；
+        //      已是 Eco/Freeze 时不再叠加（绝不因此进 Freeze）。
+        let mut io_downgraded = false;
+        if self.self_io_overload && rank(target) < rank(Level::Eco) {
+            target = Level::Eco;
+            io_downgraded = true;
         }
 
         if target == self.level {
@@ -298,6 +362,8 @@ impl Machine {
             // 3) 往更省电/更安静切：立即生效（安全优先）。
             let reason = if target == Level::Freeze {
                 "freeze_enter"
+            } else if io_downgraded {
+                "self_io_overload"
             } else {
                 "conservative_immediate"
             };
@@ -305,10 +371,11 @@ impl Machine {
             return true;
         }
 
-        // 4) 往恢复激进切：条件需连续满足 HYSTERESIS_MS（Freeze 退出同理）。
+        // 4) 往恢复激进切：需连续满足 HYSTERESIS_MS；退出 Freeze 还要满足最低驻留。
         match self.candidate {
             Some(c) if c == target => {
-                if now_ms.saturating_sub(self.candidate_since_ms) >= HYSTERESIS_MS {
+                let sustained = now_ms.saturating_sub(self.candidate_since_ms) >= HYSTERESIS_MS;
+                if sustained && self.freeze_dwell_ok(now_ms) {
                     let reason = if self.level == Level::Freeze {
                         "freeze_exit"
                     } else {
@@ -324,6 +391,18 @@ impl Machine {
             }
         }
         false
+    }
+
+    /// 退出 Freeze 的最低驻留检查（其它档位恒 true，不增加任何延迟）。
+    /// 没有起点（异常/强制档残留）时放行：宁可退出一次，也不要把维护永久冻住。
+    fn freeze_dwell_ok(&self, now_ms: u64) -> bool {
+        if self.level != Level::Freeze {
+            return true;
+        }
+        match self.freeze_since_ms {
+            Some(since) => now_ms.saturating_sub(since) >= FREEZE_MIN_DWELL_MS,
+            None => true,
+        }
     }
 
     /// 最近 limit 条切换（旧 → 新）。
@@ -345,6 +424,102 @@ static LEVEL_RANK: AtomicU8 = AtomicU8::new(1); // Balanced
 static FORCED_RANK: AtomicU8 = AtomicU8::new(FORCE_NONE);
 /// 状态机全局实例。
 static STATE: Mutex<Machine> = Mutex::new(Machine::new());
+/// 自身写 I/O 计量器（全局一份；tick() 每轮更新）。
+static SELF_IO: Mutex<SelfIoMeter> = Mutex::new(SelfIoMeter::new());
+
+// ---------- 自身写 I/O 自省（M2 红线：自身 I/O 压力 EWMA） ----------
+// 既有判定只看整机状态，不看「自己在写多少盘」；而现场写放大恰恰出在自己身上
+//（qos.json/stats.json 1 Hz 重写）。这里补一条独立判据：WriteTransferCount 差分
+// 得到瞬时写速率 → EWMA(α=0.3) → 连续 ≥3 s 超 2 MB/s 判过载 → 在既有档位之上
+// 再降一档（只到 Eco，绝不因此进 Freeze）。effective_level/level/tick 签名不变。
+
+/// 自身写 I/O 计量器：EWMA（字节/秒）+ 持续过载判定（计数器与时钟均可注入）。
+#[derive(Debug, Default)]
+pub struct SelfIoMeter {
+    last_bytes: Option<u64>,
+    last_ms: Option<u64>,
+    ewma_bps: f64,
+    /// EWMA 首次超过阈值的时刻（未超标为 None）
+    over_since_ms: Option<u64>,
+    /// 是否已判定过载（连续超标 ≥ SELF_IO_SUSTAIN_MS）
+    overloaded: bool,
+}
+
+impl SelfIoMeter {
+    pub const fn new() -> Self {
+        Self {
+            last_bytes: None,
+            last_ms: None,
+            ewma_bps: 0.0,
+            over_since_ms: None,
+            overloaded: false,
+        }
+    }
+
+    /// 喂一次累计写字节数 + 单调毫秒，返回此刻是否判过载。
+    /// 第一次调用只建基准（无速率可算）返回 false；dt=0 不更新速率。
+    pub fn observe(&mut self, write_bytes_total: u64, now_ms: u64) -> bool {
+        if let (Some(prev_bytes), Some(prev_ms)) = (self.last_bytes, self.last_ms) {
+            let dt_ms = now_ms.saturating_sub(prev_ms);
+            if dt_ms > 0 {
+                let rate =
+                    (write_bytes_total.saturating_sub(prev_bytes)) as f64 * 1_000.0 / dt_ms as f64;
+                // 首个有效速率直接作为初值，避免从 0 渐近导致「迟迟不达标」
+                self.ewma_bps = if self.ewma_bps <= 0.0 {
+                    rate
+                } else {
+                    SELF_IO_EWMA_ALPHA * rate + (1.0 - SELF_IO_EWMA_ALPHA) * self.ewma_bps
+                };
+            }
+        }
+        self.last_bytes = Some(write_bytes_total);
+        self.last_ms = Some(now_ms);
+        if self.ewma_bps > SELF_IO_OVERLOAD_BPS {
+            match self.over_since_ms {
+                Some(since) => {
+                    self.overloaded = now_ms.saturating_sub(since) >= SELF_IO_SUSTAIN_MS
+                }
+                None => {
+                    self.over_since_ms = Some(now_ms);
+                    self.overloaded = false;
+                }
+            }
+        } else {
+            // 回落到阈值以下立即解除，不残留「曾经超标」
+            self.over_since_ms = None;
+            self.overloaded = false;
+        }
+        self.overloaded
+    }
+
+    /// 当前 EWMA（字节/秒）。
+    pub fn ewma_bps(&self) -> f64 {
+        self.ewma_bps
+    }
+
+    /// 当前是否判定「自身写 I/O 过载」。
+    pub fn overloaded(&self) -> bool {
+        self.overloaded
+    }
+
+    /// 丢掉持续计时（采样源不可用时：无新证据就不保持降档）。
+    pub fn clear_overload(&mut self) {
+        self.over_since_ms = None;
+        self.overloaded = false;
+    }
+}
+
+/// 采样一次自身写 I/O 并推进过载判定；采样源不可用按「不过载」处理（绝不误降档）。
+fn self_io_tick(now_ms: u64) -> bool {
+    let mut meter = SELF_IO.lock().unwrap_or_else(|e| e.into_inner());
+    match telemetry::process_write_bytes() {
+        Some(bytes) => meter.observe(bytes, now_ms),
+        None => {
+            meter.clear_overload();
+            false
+        }
+    }
+}
 
 /// 取全局状态锁；锁中毒（别的线程 panic 过）也取回内部值继续用——QoS 不该因此失效。
 fn state() -> std::sync::MutexGuard<'static, Machine> {
@@ -393,8 +568,12 @@ pub fn tick() -> Level {
     let sample = telemetry::sample();
     let quns_state = telemetry::notification_state();
     let now_unix = now_unix();
+    // 自身写 I/O 自省：只看本进程的 WriteTransferCount（失败按「不过载」处理）。
+    // 用整机采样同一时间轴，保证 EWMA 的 dt 就是真实采样间隔。
+    let self_io_overload = self_io_tick(sample.sampled_mono_ms);
     let level = {
         let mut st = state();
+        st.self_io_overload = self_io_overload;
         if forced == FORCE_NONE {
             st.step(&sample, quns_state, sample.sampled_mono_ms, now_unix);
         } else {
@@ -483,6 +662,11 @@ fn factor_for(level: Level) -> u32 {
 /// fullscreen, quns_state, sampled_unix, switches（最近 SNAPSHOT_SWITCHES 条，旧 → 新）。
 /// sampled_unix == 0 表示本进程还没采样过，其余字段是占位值。
 pub fn snapshot_json() -> String {
+    // 先取自身 I/O 诊断值，再取状态机锁（避免两把锁嵌套）。
+    let (self_io_bps, self_io_overloaded) = {
+        let io = SELF_IO.lock().unwrap_or_else(|e| e.into_inner());
+        (io.ewma_bps(), io.overloaded())
+    };
     let st = state();
     let s = st.last.unwrap_or(NO_SAMPLE);
     let switches: Vec<String> = st
@@ -494,7 +678,8 @@ pub fn snapshot_json() -> String {
         concat!(
             "{{\"level\":\"{}\",\"cpu_pct\":{:.1},\"mem_avail_pct\":{:.1},",
             "\"on_ac_power\":{},\"battery_pct\":{},\"idle_secs\":{},\"fullscreen\":{},",
-            "\"quns_state\":{},\"sampled_unix\":{},\"switches\":[{}]}}"
+            "\"quns_state\":{},\"sampled_unix\":{},\"switches\":[{}],",
+            "\"self_io_bps\":{:.0},\"self_io_overloaded\":{}}}"
         ),
         st.level.as_str(),
         s.cpu_pct,
@@ -512,6 +697,8 @@ pub fn snapshot_json() -> String {
         },
         st.last_unix,
         switches.join(","),
+        self_io_bps,
+        self_io_overloaded,
     )
 }
 
@@ -801,19 +988,94 @@ mod tests {
     }
 
     #[test]
-    fn freeze_exit_needs_5s() {
+    fn freeze_exit_needs_candidate_and_min_dwell() {
         let mut m = Machine::new();
         let (full, quns) = fullscreen_sample(3);
         let quiet = neutral();
         assert!(m.step(&full, quns, 0, 0));
         assert_eq!(m.level, Level::Freeze);
-        // 条件消失后 4.999 s 仍留在 Freeze（用户可能马上又全屏）
+        // 条件消失后 5 s 只够满足候选滞回，但还不够 FREEZE_MIN_DWELL_SECS(10 s)：
+        // 退出 Freeze 要「候选连续 5 s」和「驻留 ≥10 s」同时满足（防 6 秒级抖动）。
         assert!(!m.step(&quiet, None, 1_000, 0));
         assert!(!m.step(&quiet, None, 5_999, 0));
+        assert!(!m.step(&quiet, None, 9_999, 0));
         assert_eq!(m.level, Level::Freeze);
-        assert!(m.step(&quiet, None, 6_000, 0));
+        // 满 10 s 驻留（且候选已持续 5 s）→ 退出
+        assert!(m.step(&quiet, None, 10_000, 0));
         assert_eq!(m.level, Level::Balanced);
         assert_eq!(m.switches.back().unwrap().reason, "freeze_exit");
+    }
+
+    /// 入口防护：QUNS_BUSY(2) 那条「CPU>50→Freeze」子条件必须持续 ≥5 s。
+    /// 60 s 内 CPU 每 6 s 在 50 上下往返 → 切档 ≤1 次；持续 >5 s 才真进 Freeze。
+    #[test]
+    fn quns_busy_valve_freeze_needs_5s_sustain() {
+        let mut m = Machine::new();
+        let mut s = neutral();
+        s.fullscreen = true; // QUNS_BUSY 导致的假全屏
+        s.idle_secs = 120; // 用户早已离开键盘：走「CPU>50」这条误判路径
+        let quns = Some(QUNS_BUSY);
+        // 每 6 s 往返：3 s cpu=53（>50）、3 s cpu=36（<50；持续不足 5 s）
+        for i in 0..60u64 {
+            s.cpu_pct = if i % 6 < 3 { 53.0 } else { 36.0 };
+            m.step(&s, quns, i * 1_000, i * 1_000);
+        }
+        let trace: Vec<_> = m
+            .recent(SWITCH_RING)
+            .iter()
+            .map(|r| (r.mono_ms, r.from.as_str(), r.to.as_str(), r.reason))
+            .collect();
+        assert!(m.switches.len() <= 1, "60 s 内切换 {:?}（应 ≤1 次）", trace);
+        assert_ne!(m.level, Level::Freeze, "持续不足 5 s 不许进 Freeze");
+
+        // 同一路径持续 >5 s：确认后必须真的进 Freeze（门槛不是「永不 Freeze」）
+        for i in 60..67u64 {
+            s.cpu_pct = 53.0;
+            m.step(&s, quns, i * 1_000, i * 1_000);
+        }
+        assert_eq!(m.level, Level::Freeze, "持续超标 ≥5 s 必须进 Freeze");
+        assert_eq!(m.switches.back().unwrap().reason, "freeze_enter");
+    }
+
+    /// 真全屏（QUNS_RUNNING_D3D_FULL_SCREEN=3 / 演示模式=4）必须**首轮立即** Freeze，
+    /// 不受 QUNS_BUSY 入口门槛影响（用户真在打游戏/放 PPT，退让要立刻生效）。
+    #[test]
+    fn real_fullscreen_enters_freeze_immediately() {
+        for quns in [3, 4] {
+            let mut m = Machine::new();
+            let (full, _) = fullscreen_sample(quns);
+            assert!(
+                m.step(&full, Some(quns), 0, 1_700_000_000),
+                "真全屏 quns={quns} 首轮就必须切档"
+            );
+            assert_eq!(m.level, Level::Freeze, "真全屏 quns={quns} 必须立即 Freeze");
+            assert_eq!(m.switches.back().unwrap().reason, "freeze_enter");
+            assert_eq!(m.switches.len(), 1, "真全屏 quns={quns} 只该有 1 次切换");
+        }
+    }
+
+    /// 旧现场症状（入口门槛 + 驻留双重防护下仍须成立）：fullscreen 恒 true（QUNS_BUSY）
+    /// + CPU 在 50 上下反复穿越时，12 s 内切换 <3 次。
+    #[test]
+    fn freeze_does_not_oscillate_when_cpu_crosses_50() {
+        let mut m = Machine::new();
+        let mut s = neutral();
+        s.fullscreen = true; // 本机形态：QUNS_BUSY 导致的假全屏
+        s.idle_secs = 120; // 用户其实早离开键盘（实测 4486 s）
+        let quns = Some(QUNS_BUSY);
+        // 每秒一个采样：cpu 在 50 两侧反复穿越（1 s 尖峰 + 6 s 低谷）
+        let pattern = [53.0, 36.0, 36.0, 36.0, 36.0, 36.0, 36.0, 53.0, 36.0, 36.0, 36.0, 53.0];
+        for (i, cpu) in pattern.iter().enumerate() {
+            s.cpu_pct = *cpu;
+            let now_ms = i as u64 * 1_000;
+            m.step(&s, quns, now_ms, now_ms);
+        }
+        let trace: Vec<_> = m
+            .recent(SWITCH_RING)
+            .iter()
+            .map(|r| (r.mono_ms, r.from.as_str(), r.to.as_str(), r.reason))
+            .collect();
+        assert!(m.switches.len() < 3, "12 s 内切换 {:?}（≥3 次即抖动）", trace);
     }
 
     // --- QUNS_BUSY 逃生阀 ---
@@ -906,12 +1168,12 @@ mod tests {
         let (full, quns) = fullscreen_sample(3);
         let quiet = neutral();
         let mut t = 0u64;
-        // 每个周期：进 Freeze（立即）→ 等 5 s 退出，2 条切换/周期
+        // 每个周期：进 Freeze（立即）→ 等 10 s（候选 5 s + 最短驻留 10 s）退出
         for _ in 0..20 {
             assert!(m.step(&full, quns, t, t));
             t += 1_000;
             assert!(!m.step(&quiet, None, t, t));
-            t += 5_000;
+            t += 9_000; // 到入场 +10 s：满驻留才允许退出
             assert!(m.step(&quiet, None, t, t));
             t += 1_000;
         }
@@ -959,6 +1221,70 @@ mod tests {
         assert_eq!(parse_level("nope"), None);
     }
 
+    // --- 自身写 I/O 自省（M2 红线：自身 I/O 压力 EWMA） ---
+
+    /// 过载判据：EWMA 连续 >3 s 超 2 MB/s 才降档，停写后能自行解除。
+    #[test]
+    fn self_io_meter_needs_3s_sustained_overload() {
+        const MB: u64 = 1024 * 1024;
+        let mut meter = SelfIoMeter::new();
+        // 第一次采样只建基准：不判过载（和 CPU 首次采样同理）
+        assert!(!meter.observe(0, 0));
+        assert!(!meter.observe(3 * MB, 1_000), "刚超标一个采样点不算过载");
+        assert!(meter.ewma_bps() > SELF_IO_OVERLOAD_BPS);
+        assert!(!meter.observe(6 * MB, 3_999), "2.999 s 还不够 3 s");
+        assert!(meter.observe(9 * MB, 4_000), "连续超标满 3 s 必须判过载");
+        assert!(meter.overloaded());
+        // 停写 → EWMA 衰减到阈值以下即自动解除（否则会永久卡在降档）
+        let mut t = 4_000;
+        assert!(
+            (0..20).any(|_| {
+                t += 1_000;
+                !meter.observe(9 * MB, t)
+            }),
+            "停写后必须能自行解除过载（EWMA 衰减）"
+        );
+        // 采样源不可用：清掉计时，按「不过载」处理，绝不误降档
+        meter.observe(9 * MB, t + 500);
+        meter.clear_overload();
+        assert!(!meter.overloaded());
+    }
+
+    /// 过载 → Balanced 必须被压到 Eco 并记 self_io_overload；绝不因此进 Freeze。
+    #[test]
+    fn self_io_overload_downgrades_to_eco_and_records_reason() {
+        let s = neutral();
+        let mut m = Machine::new();
+        m.self_io_overload = true;
+        assert!(m.step(&s, None, 1_000, 1_700_000_000));
+        assert_eq!(m.level, Level::Eco, "自身写 I/O 过载必须把 Balanced 压到 Eco");
+        assert_eq!(m.switches.back().unwrap().reason, "self_io_overload");
+        // Turbo 同样被压到 Eco（写放大时不该继续全速扫盘），仍不进 Freeze
+        let mut turbo = neutral();
+        turbo.idle_secs = 120;
+        turbo.cpu_pct = 5.0;
+        assert_eq!(effective_level(&turbo, None), Level::Turbo);
+        let mut m = Machine::new();
+        m.level = Level::Turbo;
+        m.self_io_overload = true;
+        assert!(m.step(&turbo, None, 1_000, 0));
+        assert_eq!(m.level, Level::Eco);
+        // 已是 Freeze：过载不改变档位
+        let mut m = Machine::new();
+        m.level = Level::Freeze;
+        m.freeze_since_ms = Some(0);
+        m.self_io_overload = true;
+        assert!(!m.step(&s, None, 1_000, 0));
+        assert_eq!(m.level, Level::Freeze);
+        // 过载解除后按既有滞回（候选 5 s）恢复 Balanced
+        let mut m = Machine::new();
+        m.level = Level::Eco;
+        assert!(!m.step(&s, None, 0, 0));
+        assert!(m.step(&s, None, 5_000, 0));
+        assert_eq!(m.level, Level::Balanced);
+        assert_eq!(m.switches.back().unwrap().reason, "eager_upgrade_5s");
+    }
+
     // --- qos.json 契约 ---
 
     #[test]
@@ -978,6 +1304,8 @@ mod tests {
             "quns_state",
             "sampled_unix",
             "switches",
+            "self_io_bps",
+            "self_io_overloaded",
         ] {
             assert!(v.get(key).is_some(), "缺字段 {key}: {text}");
         }
