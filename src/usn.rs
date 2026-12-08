@@ -465,9 +465,123 @@ pub fn snapshot_before_sweep(drives: &[String]) -> Vec<Commit> {
     out
 }
 
+// ---------- 空闲轮询退避（纯策略；本模块没有轮询线程） ----------
+//
+// 本模块是纯「拉取」API：没有线程、没有 sleep、没有固定间隔轮询（唯一 loop 是
+// read_from() 里读日志的排水循环）。真正决定「多久问一次」的是调用方（索引维护的
+// keeper）。这里给出的 `PollBackoff` 就是把「有记录时快、连续空轮询时退避」这条
+// 规则做成可单测的纯状态机，供调用方接线（接线不在本模块）。
+//
+// 关键：退避只决定「多久再看一次」，**不移动 USN 水位**。跳过任何一轮都等价于把
+// start_usn 留在原地，下一轮仍从同一水位读起——所以水位推进语义不受退避影响。
+
+/// 有记录（或刚有变更）时的轮询间隔。
+pub const POLL_FAST_MS: u64 = 200;
+/// 第一次退避后的间隔。
+pub const POLL_MID_MS: u64 = 500;
+/// 连续空轮询的上限间隔（到顶后不再增长）。
+pub const POLL_SLOW_MS: u64 = 1_000;
+
+/// USN 增量轮询的自适应退避（纯状态机：不持线程、不取时钟、不做 I/O）。
+///
+/// **调用方用法**（index.rs 的维护 keeper，本模块不接线）：
+/// 1. keeper 每轮先按 `next_delay()` 睡眠（第一轮直接跑，间隔 200 ms）；
+/// 2. 调 `dirty_dirs_since_snapshot(drives, &state)` 拿增量；
+/// 3. 结果非空（`Some((dirty, commits))` 且 `!dirty.is_empty()`，即本轮真的有变更）→
+///    调 `on_activity()`（或 `on_result(true)`）：立即回到 200 ms，抓突发变更；
+/// 4. 结果为空 `Some((vec![], _))`（空轮询）→ 调 `on_empty()`（或 `on_result(false)`）：
+///    200 → 500 → 1000 逐级退避；
+/// 5. `None`（无权限/日志重建/被截断，增量不可信）**不要**用它退避：那是「回退全盘巡」
+///    的信号，轮询节奏由调用方另行决定（通常继续按 30 s 维护轮跑）。
+///
+/// 退避只决定「多久再看一次」，**不移动 USN 水位**：跳过任何一轮都等价于把
+/// `start_usn` 留在原地，下一轮仍从同一水位读起。
+///
+/// 由于是确定性状态机，单测不需要注入时钟：相同的结果序列必然得到相同的间隔序列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollBackoff {
+    interval_ms: u64,
+}
+
+impl PollBackoff {
+    /// 从最快档（200 ms）开始。
+    pub const fn new() -> Self {
+        Self {
+            interval_ms: POLL_FAST_MS,
+        }
+    }
+
+    /// 本轮有记录：立即回到最快档（不漏掉突发变更）。
+    pub fn on_activity(&mut self) {
+        self.interval_ms = POLL_FAST_MS;
+    }
+
+    /// 本轮空轮询：退避一档（200 → 500 → 1000，到顶不再增长）。
+    pub fn on_empty(&mut self) {
+        self.interval_ms = match self.interval_ms {
+            ms if ms < POLL_MID_MS => POLL_MID_MS,
+            ms if ms < POLL_SLOW_MS => POLL_SLOW_MS,
+            _ => POLL_SLOW_MS,
+        };
+    }
+
+    /// 按本轮结果更新，返回下一轮间隔（毫秒）。
+    pub fn on_result(&mut self, had_records: bool) -> u64 {
+        if had_records {
+            self.on_activity();
+        } else {
+            self.on_empty();
+        }
+        self.interval_ms
+    }
+
+    /// 本轮之后该等多久（`on_*` 之后的当前间隔）。
+    pub fn next_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.interval_ms)
+    }
+
+    /// 当前间隔（毫秒）。
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_ms
+    }
+}
+
+impl Default for PollBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_backoff_steps_200_500_1000_and_caps() {
+        let b = PollBackoff::new();
+        assert_eq!(b.interval_ms(), POLL_FAST_MS);
+        assert_eq!(b.next_delay(), std::time::Duration::from_millis(200));
+
+        // 连续空轮询：200 → 500 → 1000 → 1000（封顶）
+        let mut b = PollBackoff::default();
+        for expect in [500u64, 1_000, 1_000, 1_000] {
+            assert_eq!(b.on_result(false), expect, "空轮询必须逐级退避并封顶");
+        }
+        assert_eq!(b.next_delay(), std::time::Duration::from_millis(POLL_SLOW_MS));
+    }
+
+    #[test]
+    fn poll_backoff_resets_on_activity() {
+        let mut b = PollBackoff::new();
+        assert_eq!(b.on_result(false), POLL_MID_MS);
+        assert_eq!(b.on_result(false), POLL_SLOW_MS);
+        // 一旦有记录：立即回最快档，不逐步恢复
+        b.on_activity();
+        assert_eq!(b.interval_ms(), POLL_FAST_MS);
+        assert_eq!(b.on_result(true), POLL_FAST_MS);
+        // 复位后再空轮询，仍是从 500 开始（不记忆历史深度）
+        assert_eq!(b.on_result(false), POLL_MID_MS);
+    }
 
     #[test]
     fn resume_rules() {

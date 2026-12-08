@@ -1,0 +1,61 @@
+diff --git a/src/index.rs b/src/index.rs
+index 4d58ccf..7b909cc 100644
+--- a/src/index.rs
++++ b/src/index.rs
+@@ -3967,6 +3967,11 @@ const JOURNAL_MAX_BYTES: u64 = 8 * 1024 * 1024;
+ /// 超过这个体积就做一次「去重压缩」：快速刷新每 ~2s 追加一批，不压缩的话
+ /// 系统一忙日志几分钟就涨到 MB 级，8MB 硬上限很快被顶到、回放失效。
+ const JOURNAL_COMPACT_BYTES: u64 = 1024 * 1024;
++/// 上一次压缩后的日志体积。压缩判据必须是**相对**的：脏目录集合本身可能有数 MB，
++/// 去重后仍远高于绝对阈值，此时「超过 1MB 就压缩」会让每一次 append 都整份重读重写，
++/// 退化成 O(体积) 的写放大（实测 4.4MB × ~33 次/秒 ≈ 290MB/s 缓存 I/O、约 10% CPU）。
++/// 改成「比上次压缩后至少多涨 50%（且不少于 256KB）才再压」，摊还到每次 append 就是 O(新增)。
++static JOURNAL_LAST_COMPACT_LEN: AtomicU64 = AtomicU64::new(0);
+ const JOURNAL_HEADER: &str = "#rust-seek-journal v1";
+ 
+ fn journal_path() -> Option<PathBuf> {
+@@ -4016,9 +4021,19 @@ fn journal_append(cache_unix: u64, dirs: &[String]) {
+     // 体积控制：快速刷新每 ~2s 追加一批，系统一忙日志会以分钟级涨到 MB。
+     // 超过阈值就压缩成「头 + 去重排序后的目录」（journal 只关心「哪些目录变过」，
+     // 重复行没有意义）。压缩后体积由「自上次发布以来变过的目录数」决定，与时间无关。
+-    if std::fs::metadata(&path).map_or(false, |m| m.len() > JOURNAL_COMPACT_BYTES) {
+-        compact_journal_at(&path, cache_unix, dirs);
+-        return;
++    if let Ok(meta) = std::fs::metadata(&path) {
++        let len = meta.len();
++        let base = JOURNAL_LAST_COMPACT_LEN.load(Ordering::Relaxed);
++        // 首次（base=0）按绝对阈值判定；之后只在「涨幅足以摊薄一次全量重写」时才压。
++        let trigger = if base == 0 {
++            JOURNAL_COMPACT_BYTES
++        } else {
++            base + (base / 2).max(256 * 1024)
++        };
++        if len > trigger {
++            compact_journal_at(&path, cache_unix, dirs);
++            return;
++        }
+     }
+     let mut batch = String::with_capacity(dirs.len() * 48);
+     for d in dirs {
+@@ -4054,6 +4069,10 @@ fn compact_journal_at(path: &Path, cache_unix: u64, new_dirs: &[String]) {
+     if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_err() {
+         let _ = std::fs::remove_file(&tmp);
+     }
++    // 压缩后的体积就是下一轮的基线：低于它再压缩不减少任何字节，只会白重写一遍。
++    if let Ok(meta) = std::fs::metadata(path) {
++        JOURNAL_LAST_COMPACT_LEN.store(meta.len(), Ordering::Relaxed);
++    }
+ }
+ 
+ /// 变更日志的产生/消耗/发布重置必须串行：发布线程会删日志并把头部重置成新缓存，
+@@ -4123,6 +4142,10 @@ fn reset_journal_at(path: &Path, base_unix: u64, pending: &[String]) -> bool {
+         let _ = std::fs::remove_file(&tmp);
+         return false;
+     }
++    // 重置会把日志缩回「头部 + pending」，据此刷新压缩基线，否则下一次 append 会误判。
++    if let Ok(meta) = std::fs::metadata(path) {
++        JOURNAL_LAST_COMPACT_LEN.store(meta.len(), Ordering::Relaxed);
++    }
+     true
+ }
+ 

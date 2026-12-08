@@ -18,7 +18,7 @@ use crate::fastwalk::{self, Step};
 use crate::integration;
 use crate::searcher::{path_in_noise_dir, path_is_system_root};
 use regex::Regex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -2072,6 +2072,21 @@ pub struct IndexStats {
     /// T1.1q：当前生效的「默认不搜」排除规则条数（0 = 没有排除；>0 时零命中可能被它影响）。
     /// 之前审计指出「用户在 GUI/CLI/stats 里都看不到排除清单」，这是 stats 侧的只读出口。
     pub excluded_rules: usize,
+    /// T1.1x：`journal-v1.txt` 当前字节数。今天「停滞被误读成修好」的直接原因是看不到
+    /// 这个数与硬上限的关系（实测它卡在 8,391,075B = 上限 + 2,467B）。
+    pub journal_bytes: u64,
+    /// T1.1x：journal 硬上限（与 `journal_bytes` 比，判断是否逼近上限）。
+    pub journal_cap: u64,
+    /// T1.1x：当前压缩基线（上次压缩/重置后的长度）。`journal_bytes - journal_base`
+    /// 就是这一轮涨了多少 —— 写放大是否收敛直接看这个差值。
+    pub journal_base: u64,
+    /// T1.1x：`NEED_FULL_SCAN` 当前值。true = 索引自认不完整（零命中会走兜底遍历），
+    /// 也是「增量路径是否被整段跳过」这个历史死锁环的观测点。
+    pub need_full_scan: bool,
+    /// T1.1x：因排除前缀 / 系统目录 / 噪声目录名被丢弃的脏事件累计数（只观测，不参与判定）。
+    pub dirty_dropped_total: u64,
+    /// T1.1x：脏队列溢流被折叠的新事件累计数（>0 时 NEED_FULL_SCAN 由全盘巡兜底）。
+    pub dirty_overflowed_total: u64,
 }
 
 impl IndexStats {
@@ -2091,7 +2106,9 @@ impl IndexStats {
                 "\"churn_cooling\":{},\"sweeps_deferred\":{},",
                 "\"query_lock_us\":{},\"query_lock_max_us\":{},",
                 "\"ext_index\":\"{}\",\"ext_index_ms\":{},\"ext_index_postings\":{},\"excluded_rules\":{},",
-                "\"utf8_verify\":\"{}\",\"cache_corrupt\":{}}}"
+                "\"utf8_verify\":\"{}\",\"cache_corrupt\":{},",
+                "\"journal_bytes\":{},\"journal_cap\":{},\"journal_base\":{},",
+                "\"need_full_scan\":{},\"dirty_dropped_total\":{},\"dirty_overflowed_total\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2134,13 +2151,19 @@ impl IndexStats {
             self.excluded_rules,
             self.utf8_verify,
             self.cache_corrupt,
+            self.journal_bytes,
+            self.journal_cap,
+            self.journal_base,
+            self.need_full_scan,
+            self.dirty_dropped_total,
+            self.dirty_overflowed_total,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2182,6 +2205,12 @@ impl IndexStats {
             self.excluded_rules,
             self.utf8_verify,
             self.cache_corrupt,
+            self.journal_bytes,
+            self.journal_cap,
+            self.journal_base,
+            self.need_full_scan,
+            self.dirty_dropped_total,
+            self.dirty_overflowed_total,
         )
     }
 }
@@ -2257,6 +2286,12 @@ pub fn stats() -> IndexStats {
         excluded_rules: crate::searcher::excluded_prefix_snapshot(false).len(),
         utf8_verify: verify_mode_str(UTF8_VERIFY_MODE.load(Ordering::Relaxed)),
         cache_corrupt: CACHE_CORRUPT.load(Ordering::Relaxed),
+        journal_bytes: journal_current_len(),
+        journal_cap: JOURNAL_MAX_BYTES,
+        journal_base: journal_base_len(),
+        need_full_scan: NEED_FULL_SCAN.load(Ordering::Relaxed),
+        dirty_dropped_total: DIRTY_DROPPED.load(Ordering::Relaxed),
+        dirty_overflowed_total: DIRTY_OVERFLOWED.load(Ordering::Relaxed),
     }
 }
 
@@ -3278,9 +3313,26 @@ pub fn spawn_refresh_async() -> bool {
     // 等 churn 退下去再补巡；期间零命中由 incomplete 兜底遍历保证不假阴性。
     // 阈值刻意比刷新背压更低：巡盘只为「覆盖完整性」，晚几十秒没有正确性代价，
     // 但它要 20–92 s 机器时间 + 611 MB 写盘，churn 期间一律推迟。
-    if pending_backlog() > SWEEP_DEFER_BACKLOG {
-        STATS_SWEEPS_DEFERRED.fetch_add(1, Ordering::Relaxed);
-        return false;
+    let backlog = pending_backlog();
+    if backlog > SWEEP_DEFER_BACKLOG {
+        let now = now_unix();
+        let since = SWEEP_DEFER_SINCE_UNIX.load(Ordering::Relaxed);
+        if since == 0 {
+            SWEEP_DEFER_SINCE_UNIX.store(now, Ordering::Relaxed);
+        }
+        if sweep_backlog_deferral(backlog, since, now) {
+            STATS_SWEEPS_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        // 超时降级：本轮放行。重置起点，下一轮重新开始退避（避免连续强巡）。
+        SWEEP_DEFER_SINCE_UNIX.store(0, Ordering::Relaxed);
+        if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+            eprintln!(
+                "[debug] 积压退避超时（backlog={backlog}）⇒ 降级放行一次全盘巡，避免 NEED_FULL_SCAN 永久挂起"
+            );
+        }
+    } else {
+        SWEEP_DEFER_SINCE_UNIX.store(0, Ordering::Relaxed);
     }
     let Some(slot) = RefreshSlot::acquire() else { return false };
     // 先占下「这一轮巡盘」的时间戳，让同进程后续调用也立刻被退避挡住
@@ -3445,90 +3497,21 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     }
     // NEED_FULL_SCAN=false 表示「我们相信自己对变更的了解是完整的」——
     // 要么监听在跑，要么刚回放过变更日志。这时只应用脏目录，代价可忽略。
-    if !NEED_FULL_SCAN.load(Ordering::Relaxed) {
-        // T1.1h：连监听给出的具体名字一起取走——热目录靠它走定点 stat。
-        let (dirty, names) = take_dirty_with_names();
-        if dirty.is_empty() {
-            // 没有任何变更事件：索引就是最新的，只更新新鲜度戳（O(1)）
-            index.built_unix = now_unix();
-            // T1.1b：delta 模式下查询年龄看 fresh_unix（base 是冻结的），一起推进
-            if delta_refresh_mode(index) {
-                index.fresh_unix = index.built_unix;
-            }
-            return (true, false);
+    //
+    // T1.1x：**即使 NEED_FULL_SCAN=true，也要先把已入队的脏目录消费掉**。
+    // 旧实现把增量路径整段跳过 ⇒ NEED_FULL_SCAN=true + 积压 > SWEEP_DEFER_BACKLOG 时：
+    // 脏路径不跑（积压永远不降）、全盘巡又被积压退避挡住 ⇒ 两条路互相锁死。
+    // 现场指纹与之一一对应：full_scans=0 / sweeps_deferred=144 / pending_dirty 恒定
+    // 5,249 / publish_count=0 / delta 停在 1h20m 前 / journal 卡在 8,391,075B。
+    // 脏目录是最便宜的推进手段：先让它把积压、delta、journal 推起来；全盘巡只负责
+    // 「恢复信任」（清 NEED_FULL_SCAN），收敛路径不再依赖它。
+    let trusted = !NEED_FULL_SCAN.load(Ordering::Relaxed);
+    if trusted || has_pending_changes() {
+        let (ok, changed) = refresh_dirty_only(index, background);
+        if trusted || ok {
+            return (ok, changed);
         }
-        // 盘根直接增删（`D:/`）：递归枚举盘根 = 一次全盘巡，绝不能在增量路径上跑
-        // ——「往盘根拖一个文件」就会把整盘每个目录重扫一遍，这正是后台磁盘打满
-        // 的一类来源。T1.3 起改为「只对账盘根的直接子项」：列一次盘根（几十条）
-        // + 定点更新条目/子树，毫秒级；展开失败才回退旧行为（置 NEED_FULL_SCAN）。
-        let has_root_key = dirty.iter().any(|d| is_drive_root_key(d));
-        if has_root_key {
-            let mut roots: Vec<String> = Vec::new();
-            let mut rest: Vec<String> = Vec::new();
-            for d in dirty {
-                if is_drive_root_key(&d) {
-                    roots.push(d);
-                } else {
-                    rest.push(d);
-                }
-            }
-            let mut changed = false;
-            for root in &roots {
-                let Some(diff) = expand_drive_root_change(index, root, background) else {
-                    // 盘没就绪 / 权限 / reparse 目录变了：旧行为（放回脏键 + 全盘巡兜底）
-                    for d in roots.iter().chain(rest.iter()) {
-                        note_dirty(d);
-                    }
-                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-                    return (false, false);
-                };
-                if !apply_drive_root_diff(index, &diff, background) {
-                    for d in roots.iter().chain(rest.iter()) {
-                        note_dirty(d);
-                    }
-                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-                    return (false, false);
-                }
-                changed |= diff.is_changed();
-            }
-            if !rest.is_empty() {
-                let rest_set: HashSet<&str> = rest.iter().map(|d| d.as_str()).collect();
-                let rest_names: HashMap<String, HashSet<String>> = names
-                    .iter()
-                    .filter(|(d, _)| rest_set.contains(d.as_str()))
-                    .map(|(d, s)| (d.clone(), s.clone()))
-                    .collect();
-                let hint = RefreshHint { dirs: rest.clone(), names: rest_names, limits: None };
-                if !refresh_in_place(index, Some(hint), background) {
-                    for d in rest {
-                        note_dirty(&d);
-                    }
-                    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-                    return (false, false);
-                }
-                changed = true;
-            }
-            if changed {
-                bump_content_gen();
-            }
-            return (true, changed);
-        }
-        let had_changes = !dirty.is_empty();
-        let hint = RefreshHint { dirs: dirty.clone(), names, limits: None };
-        let ok = refresh_in_place(index, Some(hint), background);
-        if ok && had_changes {
-            bump_content_gen();
-        }
-        if !ok {
-            // 刷新失败不能当成成功：把脏目录放回队列，并强制下一轮全量扫描。
-            // 否则这批变更永久缺失，而 built_unix 还会被推进到当前时间，
-            // 「看起来更新鲜」的假象会让零命中直接返回「没有」。
-            for d in dirty {
-                note_dirty(&d);
-            }
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-        }
-        return (ok, ok && had_changes);
+        // 脏路径失败（枚举系统性失败 / 预算打断）时继续尝试 USN / 全盘巡兜底。
     }
 
     // ---- 全盘巡之前先试 USN 增量 ----
@@ -3615,6 +3598,99 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     (false, false)
 }
 
+/// 只消费内存脏队列的增量刷新（[`refresh_with_mode`] 的「脏目录」分支）。
+///
+/// 从 `refresh_with_mode` 抽出来，是为了让它在 `NEED_FULL_SCAN=true` 时也能跑：
+/// 这是系统里唯一不依赖全盘重扫的推进路径（旧实现只在「完全信任索引」时才走它，
+/// 于是 NEED_FULL_SCAN 一旦置位、积压又超过退避阈值，两条路就互相锁死）。
+///
+/// 返回 `(ok, changed)`；失败时脏目录已被放回队列（下次继续，不会静默丢）。
+fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
+    // T1.1h：连监听给出的具体名字一起取走——热目录靠它走定点 stat。
+    let (dirty, names) = take_dirty_with_names();
+    if dirty.is_empty() {
+        // 没有任何变更事件：索引就是最新的，只更新新鲜度戳（O(1)）
+        index.built_unix = now_unix();
+        // T1.1b：delta 模式下查询年龄看 fresh_unix（base 是冻结的），一起推进
+        if delta_refresh_mode(index) {
+            index.fresh_unix = index.built_unix;
+        }
+        return (true, false);
+    }
+    // 盘根直接增删（`D:/`）：递归枚举盘根 = 一次全盘巡，绝不能在增量路径上跑
+    // ——「往盘根拖一个文件」就会把整盘每个目录重扫一遍，这正是后台磁盘打满
+    // 的一类来源。T1.3 起改为「只对账盘根的直接子项」：列一次盘根（几十条）
+    // + 定点更新条目/子树，毫秒级；展开失败才回退旧行为（置 NEED_FULL_SCAN）。
+    let has_root_key = dirty.iter().any(|d| is_drive_root_key(d));
+    if has_root_key {
+        let mut roots: Vec<String> = Vec::new();
+        let mut rest: Vec<String> = Vec::new();
+        for d in dirty {
+            if is_drive_root_key(&d) {
+                roots.push(d);
+            } else {
+                rest.push(d);
+            }
+        }
+        let mut changed = false;
+        for root in &roots {
+            let Some(diff) = expand_drive_root_change(index, root, background) else {
+                // 盘没就绪 / 权限 / reparse 目录变了：旧行为（放回脏键 + 全盘巡兜底）
+                for d in roots.iter().chain(rest.iter()) {
+                    note_dirty(d);
+                }
+                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                return (false, false);
+            };
+            if !apply_drive_root_diff(index, &diff, background) {
+                for d in roots.iter().chain(rest.iter()) {
+                    note_dirty(d);
+                }
+                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                return (false, false);
+            }
+            changed |= diff.is_changed();
+        }
+        if !rest.is_empty() {
+            let rest_set: HashSet<&str> = rest.iter().map(|d| d.as_str()).collect();
+            let rest_names: HashMap<String, HashSet<String>> = names
+                .iter()
+                .filter(|(d, _)| rest_set.contains(d.as_str()))
+                .map(|(d, s)| (d.clone(), s.clone()))
+                .collect();
+            let hint = RefreshHint { dirs: rest.clone(), names: rest_names, limits: None };
+            if !refresh_in_place(index, Some(hint), background) {
+                for d in rest {
+                    note_dirty(&d);
+                }
+                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                return (false, false);
+            }
+            changed = true;
+        }
+        if changed {
+            bump_content_gen();
+        }
+        return (true, changed);
+    }
+    let had_changes = !dirty.is_empty();
+    let hint = RefreshHint { dirs: dirty.clone(), names, limits: None };
+    let ok = refresh_in_place(index, Some(hint), background);
+    if ok && had_changes {
+        bump_content_gen();
+    }
+    if !ok {
+        // 刷新失败不能当成成功：把脏目录放回队列，并强制下一轮全量扫描。
+        // 否则这批变更永久缺失，而 built_unix 还会被推进到当前时间，
+        // 「看起来更新鲜」的假象会让零命中直接返回「没有」。
+        for d in dirty {
+            note_dirty(&d);
+        }
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+    }
+    (ok, ok && had_changes)
+}
+
 // ---------- 目录变更监听（ReadDirectoryChangesW） ----------
 //
 // 为什么必须事件驱动：本机 31.7 万个目录，单次 stat 约 30µs（NVMe 上也这个量级，
@@ -3660,8 +3736,19 @@ impl Default for DirtyQueues {
     }
 }
 
-/// 待处理脏目录上限：疯狂抖动时别把内存吃穿，超了就让下一次退化成全量扫描。
+/// 待处理脏目录上限：疯狂抖动时别把内存吃穿。**超了不清空、只折叠溢流**（见
+/// [`dirty_queue_overflow`]）——旧实现清空全部积压 + 要求整盘重扫，等于在最忙的时刻
+/// 选最贵的操作，还会因为重扫本身产生 churn 而永远追不上（2026-12-08 实测活锁）。
 const DIRTY_DIRS_MAX: usize = 20_000;
+/// 脏队列溢流次数（诊断 + 单测）：被折叠掉的新事件数。溢流 ≠ 丢正确性，
+/// 由 `NEED_FULL_SCAN` 让全盘巡兜底；但已有积压必须照常消费，收敛路径不能依赖巡盘。
+static DIRTY_OVERFLOWED: AtomicU64 = AtomicU64::new(0);
+/// 因「排除前缀 / 系统目录 / 噪声目录名 / 已记录过」而被丢掉的事件累计数。
+///
+/// 只用于可观测性（stats 的 `dirty_dropped_total`）：>0 说明入口过滤在生效，
+/// 不再参与任何判定。之前 `F:/cache/temp` 的 94,712 行就是这样漏进 journal 的，
+/// 而 stats 里完全看不出来 —— 这次把它变成可观测数字。
+static DIRTY_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// 单个目录的名字列表上限：异常批量（解压 5 万文件）下 2 千次 stat 比一次枚举贵，
 /// 超限就退回整目录枚举。
 const DIRTY_NAMES_PER_DIR_MAX: usize = 2_000;
@@ -3727,6 +3814,32 @@ fn churn_next(prev: Option<(u32, u64, u64)>, now: u64, base: u64, window: u64) -
 const BACKPRESSURE_BACKLOG: usize = 4_000;
 /// 巡盘推迟阈值：只要有可见的 churn 积压就不巡（巡不紧急，但极贵）。
 const SWEEP_DEFER_BACKLOG: usize = 1_000;
+/// 「积压高 ⇒ 推迟全盘巡」的最长容忍时间（秒）。
+///
+/// 推迟只是**优化**（churn 期间巡盘是「越忙越扫」），绝不能变成永久拒绝：
+/// NEED_FULL_SCAN 需要一次巡盘才能清掉，而积压又只能靠增量路径消化 ——
+/// 增量路径一旦被 NEED_FULL_SCAN 挡住就是死锁。超时后降级放行一次巡盘，
+/// 宁可付 158s 的代价，也不能让状态永久停在「不可信 + 积压不清」。
+const SWEEP_DEFER_MAX_SECS: u64 = 180;
+/// 「积压退避」的起始时刻（unix 秒，0 = 当前没在退避）。
+static SWEEP_DEFER_SINCE_UNIX: AtomicU64 = AtomicU64::new(0);
+
+/// 积压退避判定（纯函数，便于单测）：true = 本轮继续推迟全盘巡。
+///
+/// - 积压未超阈值 ⇒ 不推迟（写入 0 由调用方负责）；
+/// - 超阈值且推迟未超时 ⇒ 推迟（保护 I/O）；
+/// - 超阈值但已连续推迟 ≥ [`SWEEP_DEFER_MAX_SECS`] ⇒ **降级放行**，
+///   否则 NEED_FULL_SCAN 可能永久挂着（实测 sweeps_deferred=144、full_scans=0）。
+fn sweep_backlog_deferral(backlog: usize, defer_since_unix: u64, now_unix_s: u64) -> bool {
+    if backlog <= SWEEP_DEFER_BACKLOG {
+        return false;
+    }
+    if defer_since_unix == 0 {
+        return true;
+    }
+    now_unix_s.saturating_sub(defer_since_unix) < SWEEP_DEFER_MAX_SECS
+}
+
 const BACKPRESSURE_TRICKLE: usize = 32;
 
 /// 纯函数：积压超过阈值时返回涓流批大小（否则 None = 不限速）。
@@ -3817,42 +3930,60 @@ fn is_valid_event_name(name: &str) -> bool {
         && !name.ends_with(' ')
 }
 
+/// 脏队列满时的唯一正确动作：**保留已有积压**，把新来的溢流折叠成一个标记。
+///
+/// 旧实现是 `q.dirs.clear(); NEED_FULL_SCAN=true;` —— 在最忙的时刻丢掉全部工作，
+/// 再要求一次整盘重扫（本机实测 158s）；重扫期间 churn 继续，于是再次溢出、再次清空。
+/// 而且 `NEED_FULL_SCAN=true` 会让增量路径整段跳过，积压永远不降、全盘巡又被积压
+/// 退避挡住 ⇒ 两条路互相锁死（现场指纹：full_scans=0 / sweeps_deferred=144 /
+/// pending_dirty 恒定 / publish_count=0 / journal 卡 8MB）。
+///
+/// 现在：积压照常被消费（`refresh_with_mode` 不再因 NEED_FULL_SCAN 跳过脏目录），
+/// 溢出事件由 NEED_FULL_SCAN 承诺「最终有一次全盘巡补齐」；巡盘兜底带超时
+/// （`SWEEP_DEFER_MAX_SECS`），不会永久推迟。
+fn dirty_queue_overflow() -> bool {
+    DIRTY_OVERFLOWED.fetch_add(1, Ordering::Relaxed);
+    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+    false
+}
+
 /// 入队一个脏目录：`full=true` 表示「名字列表不可用，必须整目录重枚举」。
-/// 返回 false = 队列溢出（已置 NEED_FULL_SCAN 并清空全部待处理状态）。
+/// 返回 false = 队列已满（本次事件被折叠成溢流标记）。
+///
+/// T1.1x：**入队去重**。旧实现的 `dirs` 是不去重的 `Vec`，同一个热目录每来一个事件
+/// 就 push 一次，一个目录的 churn 就能把 2 万槽位占满并触发「清空 + 全盘重扫」。
+/// 这里按 `full` 集合 / `names` 表判重（不动点：`dirs` 里每目录最多一条）。
 fn dirty_queue_dir(q: &mut DirtyQueues, dir: &str, full: bool) -> bool {
-    if q.dirs.len() >= DIRTY_DIRS_MAX {
-        q.dirs.clear();
-        q.names.clear();
-        q.full.clear();
-        q.names_total = 0;
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-        return false;
-    }
-    if full {
-        if let Some(s) = q.names.remove(dir) {
-            q.names_total -= s.len();
+    let already = q.full.contains(dir) || q.names.contains_key(dir);
+    if already {
+        // 已排队：只做口径升级（full 单调优先），不再占新槽位。
+        if full {
+            if let Some(s) = q.names.remove(dir) {
+                q.names_total -= s.len();
+            }
+            q.full.insert(dir.to_string());
         }
-        q.full.insert(dir.to_string());
+        return full;
     }
+    if q.dirs.len() >= DIRTY_DIRS_MAX {
+        return dirty_queue_overflow();
+    }
+    if let Some(s) = q.names.remove(dir) {
+        q.names_total -= s.len();
+    }
+    // 没有名字信息 ⇒ 整目录重枚举口径（也用于去重：后续同目录事件都能命中）。
+    q.full.insert(dir.to_string());
     q.dirs.push(dir.to_string());
     true
 }
 
 /// 名字入队（纯队列逻辑，便于单测）：返回 false = 该目录已退化为「整目录重枚举」。
 fn dirty_queue_name(q: &mut DirtyQueues, dir: &str, name: &str) -> bool {
-    if q.dirs.len() >= DIRTY_DIRS_MAX {
-        q.dirs.clear();
-        q.names.clear();
-        q.full.clear();
-        q.names_total = 0;
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-        return false;
-    }
     if q.full.contains(dir) {
-        // 同目录已有「整目录重枚举」原因：名字没有意义（full 单调优先）。
-        q.dirs.push(dir.to_string());
+        // 同目录已有「整目录重枚举」原因：名字没有意义（full 单调优先），也不重复占槽位。
         return false;
     }
+    let already = q.names.contains_key(dir);
     let existing = q.names.get(dir).map_or(0, |s| s.len());
     if existing >= DIRTY_NAMES_PER_DIR_MAX || q.names_total >= DIRTY_NAMES_TOTAL_MAX {
         // 名字太多，定点 stat 不划算 ⇒ 退回整目录重枚举。
@@ -3860,13 +3991,24 @@ fn dirty_queue_name(q: &mut DirtyQueues, dir: &str, name: &str) -> bool {
             q.names_total -= s.len();
         }
         q.full.insert(dir.to_string());
+        if already {
+            return false;
+        }
+        if q.dirs.len() >= DIRTY_DIRS_MAX {
+            return dirty_queue_overflow();
+        }
         q.dirs.push(dir.to_string());
         return false;
+    }
+    if !already && q.dirs.len() >= DIRTY_DIRS_MAX {
+        return dirty_queue_overflow();
     }
     if q.names.entry(dir.to_string()).or_default().insert(name.to_string()) {
         q.names_total += 1;
     }
-    q.dirs.push(dir.to_string());
+    if !already {
+        q.dirs.push(dir.to_string());
+    }
     true
 }
 
@@ -3962,22 +4104,401 @@ pub fn start_watchers() {
 /// 日志多久没被写过就不再信任：说明这段时间没有进程在看盘（空窗未知），
 /// 必须退回全量 stat 巡。
 const JOURNAL_SLACK_SECS: u64 = 120;
-/// 日志体积上限：超了就丢掉重来（下次退回全量扫描），别无限长
+/// 日志体积上限：撞上先压缩收敛；压缩后仍超限才放弃（下次退回全量扫描），别无限长。
 const JOURNAL_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// 超过这个体积就做一次「去重压缩」：快速刷新每 ~2s 追加一批，不压缩的话
-/// 系统一忙日志几分钟就涨到 MB 级，8MB 硬上限很快被顶到、回放失效。
+/// 超过这个体积才**考虑**「去重压缩」（还要过相对增长 + 冷却两道闸）。
 const JOURNAL_COMPACT_BYTES: u64 = 1024 * 1024;
+/// 压缩冷却：同一份日志至少隔这么久才允许再次全量重排写盘。
+///
+/// 没有冷却时，突发大量目录变更能在一秒内连跨多个台阶、连续触发全量重写；
+/// 台阶越大单次重写越贵，整体就退化成 O(体积) 写放大（实测 4.4MB × ~33 次/秒）。
+const JOURNAL_COMPACT_COOLDOWN: Duration = Duration::from_secs(30);
+/// 待落盘缓冲闸：条数上限 / 最长滞留时间。二者满足其一就落盘。
+const JOURNAL_PENDING_MAX: usize = 4096;
+const JOURNAL_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+/// `journaled` 集合的硬上限：超过就丢掉这个优化（宁可写重复行，也不让内存无界）。
+const JOURNALED_MAX: usize = 150_000;
 const JOURNAL_HEADER: &str = "#rust-seek-journal v1";
 
 fn journal_path() -> Option<PathBuf> {
     cache_path().map(|p| p.with_file_name("journal-v1.txt"))
 }
 
-/// 把「这些目录变过」追加进变更日志。
+// ---------- 热路径剪枝（无分配版 is_pruned） ----------
+
+/// 排除前缀的「已归一」进程级快照：小写 + `/` 分隔 + 去尾斜杠。
 ///
-/// 只追加、不重写（每个进程各自 append，整批一次 write），所以代价与变更量成正比、
-/// 与索引规模无关。头部记着对应缓存的 built_unix：缓存重建后头部对不上，
-/// 日志自动作废（`save_cache` 也会直接删掉它）。
+/// 为什么不直接调 `searcher::is_excluded_path`：它每次调用都会
+/// `replace('\\', "/") + to_ascii_lowercase()`（两次分配），再对每个前缀各分配一次
+/// 小写副本 —— 监听 churn 时每事件一次，纯分配开销就够把入口过滤变成新热点。
+/// 这里把归一化搬到快照构造时做一次，判定退化为「逐字节大小写不敏感前缀比较」。
+#[cfg_attr(test, allow(dead_code))]
+fn excluded_prefixes_normalized() -> &'static [String] {
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    PREFIXES.get_or_init(|| normalize_prefix_list(crate::searcher::excluded_prefix_snapshot(false)))
+}
+
+/// 归一化一组排除前缀（空白/反斜杠/尾斜杠/大小写），保持 searcher 的口径。
+fn normalize_prefix_list(list: impl IntoIterator<Item = String>) -> Vec<String> {
+    list.into_iter()
+        .map(|p| p.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// 热路径用的排除前缀。`cfg(test)` 下**不缓存**、跟随 searcher 的线程内覆盖，
+/// 保证「入口过滤」可以在单测里用 `set_test_excluded_prefixes` 确定性验证。
+fn dirty_excluded_prefixes() -> std::borrow::Cow<'static, [String]> {
+    #[cfg(test)]
+    {
+        std::borrow::Cow::Owned(normalize_prefix_list(
+            crate::searcher::excluded_prefix_snapshot(false),
+        ))
+    }
+    #[cfg(not(test))]
+    {
+        std::borrow::Cow::Borrowed(excluded_prefixes_normalized())
+    }
+}
+
+/// `dir` 是否落在「默认不索引」前缀里（整段匹配、大小写不敏感；`dir` 须已归一）。
+fn dir_in_excluded_prefix(dir: &str, prefixes: &[String]) -> bool {
+    let b = dir.as_bytes();
+    prefixes.iter().any(|p| {
+        let pb = p.as_bytes();
+        !pb.is_empty()
+            && b.len() >= pb.len()
+            && b[..pb.len()].eq_ignore_ascii_case(pb)
+            && (b.len() == pb.len() || b[pb.len()] == b'/')
+    })
+}
+
+/// 脏目录键的剪枝判定（热路径、零分配）：与 `is_pruned` **语义等价**。
+///
+/// `is_pruned(Path::new(dir))` 内部会为排除前缀做两次字符串分配；监听每事件一次
+/// 会变成新热点。这里把前缀判定做成无分配版，系统根与噪声目录名复用 searcher 的
+/// 实现（`path_in_noise_dir_ignoring_excluded` 已不重复判前缀，没有二次分配）。
+fn dir_key_is_pruned(dir: &str) -> bool {
+    dir_in_excluded_prefix(dir, &dirty_excluded_prefixes())
+        || crate::searcher::path_is_system_root(Path::new(dir))
+        || crate::searcher::path_in_noise_dir_ignoring_excluded(Path::new(dir))
+}
+
+// ---------- 日志层状态 ----------
+
+/// 单份日志的「压缩基线」。
+struct JournalBaseline {
+    /// 上次压缩 / 重置后的实际长度。判据必须是**相对**的：去重后的脏目录集合本身
+    /// 可能有数 MB，绝对阈值会让每次 append 都整份重读重写（O(体积) 写放大）。
+    base_len: u64,
+    /// 上次全量压缩的时刻（单调时钟）。冷却用。
+    last_compact: Option<Instant>,
+    /// 本进程上次成功写入（append / 压缩 / 重置）后看到的文件 (长度, mtime)。
+    ///
+    /// 用途：`journaled` 去重集合只在本进程是「文件内容的忠实超集」时成立。
+    /// 别的进程可能压缩/重置同一份日志（跨进程共享，`JOURNAL_LOCK` 只是进程内的），
+    /// 那时我们的 `journaled` 就过期了 —— 若继续按它去重，会漏掉「同一目录再次变更」
+    /// 的那条记录。这里用文件戳检测外来修改，发现不一致就丢弃去重集合（退化到多写
+    /// 重复行，正确性优先；重复行对回放没有语义影响）。
+    seen: Option<(u64, u64)>,
+}
+
+/// 日志层状态：**按日志路径隔离的基线** + 去重缓冲 + 已被记录集合。
+///
+/// 为什么不是应急补丁里的单个全局 `AtomicU64`：
+/// 1. 基线必须按日志路径隔离 —— `compact_journal_at(临时路径)` 会污染生产路径的
+///    基线（单测/诊断就这样把生产阈值改坏）；
+/// 2. `AtomicU64::new(0)` 让重启后退回绝对阈值（重启失忆）：磁盘上已有 4–5MB 去重
+///    脏集时，重启后首轮仍会全量重写一次。这里首次使用直接取磁盘现长做基线；
+/// 3. 缓冲、冷却、去重集合必须和判定放在同一把锁里，否则判定与写盘之间会被别的线程插进来。
+struct JournalState {
+    /// 路径 → 基线（生产只有一份，但按路径隔离开头单测才可确定性验证）。
+    baselines: BTreeMap<PathBuf, JournalBaseline>,
+    /// 还没落盘的去重脏目录：journal 只关心「哪些目录变过」，重复行没有意义。
+    pending: BTreeSet<String>,
+    /// 上次 flush 的时刻（单调时钟）。
+    last_flush: Option<Instant>,
+    /// 当前文件里**已经有的**目录（自上次压缩/重置以来）。
+    ///
+    /// 用途：每轮刷新都会把「取走的全部脏目录」再 append 一遍（同一批目录反复出现），
+    /// 旧实现于是以「每轮几千行」的速度把日志顶到 8MB；这里只写文件里还没有的目录，
+    /// 同一目录在两次压缩/重置之间最多写一次。
+    journaled: BTreeSet<String>,
+}
+
+impl JournalState {
+    const fn new() -> Self {
+        Self {
+            baselines: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            last_flush: None,
+            journaled: BTreeSet::new(),
+        }
+    }
+
+    /// 取（必要时创建）某个日志路径的基线：**首次使用直接取磁盘现长**，消除重启失忆。
+    fn baseline(&mut self, path: &Path) -> &mut JournalBaseline {
+        let disk_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        self.baselines
+            .entry(path.to_path_buf())
+            .or_insert(JournalBaseline { base_len: disk_len, last_compact: None, seen: None })
+    }
+
+    /// 进程首次接触某份日志时，把「文件里已经有的目录」读进 `journaled`。
+    ///
+    /// 没有这一步，重启后的写者会把盘上已有的几万行目录重新 append 一遍
+    /// （每轮刷新都重复一批），既放大写入也让日志更快撞上限 —— 这是「重启失忆」
+    /// 在缓冲层的另一半。只在首次（还没有基线）读一次，代价是启动时多读一份日志。
+    fn load_index_from_disk(&mut self, path: &Path, cache_unix: u64) {
+        if self.baselines.contains_key(path) {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let header = format!("{JOURNAL_HEADER} {cache_unix}");
+        let mut lines = text.lines();
+        if !lines
+            .next()
+            .map(|h| h.trim_end_matches('\r') == header)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        for l in lines {
+            let l = l.trim_end_matches('\r');
+            if l.is_empty() {
+                continue;
+            }
+            let key = normalize_dir_key(l);
+            if key.is_empty() || dir_key_is_pruned(&key) {
+                continue;
+            }
+            self.journaled.insert(key);
+            if self.journaled.len() >= JOURNALED_MAX {
+                break;
+            }
+        }
+    }
+}
+
+/// 单测用：全量压缩次数（生产零开销）。用来钉住「重复 append 不得反复全量重写」。
+#[cfg(test)]
+static TEST_JOURNAL_COMPACTS: AtomicU64 = AtomicU64::new(0);
+
+/// 记一次全量压缩（仅单测计数）。
+fn note_journal_compaction() {
+    #[cfg(test)]
+    TEST_JOURNAL_COMPACTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 日志层全局状态。锁序固定：先 `JOURNAL_LOCK`（串行化 append/压缩/重置/回放），
+/// 再本锁 —— 两处都不许反向拿。
+static JOURNAL_STATE: Mutex<JournalState> = Mutex::new(JournalState::new());
+
+/// 压缩判据（纯函数）：体积相对增长足够 **且** 超过绝对下限 **且** 过了冷却。
+///
+/// - 相对增长：比上次压缩后至少多涨 `max(50%, 256KB)`，摊到每次 append 就是 O(新增)；
+/// - 冷却 30s：防止突发 churn 在一秒内连跨多个台阶、连续全量重排；
+/// - 冷却是「不压缩」的理由，但**撞硬上限必须压缩**（见 [`journal_append_locked`]）。
+///
+/// T1.1x 关键：触发阈值必须**被硬上限夹住**。
+/// `trigger = base + max(base/2, 256KB)` 在 `base >= cap/1.5` 时会超过 cap，
+/// 于是「永远等到 len 超过 trigger」实际等价于「永远等不到压缩」——
+/// 与 cap 检查叠在一起就是永久 trap（实测 journal 超 cap 2,467 B 后停滞）。
+/// 夹一个 margin 保证 base 接近 cap 时仍一定会在撞上限之前触发压缩。
+fn journal_compact_due(
+    len: u64,
+    base_len: u64,
+    last_compact: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if len <= JOURNAL_COMPACT_BYTES {
+        return false;
+    }
+    let trigger = base_len
+        .saturating_add((base_len / 2).max(256 * 1024))
+        .min(compact_trigger_ceiling());
+    if len < trigger {
+        return false;
+    }
+    last_compact.map_or(true, |t| now.saturating_duration_since(t) >= JOURNAL_COMPACT_COOLDOWN)
+}
+
+/// 触发阈值的上界：比硬上限低一个 margin（留一次 append 批量的余量）。
+fn compact_trigger_ceiling() -> u64 {
+    const MARGIN: u64 = 64 * 1024;
+    JOURNAL_MAX_BYTES.saturating_sub(MARGIN)
+}
+
+/// 当前日志文件戳 (长度, mtime秒)；文件不存在返回 None。
+fn journal_file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+/// 日志被**别的进程**改写（压缩/重置/换头）时，丢弃本进程的去重集合。
+///
+/// `excluded` 之后本进程仍会按「文件里已有」重新写入后续事件：多写重复行没有语义代价，
+/// 漏写才会让读者漏更新。这是「正确性 > 写放大」的取舍点。
+fn journal_drop_index_if_foreign(state: &mut JournalState, path: &Path) {
+    let Some(seen) = state.baselines.get(path).and_then(|b| b.seen) else { return };
+    let Some(now_stamp) = journal_file_stamp(path) else { return };
+    if now_stamp != seen && !state.journaled.is_empty() {
+        state.journaled.clear();
+        // 基线也随之失效：外来压缩可能已把文件缩小，旧基线会让下一轮误判「没涨够」。
+        if let Some(b) = state.baselines.get_mut(path) {
+            b.base_len = now_stamp.0.min(b.base_len);
+            b.seen = Some(now_stamp);
+        }
+    }
+}
+
+/// 记下本进程最后一次写入后的文件戳。
+fn journal_mark_seen(state: &mut JournalState, path: &Path) {
+    if let Some(stamp) = journal_file_stamp(path) {
+        if let Some(b) = state.baselines.get_mut(path) {
+            b.seen = Some(stamp);
+        }
+    }
+}
+
+/// `journal-v1.txt` 当前字节数（stats 用；文件不存在按 0）。
+fn journal_current_len() -> u64 {
+    journal_path()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len())
+}
+
+/// 当前压缩基线（纯读：没有基线时按磁盘现长，避免 stats 顺手改状态）。
+fn journal_base_len() -> u64 {
+    let Some(path) = journal_path() else { return 0 };
+    let state = JOURNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .baselines
+        .get(&path)
+        .map(|b| b.base_len)
+        .unwrap_or_else(|| std::fs::metadata(&path).map_or(0, |m| m.len()))
+}
+
+/// flush 判据（纯函数）：有积压 且（条数到上限 或 滞留超过 500ms）。
+fn journal_flush_due(pending: usize, last_flush: Option<Instant>, now: Instant) -> bool {
+    if pending == 0 {
+        return false;
+    }
+    pending >= JOURNAL_PENDING_MAX
+        || last_flush.map_or(true, |t| now.saturating_duration_since(t) >= JOURNAL_FLUSH_INTERVAL)
+}
+
+/// 原子写日志（临时文件 + rename，Windows 也能原子覆盖）。
+fn write_journal_atomic(path: &Path, body: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.tmp{}.{}", std::process::id(), seq, body.len()));
+    if std::fs::write(&tmp, body).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// 读日志第一行是否等于预期头部。只读前 128 字节：8MB 日志不该为了校验头部整份读回。
+fn journal_header_matches(path: &Path, cache_unix: u64) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut buf = [0u8; 128];
+    let Ok(n) = f.read(&mut buf) else { return false };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.lines()
+        .next()
+        .map(|h| h.trim_end_matches('\r') == format!("{JOURNAL_HEADER} {cache_unix}"))
+        .unwrap_or(false)
+}
+
+/// 把内存缓冲追加进日志（调用方持 `JOURNAL_LOCK` + `JOURNAL_STATE`）。
+///
+/// 只写「文件里还没有的」目录：重复行对回放没有意义，只会放大体积。
+/// 写失败时缓冲原样保留 —— 已接受的脏目录绝不能丢，下一轮再试。
+///
+/// 头部校验在这里再做一次：缓冲可能是在「上一代缓存」期间攒下的，而文件已被别的
+/// 进程按新 base 重建。此时追加裸目录行会让整份日志的头部与实际内容不符，读者只能
+/// 整份作废（等于丢变更）。校验不过就把缓冲留在内存里，等下一次 `journal_append`
+/// 按新头部重建文件时一起写进去。
+fn journal_flush_pending(
+    state: &mut JournalState,
+    path: &Path,
+    cache_unix: u64,
+    now: Instant,
+) {
+    if state.pending.is_empty() {
+        return;
+    }
+    if !journal_header_matches(path, cache_unix) {
+        return;
+    }
+    let mut batch = String::with_capacity(state.pending.len() * 48);
+    let mut to_mark: Vec<String> = Vec::new();
+    for d in &state.pending {
+        if state.journaled.contains(d) {
+            continue;
+        }
+        batch.push_str(d);
+        batch.push('\n');
+        to_mark.push(d.clone());
+    }
+    if !to_mark.is_empty() {
+        use std::io::Write as _;
+        let written = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(batch.as_bytes()));
+        if written.is_err() {
+            return;
+        }
+        if state.journaled.len() + to_mark.len() > JOURNALED_MAX {
+            // 优化有界：放弃「已记录集合」，最多是后面写重复行（无害），不会内存无界。
+            state.journaled.clear();
+        }
+        for d in to_mark {
+            state.journaled.insert(d);
+        }
+    }
+    state.pending.clear();
+    state.last_flush = Some(now);
+    journal_mark_seen(state, path);
+}
+
+/// 记录「这些目录已经在日志里了」。压缩后整体重建时用。
+fn journal_mark_all(journaled: &mut BTreeSet<String>, dirs: impl IntoIterator<Item = String>) {
+    for d in dirs {
+        if journaled.len() >= JOURNALED_MAX {
+            journaled.clear();
+        }
+        journaled.insert(d);
+    }
+}
+
+/// 把「这些目录变过」并入变更日志。
+///
+/// 语义：journal 只回答「哪些目录变过」，重复行没有意义；但**绝不能丢一次变更**
+/// （丢 = 读者漏更新 = 假阴性）。所以这里的流程是：
+/// 1. 入口剪枝：命中排除前缀 / 噪声目录的事件直接丢弃（它们本来就不进索引）；
+/// 2. 并入内存去重缓冲 `pending`（规范化后的字符串去重）；
+/// 3. 缓冲满足「4096 条 / 500ms」才真正落盘；撞硬上限或相对增长够则先压缩再继续。
+///
+/// 头部记着对应缓存的 built_unix：缓存重建后头部对不上，日志自动作废
+/// （`save_cache` 也会直接删掉它）。
 fn journal_append(cache_unix: u64, dirs: &[String]) {
     if cache_unix == 0 || dirs.is_empty() {
         return;
@@ -3986,75 +4507,232 @@ fn journal_append(cache_unix: u64, dirs: &[String]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let now = Instant::now();
+    let mut state = JOURNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.load_index_from_disk(&path, cache_unix);
+    journal_drop_index_if_foreign(&mut state, &path);
+    // 先并入去重缓冲：即使头部校验/写盘失败，这些目录也留在缓冲里等下一轮重试。
+    for d in dirs {
+        let key = normalize_dir_key(d);
+        if key.is_empty() || dir_key_is_pruned(&key) {
+            // 历史 journal / 监听批量口会带进排除前缀（C:/Windows、F:/cache/temp…）。
+            // 它们本来就不索引，写进日志只会让读者白枚举并把日志撑大。
+            DIRTY_DROPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if state.journaled.contains(&key) {
+            continue;
+        }
+        state.pending.insert(key);
+    }
+    if state.pending.is_empty() {
+        return;
+    }
     if !JOURNAL_READY.load(Ordering::Relaxed) {
-        // 首次写：确认头部匹配现有缓存，不匹配就重建
-        let header_ok = std::fs::read(&path)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|t| t.lines().next().map(str::to_string))
-            .map_or(false, |h| h == format!("{JOURNAL_HEADER} {cache_unix}"));
-        if !header_ok {
-            let mut head = format!("{JOURNAL_HEADER} {cache_unix}\n");
-            for d in dirs {
-                head.push_str(d);
-                head.push('\n');
+        // 首次写：确认头部匹配现有缓存；不匹配就整体重建（旧内容对新缓存已无意义）。
+        if !journal_header_matches(&path, cache_unix) {
+            let header = format!("{JOURNAL_HEADER} {cache_unix}");
+            let mut body = String::with_capacity(header.len() + state.pending.len() * 48);
+            body.push_str(&header);
+            body.push('\n');
+            for d in &state.pending {
+                body.push_str(d);
+                body.push('\n');
             }
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, head).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            if !write_journal_atomic(&path, &body) {
+                return; // 写失败：pending 保留，下一批再试
             }
+            let dirs: Vec<String> = state.pending.iter().cloned().collect();
+            state.pending.clear();
+            state.journaled.clear();
+            journal_mark_all(&mut state.journaled, dirs);
+            state.last_flush = Some(now);
+            let len = body.len() as u64;
+            {
+                let base = state.baseline(&path);
+                base.base_len = len;
+                // 重建即是一次「压缩」：从这以后按相对增长判定。
+                base.last_compact = Some(now);
+            }
+            journal_mark_seen(&mut state, &path);
             JOURNAL_READY.store(true, Ordering::Relaxed);
             return;
         }
         JOURNAL_READY.store(true, Ordering::Relaxed);
     }
-    if std::fs::metadata(&path).map_or(false, |m| m.len() > JOURNAL_MAX_BYTES) {
-        // 太长就别再追加了：等下次缓存重建时它会被删掉
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+    journal_append_locked(&mut state, &path, cache_unix, now);
+}
+
+/// [`journal_append`] 的持锁本体：压缩判定 + 缓冲落盘。
+fn journal_append_locked(
+    state: &mut JournalState,
+    path: &Path,
+    cache_unix: u64,
+    now: Instant,
+) {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (base_len, last_compact) = {
+        let b = state.baseline(path);
+        (b.base_len, b.last_compact)
+    };
+    // 撞硬上限必须**先压缩收敛**：旧实现这里是 `NEED_FULL_SCAN + return`，
+    // 把「日志溢出」升级成整盘重扫；而重扫本身又产生 churn，于是永久挂起
+    // （2026-12-08 实测：journal 卡 8,391,075B，delta 停在 1h20m 前）。
+    if len > JOURNAL_MAX_BYTES || journal_compact_due(len, base_len, last_compact, now) {
+        compact_journal_locked(state, path, cache_unix, &[], now);
         return;
     }
-    // 体积控制：快速刷新每 ~2s 追加一批，系统一忙日志会以分钟级涨到 MB。
-    // 超过阈值就压缩成「头 + 去重排序后的目录」（journal 只关心「哪些目录变过」，
-    // 重复行没有意义）。压缩后体积由「自上次发布以来变过的目录数」决定，与时间无关。
-    if std::fs::metadata(&path).map_or(false, |m| m.len() > JOURNAL_COMPACT_BYTES) {
-        compact_journal_at(&path, cache_unix, dirs);
-        return;
-    }
-    let mut batch = String::with_capacity(dirs.len() * 48);
-    for d in dirs {
-        batch.push_str(d);
-        batch.push('\n');
-    }
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&path) {
-        let _ = f.write_all(batch.as_bytes());
+    if journal_flush_due(state.pending.len(), state.last_flush, now) {
+        journal_flush_pending(state, path, cache_unix, now);
     }
 }
 
 /// 把日志压缩成「头部 + 去重排序的目录列表」，并把本次新脏目录并进去。
-/// 必须是 `JOURNAL_LOCK` 持有时调用（与 append/发布重置串行）。
-fn compact_journal_at(path: &Path, cache_unix: u64, new_dirs: &[String]) {
-    let mut all: Vec<String> = Vec::new();
+/// 必须是 `JOURNAL_LOCK` + `JOURNAL_STATE` 持有时调用（与 append/发布重置串行）。
+///
+/// 压缩前先 flush：已接受的脏目录必须落到新文件里，不能因为重排丢掉。
+fn compact_journal_locked(
+    state: &mut JournalState,
+    path: &Path,
+    cache_unix: u64,
+    new_dirs: &[String],
+    now: Instant,
+) {
+    journal_flush_pending(state, path, cache_unix, now);
+    let header = format!("{JOURNAL_HEADER} {cache_unix}");
+    let mut all: BTreeSet<String> = BTreeSet::new();
     if let Ok(text) = std::fs::read_to_string(path) {
         let mut lines = text.lines();
-        let header = format!("{JOURNAL_HEADER} {cache_unix}");
-        if lines.next().map(|h| h == header).unwrap_or(false) {
-            all.extend(lines.filter(|l| !l.is_empty()).map(str::to_string));
+        if lines
+            .next()
+            .map(|h| h.trim_end_matches('\r') == header)
+            .unwrap_or(false)
+        {
+            for l in lines {
+                let l = l.trim_end_matches('\r');
+                if l.is_empty() {
+                    continue;
+                }
+                let key = normalize_dir_key(l);
+                if key.is_empty() || dir_key_is_pruned(&key) {
+                    // 历史日志里的排除目录在压缩时一并清掉：这正是 94k 行
+                    // `F:/cache/temp` 能在一次压缩后消失的路径。
+                    continue;
+                }
+                all.insert(key);
+            }
         }
     }
-    all.extend(new_dirs.iter().filter(|d| !d.is_empty()).cloned());
-    all.sort_unstable();
-    all.dedup();
-    let mut body = format!("{JOURNAL_HEADER} {cache_unix}\n");
+    for d in new_dirs {
+        let key = normalize_dir_key(d);
+        if key.is_empty() || dir_key_is_pruned(&key) {
+            continue;
+        }
+        all.insert(key);
+    }
+    let mut body = String::with_capacity(header.len() + all.len() * 48);
+    body.push_str(&header);
+    body.push('\n');
     for d in &all {
         body.push_str(d);
         body.push('\n');
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if !write_journal_atomic(path, &body) {
+        return; // 写失败：旧文件与缓冲都还在，下次再试
+    }
+    note_journal_compaction();
+    let len = body.len() as u64;
+    state.journaled.clear();
+    journal_mark_all(&mut state.journaled, all.into_iter());
+    journal_mark_seen(state, path);
+    {
+        let b = state.baseline(path);
+        b.base_len = len;
+        b.last_compact = Some(now);
+    }
+    // 去重集合本身就超过硬上限：再压也压不下去。退回「只剩头部 + 要求一次全盘巡」，
+    // 保证体积有界；收敛靠 sweep 的兜底超时（见 SWEEP_DEFER_MAX_SECS），不会永久挂起。
+    if len > JOURNAL_MAX_BYTES {
+        let head = format!("{header}\n");
+        if write_journal_atomic(path, &head) {
+            state.journaled.clear();
+            let b = state.baseline(path);
+            b.base_len = head.len() as u64;
+            journal_mark_seen(state, path);
+            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+                eprintln!(
+                    "[debug] journal 去重集合超上限（{len}B）⇒ 截成头部，要求一次全盘巡"
+                );
+            }
+        }
     }
 }
+
+/// 把日志层状态当作「任意路径」的可测试入口：生产路径走全局状态，
+/// 单测可用独立的 [`JournalState`] 验证多路径隔离 / 重启 / 冷却。
+#[cfg_attr(not(test), allow(dead_code))]
+fn journal_append_at(
+    state: &mut JournalState,
+    path: &Path,
+    cache_unix: u64,
+    dirs: &[String],
+    now: Instant,
+) {
+    state.load_index_from_disk(path, cache_unix);
+    journal_drop_index_if_foreign(state, path);
+    for d in dirs {
+        let key = normalize_dir_key(d);
+        if key.is_empty() || dir_key_is_pruned(&key) {
+            continue;
+        }
+        if state.journaled.contains(&key) {
+            continue;
+        }
+        state.pending.insert(key);
+    }
+    if state.pending.is_empty() {
+        return;
+    }
+    if !journal_header_matches(path, cache_unix) {
+        let header = format!("{JOURNAL_HEADER} {cache_unix}");
+        let mut body = String::with_capacity(header.len() + state.pending.len() * 48);
+        body.push_str(&header);
+        body.push('\n');
+        for d in &state.pending {
+            body.push_str(d);
+            body.push('\n');
+        }
+        if !write_journal_atomic(path, &body) {
+            return;
+        }
+        let all: Vec<String> = state.pending.iter().cloned().collect();
+        state.pending.clear();
+        state.journaled.clear();
+        journal_mark_all(&mut state.journaled, all);
+        state.last_flush = Some(now);
+        let len = body.len() as u64;
+        let b = state.baseline(path);
+        b.base_len = len;
+        b.last_compact = Some(now);
+        return;
+    }
+    journal_append_locked(state, path, cache_unix, now);
+}
+
+/// 把日志压缩成「头部 + 去重排序的目录列表」，并把本次新脏目录并进去。
+/// 测试/兼容入口（生产走 [`journal_append_locked`]）。
+#[cfg_attr(not(test), allow(dead_code))]
+fn compact_journal_at(
+    state: &mut JournalState,
+    path: &Path,
+    cache_unix: u64,
+    new_dirs: &[String],
+    now: Instant,
+) {
+    compact_journal_locked(state, path, cache_unix, new_dirs, now);
+}
+
 
 /// 变更日志的产生/消耗/发布重置必须串行：发布线程会删日志并把头部重置成新缓存，
 /// 与正在追加的刷新线程交错时会写出「头部比缓存旧」的日志，读侧回放全废。
@@ -4065,8 +4743,49 @@ static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 /// 以前有一个调用点传 `index.built_unix`（刷新后马上会被推进），写出头部比缓存新，
 /// 读者拿缓存 built_unix 回放时永远对不上 → 整份日志作废、每个新进程都全盘巡。
 fn journal_append_dirty(dirs: &[String]) {
+    ensure_journal_flusher();
     let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     journal_append(JOURNAL_CACHE_UNIX.load(Ordering::Relaxed), dirs);
+}
+
+/// 缓冲落盘（若有到期积压）。调用方不需要持锁：内部按固定锁序拿。
+fn journal_flush_tick() {
+    let due = {
+        let state = JOURNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        journal_flush_due(state.pending.len(), state.last_flush, Instant::now())
+    };
+    if !due {
+        return;
+    }
+    let Some(path) = journal_path() else { return };
+    let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = JOURNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_unix = JOURNAL_CACHE_UNIX.load(Ordering::Relaxed);
+    if journal_flush_due(state.pending.len(), state.last_flush, Instant::now()) {
+        journal_flush_pending(&mut state, &path, cache_unix, Instant::now());
+    }
+}
+
+/// 缓冲落盘线程（懒启一次）：保证「已接受的脏目录」最多滞留 500ms 就落盘。
+///
+/// 需求是「进程正常退出 / 压缩前必须 flush」。压缩路径已自带 flush；正常退出在
+/// 本文件的写者侧没有可用的钩子（main.rs / mcp.rs 不属于本切片），所以用一条
+/// 500ms 心跳线程兜底：稳态下缓冲不会跨过一个 tick，异常退出最多丢最后 <500ms 的一批
+/// （这些目录同时也在 DIRTY_DIRS 里，但仅内存——这一点在返回里如实说明）。
+fn ensure_journal_flusher() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("journal-flush".into())
+        .spawn(|| {
+            crate::qos::set_background();
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                journal_flush_tick();
+            }
+        });
 }
 
 /// base 换代 / delta 追加成功后：把日志重写成「头部 + 尚未进 delta 的脏目录」。
@@ -4085,7 +4804,8 @@ fn reset_journal_for(base_unix: u64) {
     let pending: Vec<String> = dirty_with(|q| q.dirs.clone());
     let Some(path) = journal_path() else { return };
     let _jg = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !reset_journal_at(&path, base_unix, &pending) {
+    let mut state = JOURNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !reset_journal_at(&mut state, &path, base_unix, &pending, Instant::now()) {
         return;
     }
     // 日志头必须等于新 base 的 built_unix，下一个进程才能回放。
@@ -4100,29 +4820,45 @@ fn reset_journal_after_delta() {
 }
 
 /// [`reset_journal_for`] 的可测试本体：原子写「头部 + pending 去重目录」。
+///
+/// **内存缓冲里还没落盘的脏目录也会一起写回**：reset 是整份重写，漏掉就等于丢变更。
 /// 返回 false = 写盘失败（调用方保持原状态，下一条 append 会自行校正头部）。
-fn reset_journal_at(path: &Path, base_unix: u64, pending: &[String]) -> bool {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn reset_journal_at(
+    state: &mut JournalState,
+    path: &Path,
+    base_unix: u64,
+    pending: &[String],
+    _now: Instant,
+) -> bool {
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for d in state.pending.iter().chain(pending.iter()) {
+        let key = normalize_dir_key(d);
+        if key.is_empty() || dir_key_is_pruned(&key) {
+            continue;
+        }
+        dirs.insert(key);
     }
-    let mut dirs: Vec<&String> = pending.iter().filter(|d| !d.is_empty()).collect();
-    dirs.sort_unstable();
-    dirs.dedup();
-    let mut body = format!("{JOURNAL_HEADER} {base_unix}\n");
-    for d in dirs {
+    let header = format!("{JOURNAL_HEADER} {base_unix}");
+    let mut body = String::with_capacity(header.len() + dirs.len() * 48);
+    body.push_str(&header);
+    body.push('\n');
+    for d in &dirs {
         body.push_str(d);
         body.push('\n');
     }
-    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.tmp{}.{}", std::process::id(), seq, base_unix));
-    if std::fs::write(&tmp, &body).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if !write_journal_atomic(path, &body) {
         return false;
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
+    state.pending.clear();
+    state.journaled.clear();
+    journal_mark_all(&mut state.journaled, dirs.into_iter());
+    // 重置会把日志缩回「头部 + pending」，据此刷新压缩基线，否则下一次 append 会误判。
+    let len = body.len() as u64;
+    {
+        let b = state.baseline(path);
+        b.base_len = len;
     }
+    journal_mark_seen(state, path);
     true
 }
 
@@ -4130,6 +4866,15 @@ fn reset_journal_at(path: &Path, base_unix: u64, pending: &[String]) -> bool {
 fn journal_replay(cache_unix: u64) -> Option<Vec<String>> {
     // 与 append/发布重置串行：否则可能读到「正在被删/正在换头」的半截日志。
     let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 本进程自己还攒在缓冲里的目录先落盘：否则同进程回放会看不到刚接受的变化。
+    {
+        let mut state = JOURNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.pending.is_empty() {
+            if let Some(p) = journal_path() {
+                journal_flush_pending(&mut state, &p, cache_unix, Instant::now());
+            }
+        }
+    }
     journal_replay_at(&journal_path()?, cache_unix)
 }
 
@@ -4402,21 +5147,27 @@ fn is_hidden_entry(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// 记一个「只能整目录重枚举」的脏目录（journal 回放 / USN / FSEvents /
 /// 刷新失败回灌 / 名字信息不足以定点的路径）。
 fn note_dirty(dir: &str) {
-    let dir = normalize_dir_key(dir);
-    // T1.1r：**在入口就丢掉永远不会进索引的目录**。
-    //
-    // 排除策略（T1.1q 的 temp/cache 子树、以及 node_modules/target/系统目录等）只在
-    // 刷新归一阶段生效；但监听事件先经过这里，会一路 mark_pending_and_nudge → 唤醒
-    // 事件刷新线程 → 每秒钟几次「刷新尝试」，而每一轮又把这些目录原样丢掉。
-    // 现场：`rate_limited=1193`（被速率闸挡掉的空转尝试）、写者 CPU 6.9–13.4%。
-    // 入口过滤后，这些事件连队列都不进、也不写 journal。
-    if is_pruned(Path::new(&dir)) {
-        return;
+    if note_dirty_queued(dir) {
+        mark_pending_and_nudge();
     }
-    dirty_with(|q| {
-        dirty_queue_dir(q, &dir, true);
-    });
-    mark_pending_and_nudge();
+}
+
+/// [`note_dirty`] 的入队本体（不含唤醒）：返回是否真的排进了队列。
+///
+/// 抽出来有两个目的：
+/// 1. 单测可以直接验证「入口过滤有没有生效」，不必启动 `dirty-fast-refresh` 线程；
+/// 2. 唤醒只在「确实有新工作」时发生（溢流被折叠的事件不唤醒）。
+fn note_dirty_queued(dir: &str) -> bool {
+    let dir = normalize_dir_key(dir);
+    // T1.1r/T1.1x：**在入口就丢掉永远不会进索引的目录**（系统根、噪声目录名、
+    // 以及 T1.1q 的临时/缓存排除前缀 —— 后者是 `F:/cache/temp` 这类 churn 源）。
+    // 用零分配的 [`dir_key_is_pruned`]：`is_pruned(Path::new(..))` 每事件要两次字符串
+    // 分配，监听 churn（9k+ 目录/分钟）时纯分配就够把它变成新热点。
+    if dir_key_is_pruned(&dir) {
+        DIRTY_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    dirty_with(|q| dirty_queue_dir(q, &dir, true))
 }
 
 /// T1.1v：**一批事件一次入队**。监听每次缓冲区读可能带来成百上千个事件；
@@ -4430,7 +5181,8 @@ fn note_dirty_batch(items: Vec<(String, Option<String>)>) {
     dirty_with(|q| {
         for (dir, name) in items.iter() {
             let d = normalize_dir_key(dir);
-            if is_pruned(Path::new(&d)) {
+            if dir_key_is_pruned(&d) {
+                DIRTY_DROPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             match name {
@@ -4457,8 +5209,9 @@ fn note_dirty_batch(items: Vec<(String, Option<String>)>) {
 #[cfg_attr(not(test), allow(dead_code))]
 fn note_dirty_named(dir: &str, name: &str) {
     let dir = normalize_dir_key(dir);
-    // T1.1r：同 note_dirty —— 排除目录的事件在入口丢弃。
-    if is_pruned(Path::new(&dir)) {
+    // T1.1r：同 note_dirty —— 排除目录的事件在入口丢弃（见 dir_key_is_pruned）。
+    if dir_key_is_pruned(&dir) {
+        DIRTY_DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if !is_valid_event_name(name) {
@@ -4478,6 +5231,12 @@ fn requeue_dirs_full(dirs: Vec<String>) {
     dirty_with(|q| {
         for d in dirs {
             let key = normalize_dir_key(&d);
+            if dir_key_is_pruned(&key) {
+                // 历史 journal 里可能带着排除前缀（旧版本入口漏了过滤）：
+                // 回放时一并丢掉，别让它们重新进入队列/日志。
+                DIRTY_DROPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             dirty_queue_dir(q, &key, true);
         }
     });
@@ -4508,6 +5267,11 @@ fn nudge_fast_refresh() {
 
 /// 懒启一次「事件驱动快速刷新」：把写者 journal 的更新延迟从维护循环的 30s
 /// 压到 ~2s，只读进程的 journal 回放因此接近实时（不用等下一次维护/发布）。
+///
+/// T1.1x：等待**必须带超时**。这条线程同时负责「journal 缓冲落盘 / 消费脏目录 /
+/// 落盘 delta」，旧实现用无超时的 `Condvar::wait`：notify 丢一次（或事件源静默、
+/// 或进程根本没有维护循环，例如只读转写者的 MCP）它就永久阻塞，而它又是唯一的
+/// 推进者 ⇒ 整个写者侧停摆。现在每 500ms 必醒一次做兜底推进；去抖逻辑保持不变。
 fn ensure_fast_refresh_thread() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -4518,30 +5282,36 @@ fn ensure_fast_refresh_thread() {
         .spawn(|| {
             crate::qos::set_background();
             loop {
-                // 等第一批事件
-                {
-                    let Ok(mut g) = DIRTY_NOTIFY.lock() else { return };
-                    while !*g {
-                        let Ok(next) = DIRTY_CONDVAR.wait(g) else { return };
-                        g = next;
-                    }
-                    *g = false;
-                }
-                // T1.1b 合并 + 去抖：不按事件批次刷，先等到「距上次刷新满一个间隔」。
-                // 这段时间里事件继续进 DIRTY_DIRS（不丢），journal 已由监听线程即时
-                // 落盘，读者可见性不受影响；醒来后一次把攒下的全部脏目录刷掉。
-                // 分段等待：期间前台刷新/维护刷新可能已经推进 LAST_AUTO_REFRESH_MS。
-                // T1.1f：窗口自适应（脏目录多 ⇒ 放大到 15 s，安静后回落 5 s）。
-                let mut wait = current_refresh_interval_ms().saturating_sub(
-                    proc_ms().saturating_sub(LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed)),
-                );
-                while wait > 0 {
-                    std::thread::sleep(Duration::from_millis(wait.min(1000)));
-                    wait = current_refresh_interval_ms().saturating_sub(
+                // 等事件，最多 500ms：超时也要醒来做一次「兜底推进」。
+                let notified = {
+                    let g = DIRTY_NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mut g, _res) = DIRTY_CONDVAR
+                        .wait_timeout(g, Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner());
+                    let pending = std::mem::replace(&mut *g, false);
+                    pending
+                };
+                journal_flush_tick();
+                if notified {
+                    // T1.1b 合并 + 去抖：不按事件批次刷，先等到「距上次刷新满一个间隔」。
+                    // 这段时间里事件继续进 DIRTY_DIRS（不丢），journal 已由监听线程即时
+                    // 落盘，读者可见性不受影响；醒来后一次把攒下的全部脏目录刷掉。
+                    // 分段等待：期间前台刷新/维护刷新可能已经推进 LAST_AUTO_REFRESH_MS。
+                    // T1.1f：窗口自适应（脏目录多 ⇒ 放大到 15 s，安静后回落 5 s）。
+                    let mut wait = current_refresh_interval_ms().saturating_sub(
                         proc_ms().saturating_sub(LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed)),
                     );
+                    while wait > 0 {
+                        std::thread::sleep(Duration::from_millis(wait.min(1000)));
+                        journal_flush_tick();
+                        wait = current_refresh_interval_ms().saturating_sub(
+                            proc_ms().saturating_sub(LAST_AUTO_REFRESH_MS.load(Ordering::Relaxed)),
+                        );
+                    }
                 }
-                // 只应用脏目录；落盘仍由 delta 阈值/发布节流控制，别把磁盘打满
+                // 只应用脏目录；落盘仍由 delta 阈值/发布节流控制，别把磁盘打满。
+                // 没有事件时这次调用会被去抖/速率闸廉价挡掉（O(1)），但一旦有积压
+                // 或缓冲到期，它就是「不依赖 notify 的那条推进路径」。
                 let _ = refresh_now_mode(false);
                 persist_if_dirty();
             }
@@ -11401,7 +12171,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("journal-v1.txt");
         std::fs::write(&path, format!("{JOURNAL_HEADER} 42\nF:/b\nF:/a\nF:/b\n")).unwrap();
-        compact_journal_at(&path, 42, &["F:/c".to_string(), "F:/a".to_string()]);
+        let mut st = JournalState::new();
+        compact_journal_at(
+            &mut st,
+            &path,
+            42,
+            &["F:/c".to_string(), "F:/a".to_string()],
+            Instant::now(),
+        );
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = text.lines();
         assert_eq!(lines.next().unwrap(), format!("{JOURNAL_HEADER} 42"));
@@ -13928,7 +14705,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("journal-v1.txt");
         std::fs::write(&path, format!("{JOURNAL_HEADER} 42\nF:/old1\nF:/old2\n")).unwrap();
-        assert!(reset_journal_at(&path, 42, &[]), "重置写入失败");
+        let mut st = JournalState::new();
+        assert!(reset_journal_at(&mut st, &path, 42, &[], Instant::now()), "重置写入失败");
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,
@@ -13952,7 +14730,8 @@ mod tests {
         let path = dir.join("journal-v1.txt");
         std::fs::write(&path, format!("{JOURNAL_HEADER} 7\nF:/stale\n")).unwrap();
         let pending = vec!["F:/b".to_string(), "F:/a".to_string(), "F:/a".to_string()];
-        assert!(reset_journal_at(&path, 7, &pending));
+        let mut st = JournalState::new();
+        assert!(reset_journal_at(&mut st, &path, 7, &pending, Instant::now()));
         let dirs = journal_replay_at(&path, 7).expect("reset 后日志必须可回放");
         assert_eq!(dirs, vec!["F:/a".to_string(), "F:/b".to_string()], "pending 去重排序保留");
         let _ = std::fs::remove_dir_all(&dir);
@@ -13972,7 +14751,8 @@ mod tests {
         for round in 0..50 {
             // 模拟监听线程：每轮先追加一批脏目录（旧实现里这些行永远留着）。
             std::fs::write(&path, format!("{JOURNAL_HEADER} 42\nF:/dirty{round}\n")).unwrap();
-            assert!(reset_journal_at(&path, 42, &[]));
+            let mut st = JournalState::new();
+            assert!(reset_journal_at(&mut st, &path, 42, &[], Instant::now()));
             let len = std::fs::metadata(&path).unwrap().len();
             assert_eq!(len, header_len, "第 {round} 轮 reset 后 journal 必须只剩头部，实际 {len}");
         }
@@ -16325,6 +17105,31 @@ mod tests {
         assert!(lines.contains("\nlast_repack_ms: 7"), "逐行输出必须带 last_repack_ms");
         assert!(lines.contains("\nlast_compact_ms: 1234"));
         assert!(lines.contains("\nlast_sweep_ms: 9000"));
+        // T1.1x 可观测性：journal 状态与 NEED_FULL_SCAN 必须是 stats 的一等公民
+        // （今天「停滞被误读成修好」的直接原因就是这三个数一个都看不到）。
+        assert!(
+            json.contains("\"journal_bytes\":") && json.contains("\"journal_cap\":"),
+            "JSON 必须暴露 journal_bytes/journal_cap：{json}"
+        );
+        assert!(
+            json.contains("\"journal_base\":") && json.contains("\"dirty_dropped_total\":"),
+            "JSON 必须暴露 journal_base/dirty_dropped_total：{json}"
+        );
+        assert!(
+            json.contains("\"need_full_scan\":true") || json.contains("\"need_full_scan\":false"),
+            "JSON 必须暴露 need_full_scan 布尔：{json}"
+        );
+        // mcp.rs 会 `serde_json::from_str(&stats().to_json())`：追加字段绝不能破坏 JSON 合法性。
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("stats JSON 必须合法：{e}: {json}"));
+        assert!(
+            parsed.get("journal_bytes").is_some() && parsed.get("need_full_scan").is_some(),
+            "新字段必须是合法 JSON 成员：{json}"
+        );
+        assert_eq!(st.journal_cap, JOURNAL_MAX_BYTES, "journal_cap 必须等于硬上限");
+        assert_eq!(st.need_full_scan, NEED_FULL_SCAN.load(Ordering::Relaxed));
+        assert!(lines.contains("\njournal_bytes: "), "逐行输出必须带 journal_bytes");
+        assert!(lines.contains("\nneed_full_scan: "), "逐行输出必须带 need_full_scan");
         *lock() = None;
         STATS_LAST_REPACK_MS.store(0, Ordering::Relaxed);
         STATS_LAST_COMPACT_MS.store(0, Ordering::Relaxed);
@@ -17315,5 +18120,621 @@ mod tests {
         );
         *lock() = None;
     }
-}
 
+    // =====================================================================
+    // T1.1x：journal 有界化 + 脏队列活锁修复 + 入口排除（防御性单测）
+    // =====================================================================
+
+    /// 本组用例会断言「压缩次数」与全局 `NEED_FULL_SCAN`：必须串行。
+    static JOURNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 测试临时目录（默认写到 C:/tmp/rust-seek-w2，可用 RUST_SEEK_TEST_TMP 覆盖）。
+    fn t11x_tmp(tag: &str) -> PathBuf {
+        let base = std::env::var_os("RUST_SEEK_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:/tmp/rust-seek-w2"));
+        let dir = base.join(format!("t11x-{tag}-{}-{}", std::process::id(), now_unix()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 「头部 + n 条唯一目录」的日志正文（用于搭 5MB 级去重脏集）。
+    fn t11x_journal_body(cache_unix: u64, n: usize) -> (String, Vec<String>) {
+        let header = format!("{JOURNAL_HEADER} {cache_unix}");
+        let mut body = String::with_capacity(header.len() + n * 44);
+        body.push_str(&header);
+        body.push('\n');
+        let mut dirs = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = format!("F:/bulk/set{i:08}/child/sub/deeper/leaf");
+            body.push_str(&d);
+            body.push('\n');
+            dirs.push(d);
+        }
+        (body, dirs)
+    }
+
+    /// A/B 验收 1：5MB 去重脏集下连续 append 2000 次，全量压缩次数 ≤ 2。
+    ///
+    /// 旧行为：每次 append 都按「超过 1MB 就压缩」整份重读重写（被测出的 4.4MB × 33 次/秒）；
+    /// 应急补丁缓解了这一点，但没有「文件里已有目录」的去重，重启/每轮刷新仍会重复写。
+    #[test]
+    fn journal_many_appends_on_5mb_dirty_set_compact_at_most_twice() {
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = t11x_tmp("amp");
+        let path = dir.join("journal-v1.txt");
+        let (body, known) = t11x_journal_body(7, 130_000);
+        assert!(
+            body.len() as u64 >= 5 * 1024 * 1024,
+            "夹具必须是 5MB 级去重脏集，实际 {}B",
+            body.len()
+        );
+        std::fs::write(&path, &body).unwrap();
+        let mut st = JournalState::new();
+        let base = Instant::now();
+        let before = TEST_JOURNAL_COMPACTS.load(Ordering::Relaxed);
+        for i in 0..2000usize {
+            // 每批：30 个「已经记过」的目录（不得重复写）+ 35 个新目录（会推高体积）。
+            let mut batch: Vec<String> =
+                (0..30).map(|k| known[(i * 30 + k) % known.len()].clone()).collect();
+            for k in 0..35 {
+                batch.push(format!("F:/bulk/new{i:04}_{k:02}"));
+            }
+            journal_append_at(
+                &mut st,
+                &path,
+                7,
+                &batch,
+                base + Duration::from_millis(i as u64 * 5),
+            );
+        }
+        let compacts = TEST_JOURNAL_COMPACTS.load(Ordering::Relaxed) - before;
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(compacts <= 2, "2000 次 append 只允许 ≤2 次全量压缩，实际 {compacts}");
+        assert!(len <= JOURNAL_MAX_BYTES, "journal 必须被 cap 夹住，实际 {len}B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 验收 2：重启场景 —— 磁盘已有 5MB 存量时，首次 append 不得触发全量重写。
+    ///
+    /// 旧实现的 `AtomicU64::new(0)` 会让重启后首轮退回 1MB 绝对阈值 ⇒ 直接整份重写。
+    #[test]
+    fn journal_restart_inherits_disk_baseline_without_rewrite() {
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = t11x_tmp("restart");
+        let path = dir.join("journal-v1.txt");
+        let (body, _known) = t11x_journal_body(9, 130_000);
+        std::fs::write(&path, &body).unwrap();
+        let before_len = body.len() as u64;
+        let compacts_before = TEST_JOURNAL_COMPACTS.load(Ordering::Relaxed);
+        // 模拟重启：全新的状态（旧实现这里基线为 0）。
+        let mut st = JournalState::new();
+        journal_append_at(
+            &mut st,
+            &path,
+            9,
+            &["F:/fresh/one".to_string(), "F:/fresh/two".to_string()],
+            Instant::now(),
+        );
+        let compacts = TEST_JOURNAL_COMPACTS.load(Ordering::Relaxed) - compacts_before;
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(compacts, 0, "重启后首轮不得全量重写（基线应继承磁盘现长）");
+        assert!(len > before_len, "新增目录必须被追加");
+        assert!(len - before_len < 4096, "只追加两条，实际涨了 {}B", len - before_len);
+        assert_eq!(
+            st.baselines.get(&path).map(|b| b.base_len),
+            Some(before_len),
+            "基线必须等于首次使用时的磁盘长度"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 验收 3：多路径隔离 —— 两个临时目录各自一条基线，互不污染。
+    #[test]
+    fn journal_baselines_are_isolated_per_path() {
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a_dir = t11x_tmp("iso-a");
+        let b_dir = t11x_tmp("iso-b");
+        let pa = a_dir.join("journal-v1.txt");
+        let pb = b_dir.join("journal-v1.txt");
+        let (body_a, _known) = t11x_journal_body(3, 130_000);
+        std::fs::write(&pa, &body_a).unwrap();
+        std::fs::write(&pb, format!("{JOURNAL_HEADER} 3\nF:/b/one\n")).unwrap();
+        let mut st = JournalState::new();
+        let now = Instant::now();
+        journal_append_at(&mut st, &pb, 3, &["F:/b/two".to_string()], now);
+        journal_append_at(&mut st, &pa, 3, &["F:/a/three".to_string()], now);
+        let ba = st.baselines.get(&pa).map(|b| b.base_len).unwrap_or(0);
+        let bb = st.baselines.get(&pb).map(|b| b.base_len).unwrap_or(0);
+        assert!(ba >= 5 * 1024 * 1024, "A 基线应是 5MB 级，实际 {ba}");
+        assert!(bb < 4096, "B 基线不得被 A 的 5MB 污染，实际 {bb}");
+        let _ = std::fs::remove_dir_all(&a_dir);
+        let _ = std::fs::remove_dir_all(&b_dir);
+    }
+
+    /// A 验收 4：冷却 —— 同一台阶 30s 内不得重复压缩；从未压过则可压。
+    #[test]
+    fn journal_compact_due_requires_cooldown() {
+        let now = Instant::now();
+        let base = 2 * 1024 * 1024u64;
+        let len = 3_200_000u64; // 比 2MB 基线涨 1.2MB（>50% 且 >256KB）
+        assert!(journal_compact_due(len, base, None, now), "从未压缩过 ⇒ 可压缩");
+        assert!(
+            journal_compact_due(len, base, Some(now - Duration::from_secs(31)), now),
+            "冷却已过 ⇒ 可压缩"
+        );
+        assert!(
+            !journal_compact_due(len, base, Some(now - Duration::from_secs(5)), now),
+            "30s 内不得重复压缩"
+        );
+        assert!(
+            !journal_compact_due(900 * 1024, base, None, now),
+            "不超过绝对下限（1MB）不压缩"
+        );
+    }
+
+    /// F 验收（审计 D3）：触发阈值必须被 cap 夹住。
+    ///
+    /// 数学冲突：`base >= cap/1.5` 时 `base + max(base/2, 256KB) > cap`，
+    /// 于是「等到超过 trigger」等价于「永远等不到」；与 cap 抢先检查叠加就是永久 trap。
+    #[test]
+    fn journal_compact_trigger_is_clamped_below_cap() {
+        let now = Instant::now();
+        let base = 5_592_406u64; // cap * 2/3 向上取整：再低 1 字节就仍在 cap 之内
+        assert!(base + base / 2 > JOURNAL_MAX_BYTES, "夹具必须落在冲突区");
+        let ceiling = compact_trigger_ceiling();
+        assert!(ceiling < JOURNAL_MAX_BYTES, "触发阈值必须严格低于硬上限");
+        assert!(
+            journal_compact_due(ceiling, base, None, now),
+            "到达被夹住的阈值必须触发压缩（否则 base 接近 cap 时永远不压）"
+        );
+        assert!(!journal_compact_due(ceiling - 1, base, None, now), "未到阈值不压");
+        assert!(
+            journal_compact_due(JOURNAL_MAX_BYTES - 1, base, None, now),
+            "接近 cap 必须触发压缩，不能被 cap 检查抢先"
+        );
+    }
+
+    /// A 缺陷 4/C 验收：journal 接近/超过 cap 时先压缩，而不是 `NEED_FULL_SCAN + return`。
+    #[test]
+    fn journal_over_cap_compacts_instead_of_full_scan() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = t11x_tmp("overcap");
+        let path = dir.join("journal-v1.txt");
+        let line = "F:/dup/a/b/c\n";
+        let n = (JOURNAL_MAX_BYTES as usize / line.len()) + 1000;
+        let mut body = format!("{JOURNAL_HEADER} 11\n");
+        for _ in 0..n {
+            body.push_str(line);
+        }
+        assert!(body.len() as u64 > JOURNAL_MAX_BYTES, "夹具必须超上限");
+        std::fs::write(&path, &body).unwrap();
+        let prev_scan = NEED_FULL_SCAN.load(Ordering::Relaxed);
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        let before = TEST_JOURNAL_COMPACTS.load(Ordering::Relaxed);
+        let mut st = JournalState::new();
+        journal_append_at(
+            &mut st,
+            &path,
+            11,
+            &["F:/real/one".to_string()],
+            Instant::now(),
+        );
+        let compacts = TEST_JOURNAL_COMPACTS.load(Ordering::Relaxed) - before;
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(compacts, 1, "撞上限必须先压缩一次");
+        assert!(len < 4096, "压缩后应只剩头部 + 少量去重目录，实际 {len}B");
+        assert!(
+            !NEED_FULL_SCAN.load(Ordering::Relaxed),
+            "日志溢出不得升级成整盘重扫（A4 缺陷）"
+        );
+        NEED_FULL_SCAN.store(prev_scan, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B 验收：内存缓冲按「4096 条 / 500ms」落盘，且同一目录不会重复写入。
+    #[test]
+    fn journal_buffers_pending_and_flushes_on_threshold() {
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = t11x_tmp("buffer");
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 5\n")).unwrap();
+        let mut st = JournalState::new();
+        let t0 = Instant::now();
+        let d1: Vec<String> = (0..100).map(|i| format!("F:/buf/first{i}")).collect();
+        journal_append_at(&mut st, &path, 5, &d1, t0);
+        let len1 = std::fs::metadata(&path).unwrap().len();
+        assert!(len1 > 100, "首次 append 必须立即落盘（last_flush 为空）");
+        // 500ms 内的后续批次：攒在内存里，不写盘。
+        let d2: Vec<String> = (0..100).map(|i| format!("F:/buf/second{i}")).collect();
+        journal_append_at(&mut st, &path, 5, &d2, t0 + Duration::from_millis(10));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            len1,
+            "500ms 内不得重复写盘"
+        );
+        assert_eq!(st.pending.len(), 100, "缓冲应攒着 100 条");
+        // 4096 条闸门 ⇒ 立即落盘。
+        let big: Vec<String> = (0..4096).map(|i| format!("F:/buf/big{i}")).collect();
+        journal_append_at(&mut st, &path, 5, &big, t0 + Duration::from_millis(20));
+        let len2 = std::fs::metadata(&path).unwrap().len();
+        assert!(len2 > len1, "4096 条闸门必须触发落盘");
+        assert!(st.pending.is_empty(), "落盘后缓冲必须清空");
+        // 已经记过的目录：再 append 不得重复写，也不得进缓冲（去重语义）。
+        journal_append_at(&mut st, &path, 5, &d2, t0 + Duration::from_millis(600));
+        let len3 = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(len3, len2, "已经记过的目录不得重复写（去重）");
+        assert!(st.pending.is_empty(), "已记录的目录不该重新进缓冲");
+        // 超过 500ms ⇒ 时间闸落盘（这批是全新目录）。
+        let d3: Vec<String> = (0..10).map(|i| format!("F:/buf/third{i}")).collect();
+        journal_append_at(&mut st, &path, 5, &d3, t0 + Duration::from_millis(700));
+        assert!(st.pending.is_empty(), "超过 500ms 必须落盘");
+        assert!(std::fs::metadata(&path).unwrap().len() > len3);
+        // 刚落盘之后（<500ms）再来一批：必须攒着，不能丢也不能写。
+        let len4 = std::fs::metadata(&path).unwrap().len();
+        let d4: Vec<String> = (0..10).map(|i| format!("F:/buf/fourth{i}")).collect();
+        journal_append_at(&mut st, &path, 5, &d4, t0 + Duration::from_millis(720));
+        assert_eq!(st.pending.len(), 10, "未到闸门的必须留在缓冲里（不能丢）");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            len4,
+            "未到闸门不得写盘"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E 验收：压缩时把历史 journal 里的排除前缀清掉（94k 行 `F:/cache/temp` 的清理路径）。
+    #[test]
+    fn journal_compact_drops_legacy_excluded_prefixes() {
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ex = crate::searcher::set_test_excluded_prefixes(&["F:/cache/temp"]);
+        let dir = t11x_tmp("legacy");
+        let path = dir.join("journal-v1.txt");
+        let mut body = format!("{JOURNAL_HEADER} 21\n");
+        let mut n = 0usize;
+        while (body.len() as u64) <= JOURNAL_MAX_BYTES {
+            body.push_str(&format!("F:/cache/temp/churn{n:06}/sub/deeper\n"));
+            n += 1;
+        }
+        body.push_str("F:/projects/real/a\n");
+        std::fs::write(&path, &body).unwrap();
+        assert!(n > 100_000, "夹具要有十万级排除目录，实际 {n}");
+        let mut st = JournalState::new();
+        journal_append_at(
+            &mut st,
+            &path,
+            21,
+            &["F:/projects/real/b".to_string()],
+            Instant::now(),
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("F:/cache/temp"), "压缩必须清掉历史排除前缀");
+        assert!(text.contains("F:/projects/real/a"), "非排除目录必须保留");
+        assert!(text.contains("F:/projects/real/b"), "本轮新目录必须写入");
+        assert!(text.len() < 4096, "清理后应只剩少量真实目录，实际 {}B", text.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E 验收：零分配的入口剪枝判定必须与 `is_pruned` 语义等价（不漏也不过度过滤）。
+    #[test]
+    fn dir_key_is_pruned_matches_is_pruned() {
+        let _ex = crate::searcher::set_test_excluded_prefixes(&["F:/cache/temp"]);
+        let cases: [(&str, bool); 6] = [
+            ("F:/cache/temp/a/b", true), // 叶子名不是噪音名，但命中默认排除前缀
+            ("F:/cache/temp2/keep", false), // 同名前缀不得误吃
+            ("C:/Windows/WinSxS/x", true),
+            ("D:/w/node_modules/pkg", true),
+            ("D:/proj/social-auto-upload/src", false),
+            ("F:/projects/real", false),
+        ];
+        for (p, want) in cases {
+            assert_eq!(dir_key_is_pruned(p), want, "dir_key_is_pruned({p})");
+            assert_eq!(is_pruned(Path::new(p)), want, "is_pruned({p})");
+            assert_eq!(
+                dir_key_is_pruned(p),
+                is_pruned(Path::new(p)),
+                "两套判定必须等价：{p}"
+            );
+        }
+    }
+
+    /// E 验收：排除前缀的事件在入口丢弃（不入队、不写 journal），普通目录照常入队。
+    #[test]
+    fn dirty_entry_drops_excluded_prefix_but_keeps_real_dirs() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ex = crate::searcher::set_test_excluded_prefixes(&["F:/cache/temp"]);
+        let _ = take_dirty();
+        let dropped_before = DIRTY_DROPPED.load(Ordering::Relaxed);
+        assert!(
+            !note_dirty_queued("F:/cache/temp/a/b"),
+            "命中排除前缀的目录（叶子名不是噪音名）不得入队"
+        );
+        assert_eq!(pending_backlog(), 0, "被排除的事件不得进脏队列");
+        assert!(
+            DIRTY_DROPPED.load(Ordering::Relaxed) > dropped_before,
+            "因排除被丢弃的事件必须可观测"
+        );
+        assert!(
+            note_dirty_queued("F:/projects/real/sub"),
+            "普通目录必须正常入队（防止过度过滤）"
+        );
+        assert_eq!(pending_backlog(), 1);
+        assert_eq!(take_dirty(), vec!["F:/projects/real/sub".to_string()]);
+    }
+
+    /// D 验收 1：同一目录被 push 3 万次 + 另 5 千个不同目录 ⇒ 长度受控且积压可消费。
+    #[test]
+    fn dirty_queue_dedups_repeated_events_for_same_dir() {
+        let mut q = DirtyQueues::default();
+        for _ in 0..30_000 {
+            assert!(dirty_queue_dir(&mut q, "F:/cache/temp", true));
+        }
+        for i in 0..5_000 {
+            assert!(dirty_queue_dir(&mut q, &format!("F:/churn/{i}"), true));
+        }
+        assert_eq!(q.dirs.len(), 5_001, "同一目录 3 万次事件只能占一个槽位");
+        assert!(q.dirs.len() <= DIRTY_DIRS_MAX, "队列长度不得超过上限");
+        let taken = dirty_take(&mut q);
+        assert_eq!(taken.len(), 5_001, "去重后的积压必须能完整取走");
+        assert!(taken.iter().any(|d| d == "F:/cache/temp"));
+        assert!(q.dirs.is_empty());
+    }
+
+    /// D 验收 2：溢出时**不得清空**已有积压（旧实现 clear + NEED_FULL_SCAN 活锁根源）。
+    #[test]
+    fn dirty_queue_overflow_keeps_backlog_instead_of_clearing() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = NEED_FULL_SCAN.load(Ordering::Relaxed);
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        let mut q = DirtyQueues::default();
+        let mut accepted = 0usize;
+        for i in 0..(DIRTY_DIRS_MAX + 5_000) {
+            if dirty_queue_dir(&mut q, &format!("F:/over/{i}"), true) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(q.dirs.len(), DIRTY_DIRS_MAX, "溢出后不得清空已有积压");
+        assert_eq!(accepted, DIRTY_DIRS_MAX, "溢流事件被折叠，不得再 push");
+        assert!(
+            NEED_FULL_SCAN.load(Ordering::Relaxed),
+            "被折叠的事件必须要求一次全盘巡兜底（不丢正确性）"
+        );
+        let taken = dirty_take(&mut q);
+        assert_eq!(taken.len(), DIRTY_DIRS_MAX, "溢出后已有积压必须还能被消费");
+        NEED_FULL_SCAN.store(prev, Ordering::Relaxed);
+    }
+
+    /// C 验收：积压退避**必须带超时**，否则 NEED_FULL_SCAN 永久挂起（sweeps_deferred=144 的环）。
+    #[test]
+    fn sweep_deferral_has_timeout_ceiling() {
+        let now = 1_700_000_000u64;
+        assert!(!sweep_backlog_deferral(0, 0, now));
+        assert!(
+            !sweep_backlog_deferral(SWEEP_DEFER_BACKLOG, 0, now),
+            "未超阈值不推迟"
+        );
+        assert!(
+            sweep_backlog_deferral(SWEEP_DEFER_BACKLOG + 1, now, now),
+            "刚进入退避 ⇒ 推迟"
+        );
+        assert!(sweep_backlog_deferral(SWEEP_DEFER_BACKLOG + 1, now - 10, now));
+        assert!(
+            !sweep_backlog_deferral(SWEEP_DEFER_BACKLOG + 1, now - SWEEP_DEFER_MAX_SECS, now),
+            "退避超时必须降级放行一次（否则 NEED_FULL_SCAN 永久挂着）"
+        );
+        assert!(!sweep_backlog_deferral(
+            SWEEP_DEFER_BACKLOG + 1,
+            now - SWEEP_DEFER_MAX_SECS - 5,
+            now
+        ));
+    }
+
+    /// D 验收 3（Lead 要求的场景）：churn 速率持续高于 `DIRTY_DIRS_MAX`、全盘巡不可用，
+    /// 若干轮后积压必须有界且能归零、journal 体积有界（收敛不依赖 full scan）。
+    #[test]
+    fn dirty_overflow_converges_without_full_scan() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = t11x_tmp("converge");
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 13\n")).unwrap();
+        let mut st = JournalState::new();
+        let mut q = DirtyQueues::default();
+        let overflow_before = DIRTY_OVERFLOWED.load(Ordering::Relaxed);
+        let mut max_journal = std::fs::metadata(&path).unwrap().len();
+        let mut max_queue = 0usize;
+        let mut now = Instant::now();
+        for round in 0..100usize {
+            // 每轮注入 25,000 个 churn 事件（高于队列上限，必然触发折叠）。
+            for k in 0..25_000usize {
+                let name = format!("F:/churn/d{:05}/leaf", (round * 25_000 + k) % 30_000);
+                dirty_queue_dir(&mut q, &name, true);
+            }
+            max_queue = max_queue.max(q.dirs.len());
+            assert!(
+                q.dirs.len() <= DIRTY_DIRS_MAX,
+                "第 {round} 轮队列超上限：{}",
+                q.dirs.len()
+            );
+            // 一轮刷新：取空脏队列 → 追加 journal → delta 追加成功后 reset。
+            // 全程只走增量路径，不需要（也不允许依赖）全盘巡。
+            let batch = dirty_take(&mut q);
+            journal_append_at(&mut st, &path, 13, &batch, now);
+            let len = std::fs::metadata(&path).unwrap().len();
+            max_journal = max_journal.max(len);
+            assert!(len <= JOURNAL_MAX_BYTES, "第 {round} 轮 journal 超 cap：{len}B");
+            assert!(
+                reset_journal_at(&mut st, &path, 13, &[], now),
+                "delta 追加成功后 reset 必须成功"
+            );
+            let after = std::fs::metadata(&path).unwrap().len();
+            assert!(after < 512, "第 {round} 轮 reset 后应只剩头部，实际 {after}B");
+            now += Duration::from_millis(600);
+        }
+        // churn 停止：再消费若干轮，积压必须归零。
+        for _ in 0..20 {
+            let batch = dirty_take(&mut q);
+            if batch.is_empty() {
+                break;
+            }
+            journal_append_at(&mut st, &path, 13, &batch, now);
+            assert!(reset_journal_at(&mut st, &path, 13, &[], now));
+            now += Duration::from_millis(600);
+        }
+        assert_eq!(q.dirs.len(), 0, "churn 停止后积压必须归零（不依赖 full scan）");
+        assert!(max_queue <= DIRTY_DIRS_MAX, "队列峰值必须有界：{max_queue}");
+        assert!(
+            max_journal <= JOURNAL_MAX_BYTES,
+            "journal 峰值必须有界：{max_journal}B"
+        );
+        assert!(
+            DIRTY_OVERFLOWED.load(Ordering::Relaxed) > overflow_before,
+            "夹具必须真的触发过溢流折叠"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 正确性兜底：外进程压缩/重置日志后，本进程的去重集合必须失效（不得漏记再次变更）。
+    #[test]
+    fn journal_foreign_reset_invalidates_dedup_index() {
+        let _j = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = t11x_tmp("foreign");
+        let path = dir.join("journal-v1.txt");
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 17\n")).unwrap();
+        let mut st = JournalState::new();
+        let t0 = Instant::now();
+        journal_append_at(&mut st, &path, 17, &["F:/x/one".to_string()], t0);
+        assert!(st.journaled.contains("F:/x/one"), "首次写入应记入去重集合");
+        // 另一个进程把日志重置成只剩头部（模拟跨进程 reset/压缩）。
+        std::thread::sleep(Duration::from_millis(1100)); // 保证 mtime 秒级戳变化
+        std::fs::write(&path, format!("{JOURNAL_HEADER} 17\n")).unwrap();
+        // 同一目录再次变更：必须重新写入，否则读者会漏掉这次变更。
+        journal_append_at(&mut st, &path, 17, &["F:/x/one".to_string()], t0 + Duration::from_secs(1));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("F:/x/one"),
+            "外进程重置后必须重新记录同一目录，实际：{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 硬约束验收：既有 12 万行存量日志必须能被新代码原样读回放（格式不变）。
+    ///
+    /// 口径：头部仍是 `#rust-seek-journal v1 <cache_unix>`、其后一行一个目录；
+    /// 新旧混合内容（含旧版本漏进来的排除前缀）都不得让回放失败 —— 过滤只发生在
+    /// 「入队/写日志」这一侧，读侧保持宽容。
+    #[test]
+    fn legacy_123k_line_journal_still_replays() {
+        let _ex = crate::searcher::set_test_excluded_prefixes(&["F:/cache/temp"]);
+        let dir = t11x_tmp("legacy-replay");
+        let path = dir.join("journal-v1.txt");
+        let mut body = format!("{JOURNAL_HEADER} 4242\n");
+        let mut n = 0usize;
+        while n < 120_000 {
+            body.push_str(&format!("F:/cache/temp/churn{n:06}/sub/deeper/leaf/extra\n"));
+            n += 1;
+        }
+        body.push_str("F:/projects/real/one\nF:/projects/real/two\n");
+        std::fs::write(&path, &body).unwrap();
+        // 新鲜度闸门：journal_replay_at 只认 120s 内写过的日志，这里显式写入当前时间。
+        assert!(body.len() > 5 * 1024 * 1024, "夹具必须是 5MB 级存量日志");
+        let dirs = journal_replay_at(&path, 4242).expect("存量日志必须能回放（格式未变）");
+        assert!(dirs.len() >= 120_002, "回放必须读到全部目录，实际 {}", dirs.len());
+        assert!(dirs.iter().any(|d| d == "F:/projects/real/one"));
+        // 入队侧过滤：回放结果里的排除前缀不得进入脏队列。
+        let _ = take_dirty();
+        requeue_dirs_full(dirs);
+        assert_eq!(pending_backlog(), 2, "只有两个真实目录该入队");
+        let queued = take_dirty();
+        assert!(queued.iter().all(|d| !d.starts_with("F:/cache/temp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E 实机探针（默认忽略）：把真实 `journal-v1.txt` 的副本按新入口过滤跑一遍，
+    /// 量化「今天这 12 万行里有多少本来就不该进 journal」。
+    ///
+    /// 运行（release 才有代表性）：
+    /// `cargo test --release --lib live_t11x_real_journal_prune_probe -- --ignored --nocapture`
+    /// 夹具：`C:/tmp/rust-seek-w2/journal-real-copy.txt`（真实文件**只读**复制，绝不改原件）。
+    #[test]
+    #[ignore]
+    fn live_t11x_real_journal_prune_probe() {
+        let _ex = crate::searcher::set_test_excluded_prefixes(&[
+            "C:/cache/temp",
+            "D:/cache/temp",
+            "E:/cache/temp",
+            "F:/cache/temp",
+            "F:/cache/tmp",
+        ]);
+        let path = std::env::var_os("RUST_SEEK_JOURNAL_COPY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:/tmp/rust-seek-w2/journal-real-copy.txt"));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            println!("[probe] 跳过：找不到 {}", path.display());
+            return;
+        };
+        let mut total = 0usize;
+        let mut kept = 0usize;
+        let mut dropped: HashMap<&'static str, usize> = HashMap::new();
+        for line in text.lines().skip(1) {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            total += 1;
+            let key = normalize_dir_key(line);
+            if dir_in_excluded_prefix(&key, &dirty_excluded_prefixes()) {
+                *dropped.entry("excluded-prefix").or_default() += 1;
+            } else if crate::searcher::path_is_system_root(Path::new(&key)) {
+                *dropped.entry("system-root").or_default() += 1;
+            } else if dir_key_is_pruned(&key) {
+                *dropped.entry("noise-dir-name").or_default() += 1;
+            } else {
+                kept += 1;
+            }
+        }
+        println!(
+            "[probe] real journal: total={total} kept={kept} dropped={} ({:.1}%)",
+            total - kept,
+            if total == 0 { 0.0 } else { (total - kept) as f64 * 100.0 / total as f64 }
+        );
+        for (k, v) in &dropped {
+            println!("[probe]   {k}: {v}");
+        }
+        assert!(total > 0, "夹具必须是真实日志");
+        assert!(
+            kept < total,
+            "新入口过滤必须在真实日志上真的丢掉一部分（否则说明过滤没生效）"
+        );
+    }
+
+    /// C 验收：`NEED_FULL_SCAN=true` 不再让增量路径整段跳过（活锁的另一半）。
+    ///
+    /// 旧实现：NEED_FULL_SCAN=true ⇒ refresh_with_mode 直接去 USN/全盘巡，脏队列永远不消费；
+    /// 而全盘巡又被积压退避挡住 ⇒ 死锁。现在先消费脏目录，全盘巡只负责恢复信任。
+    #[test]
+    fn need_full_scan_no_longer_blocks_dirty_drain() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t11x_tmp("drain");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let _ = take_dirty();
+        let prev = NEED_FULL_SCAN.load(Ordering::Relaxed);
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        assert!(note_dirty_queued(&root_key), "脏目录应入队");
+        let (ok, _changed) = refresh_with_mode(&mut index, false);
+        assert!(
+            ok,
+            "NEED_FULL_SCAN=true 时脏目录仍必须被消费（旧实现整段跳过）"
+        );
+        assert_eq!(pending_backlog(), 0, "一轮后积压必须清空");
+        assert!(index.items().len() >= 2, "新文件应已进索引");
+        NEED_FULL_SCAN.store(prev, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+}
