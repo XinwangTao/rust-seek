@@ -427,6 +427,13 @@ static STATE: Mutex<Machine> = Mutex::new(Machine::new());
 /// 自身写 I/O 计量器（全局一份；tick() 每轮更新）。
 static SELF_IO: Mutex<SelfIoMeter> = Mutex::new(SelfIoMeter::new());
 
+/// 测试专用：`force()` 改的是**进程全局**档位，任何依赖 `level()` 的用例
+/// （M2 T2.3 的发布节奏用例）都要与这里的 force 测试互斥，否则并行跑时
+/// 一边 force(Freeze) 一边 force(None) 会把断言随机搅黄。
+/// `cfg(test)` 只影响测试构建，生产代码不存在这把锁。
+#[cfg(test)]
+pub(crate) static FORCE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 // ---------- 自身写 I/O 自省（M2 红线：自身 I/O 压力 EWMA） ----------
 // 既有判定只看整机状态，不看「自己在写多少盘」；而现场写放大恰恰出在自己身上
 //（qos.json/stats.json 1 Hz 重写）。这里补一条独立判据：WriteTransferCount 差分
@@ -1192,6 +1199,8 @@ mod tests {
 
     #[test]
     fn force_overrides_and_clears() {
+        // 全局档位：与依赖 level() 的发布节奏用例互斥（否则并行时被清掉强制态）。
+        let _g = FORCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         force(Some(Level::Freeze));
         assert_eq!(level(), Level::Freeze);
         assert_eq!(level_label(), "freeze");
@@ -1289,6 +1298,8 @@ mod tests {
 
     #[test]
     fn snapshot_json_contract() {
+        // 读全局档位：与 force / 发布节奏用例互斥，避免「tick 后、快照前被别人改档」。
+        let _g = FORCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let reported = tick(); // 真实采样一次
         let text = snapshot_json();
         let v: serde_json::Value = serde_json::from_str(&text)

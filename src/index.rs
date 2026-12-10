@@ -440,6 +440,18 @@ static STATS_FULL_SCANS: AtomicU64 = AtomicU64::new(0);
 static STATS_PUBLISH_COUNT: AtomicU64 = AtomicU64::new(0);
 /// 成功发布缓存的累计字节
 static STATS_PUBLISH_BYTES: AtomicU64 = AtomicU64::new(0);
+/// M2 T2.3：因机器忙（QoS Eco/Freeze）而**推迟发布**的累计次数。
+///
+/// 与 `publish_count` 配对着看：只涨 defer 不涨 count 说明机器长期忙、缓存一直没更新；
+/// 超过 `RUST_SEEK_PUBLISH_MAX_DEFER_SECS` 后会强制放行一次，所以这个数不会无限孤立增长。
+static STATS_PUBLISH_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// M2 T2.3：连续推迟触顶后「强制放行」的累计次数（有界不饿死的观测点）。
+static STATS_PUBLISH_DEFER_BOUNDED: AtomicU64 = AtomicU64::new(0);
+/// M2 T2.3：发布过程中在块边界累计让出的毫秒数（本进程累计）。
+///
+/// 单次发布的让出总额由 `RUST_SEEK_PUBLISH_MAX_PAUSE_MS` 硬限，这个计数器只做观测：
+/// 它涨得很快但 `publish_count` 不涨 = 机器长期 Freeze，发布被拆得很慢。
+static STATS_PUBLISH_PAUSED_MS: AtomicU64 = AtomicU64::new(0);
 /// T1.1a：当前 `index-v1.delta` 里的段数 / 字节数（写者 append 或读者载入时更新）
 static STATS_DELTA_SEGMENTS: AtomicU64 = AtomicU64::new(0);
 static STATS_DELTA_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -2031,6 +2043,12 @@ pub struct IndexStats {
     pub publish_count: u64,
     /// 成功发布缓存的累计字节
     pub publish_bytes: u64,
+    /// M2 T2.3：因机器忙（QoS Eco/Freeze）而推迟发布的累计次数
+    pub publish_deferred: u64,
+    /// M2 T2.3：连续推迟触顶后强制放行的累计次数（有界不饿死）
+    pub publish_deferred_bounded: u64,
+    /// M2 T2.3：发布过程中块边界让出的累计毫秒
+    pub publish_paused_ms: u64,
     /// 最近一次缓存载入耗时（毫秒）。
     /// T1.1g 口径 = mmap + 头解析；v8 可信缓存的后台哈希校验不计入（与查询并发）。
     pub load_ms: u64,
@@ -2126,7 +2144,8 @@ impl IndexStats {
                 "{{\"entries\":{},\"dirs\":{},\"cache_bytes\":{},\"built_unix\":{},",
                 "\"mode\":\"{}\",\"delta_len\":{},\"tombstone_len\":{},",
                 "\"last_refresh_us\":{},\"last_query_us\":{},\"last_scanned\":{},",
-                "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},\"load_ms\":{},",
+                "\"full_scans\":{},\"publish_count\":{},\"publish_bytes\":{},",
+                "\"publish_deferred\":{},\"publish_deferred_bounded\":{},\"publish_paused_ms\":{},\"load_ms\":{},",
                 "\"delta_segments\":{},\"delta_bytes\":{},\"delta_degraded\":{},",
                 "\"compactions\":{},\"delta_compactions\":{},\"overlay_entries\":{},",
                 "\"last_repack_ms\":{},\"last_compact_ms\":{},\"last_sweep_ms\":{},",
@@ -2153,6 +2172,9 @@ impl IndexStats {
             self.full_scans,
             self.publish_count,
             self.publish_bytes,
+            self.publish_deferred,
+            self.publish_deferred_bounded,
+            self.publish_paused_ms,
             self.load_ms,
             self.delta_segments,
             self.delta_bytes,
@@ -2195,7 +2217,7 @@ impl IndexStats {
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2209,6 +2231,9 @@ impl IndexStats {
             self.full_scans,
             self.publish_count,
             self.publish_bytes,
+            self.publish_deferred,
+            self.publish_deferred_bounded,
+            self.publish_paused_ms,
             self.load_ms,
             self.delta_segments,
             self.delta_bytes,
@@ -2292,6 +2317,9 @@ pub fn stats() -> IndexStats {
         full_scans: STATS_FULL_SCANS.load(Ordering::Relaxed),
         publish_count: STATS_PUBLISH_COUNT.load(Ordering::Relaxed),
         publish_bytes: STATS_PUBLISH_BYTES.load(Ordering::Relaxed),
+        publish_deferred: STATS_PUBLISH_DEFERRED.load(Ordering::Relaxed),
+        publish_deferred_bounded: STATS_PUBLISH_DEFER_BOUNDED.load(Ordering::Relaxed),
+        publish_paused_ms: STATS_PUBLISH_PAUSED_MS.load(Ordering::Relaxed),
         load_ms: STATS_LOAD_US.load(Ordering::Relaxed) / 1000,
         delta_segments: STATS_DELTA_SEGMENTS.load(Ordering::Relaxed) as u32,
         delta_bytes: STATS_DELTA_BYTES.load(Ordering::Relaxed),
@@ -2762,8 +2790,36 @@ pub fn persist_if_dirty() {
     let cur = CONTENT_GEN.load(Ordering::SeqCst);
     // 积压（上次 append 失败的操作）也算「没落盘」：否则积压会一直卡到下一次真变更。
     let retry_pending = !DELTA_RETRY_OPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    if SAVED_GEN.load(Ordering::SeqCst) == cur && delta_local_pending() == 0 && !retry_pending {
+    // 「有被推迟的发布」也要继续往下走：delta append 可能把代数追平，但 base 文件
+    // 并没有写出来（见下面的 T2.3 重试入口）。
+    if SAVED_GEN.load(Ordering::SeqCst) == cur
+        && delta_local_pending() == 0
+        && !retry_pending
+        && !publish_defer_pending()
+    {
         return;
+    }
+    // M2 T2.3：忙时被推迟的发布必须有「下一轮维护再试」的入口。首次全盘建库完成时
+    // 的 publish_cache 若被推迟，正常路径（delta append 会把 SAVED_GEN 追平）之后
+    // 就可能再也不整份发布，缓存会长期停在旧快照/根本不存在。
+    // 注意判据是「有被推迟的发布」而不是「代数不等」：delta append 会追平代数，
+    // 但 base 文件并没有写出来。重试入口的忙时门放在被调方之前（大表先过门再
+    // materialize，绝不把一次 700 MB 重写打在忙时）。
+    if publish_pace_enabled() && publish_defer_pending() {
+        let big = lock().as_ref().map_or(false, |ix| delta_refresh_mode(ix));
+        let ok = if big {
+            if publish_pace_allows_start() {
+                compact_and_publish()
+            } else {
+                false
+            }
+        } else {
+            // publish_throttled → publish_cache 自己过同一道忙时门（忙时保留推迟链）。
+            publish_throttled()
+        };
+        if ok {
+            return;
+        }
     }
     // 本线程还攒着没落盘的增量（含上次失败的积压）：先试 append 增量段。
     let ops = delta_take_flush_ops();
@@ -9557,6 +9613,173 @@ fn build_cache_bytes(index: &Index) -> Vec<u8> {
     buf
 }
 
+// ---------- M2 T2.3：发布节奏（忙时推迟 / 块边界让出 / 有界不饿死） ----------
+//
+// 背景（docs/optimization/M2-adaptive-qos.md §4.2.2.b）：T2.3 的设计意图就是
+// 「机器忙时推迟发布」，但此前只做了 1 MB 分块，从未接过 QoS 档位。首次全盘建库 +
+// 发布对前台编译的干扰实测 18.90%（门槛 3%），发布写盘不能再跟前台抢磁盘。
+// 这里补三件事，**全部可一键回退**（`RUST_SEEK_PUBLISH_PACE=0` = 旧行为）：
+//
+//   1) 发布开始前：QoS 是 Eco/Freeze 就 return false，保持脏，下一轮维护再试；
+//   2) 发布过程中：每写完一个 PUBLISH_CHUNK，Freeze 时 sleep 一小段让出 I/O，
+//      单次发布累计让出 ≤ RUST_SEEK_PUBLISH_MAX_PAUSE_MS（默认 5000 ms）；
+//   3) 有界不饿死：连续推迟到 RUST_SEEK_PUBLISH_MAX_DEFER_SECS（默认 600 s）后
+//      必须放行一次，避免机器长期 Eco/Freeze 时缓存永不更新。
+//
+// 不新增线程；暂停只发生在「块与块之间、索引锁已释放」时（写盘线程只持串行发布锁）。
+// 原子性仍由「临时文件 + 原子 rename」保证：暂停期间内容变了就走既有 stale 作废。
+
+/// 发布节奏总开关：`RUST_SEEK_PUBLISH_PACE=0`（或 false/off）回到旧实现。
+fn publish_pace_enabled() -> bool {
+    match std::env::var("RUST_SEEK_PUBLISH_PACE") {
+        Ok(v) => {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+/// 读一个 u64 型发布节奏环境变量（非法/缺失 → 默认值）。
+fn publish_env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+/// 块边界单次让出的毫秒数（默认 2 ms）。上限仍由 [`publish_max_pause_ms`] 兜底。
+fn publish_pause_slice_ms() -> u64 {
+    publish_env_u64("RUST_SEEK_PUBLISH_PAUSE_MS", 2)
+}
+
+/// 单次发布累计让出的硬上限（毫秒，默认 5000）。
+fn publish_max_pause_ms() -> u64 {
+    publish_env_u64("RUST_SEEK_PUBLISH_MAX_PAUSE_MS", 5_000)
+}
+
+/// 连续推迟的硬上限（毫秒，默认 10 分钟）；0 = 不推迟（有界性的边界用例）。
+fn publish_max_defer_ms() -> u64 {
+    publish_env_u64("RUST_SEEK_PUBLISH_MAX_DEFER_SECS", 600).saturating_mul(1_000)
+}
+
+/// 本轮「连续推迟」的起点（进程内单调毫秒；0 = 当前没有推迟链）。
+static PUBLISH_DEFER_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 是否有一次「因忙被推迟、还没补上」的发布。
+///
+/// 不能拿 `SAVED_GEN != CONTENT_GEN` 当判据：delta append 会把 `SAVED_GEN` 追平，
+/// 但被推迟的是 **base 文件**（可能压根没写出来）。标记只在「推迟」时置位、
+/// 在 `publish_to` 成功 rename 后清除，维护轮据此补一次重试入口。
+static PUBLISH_DEFER_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 发布开始前的门决策（纯函数，便于单测覆盖边界）。
+///
+/// - 回退开关关闭 / 档位不忙 → `Proceed`（旧行为）；
+/// - 忙且推迟链未到上限 → `Defer`；
+/// - 忙但已到上限 → `BoundedProceed`（有界不饿死：必须放行一次）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PublishGate {
+    Proceed,
+    Defer,
+    BoundedProceed,
+}
+
+fn publish_gate_decision(
+    level: crate::telemetry::Level,
+    enabled: bool,
+    since_ms: u64,
+    now_ms: u64,
+    max_defer_ms: u64,
+) -> PublishGate {
+    use crate::telemetry::Level;
+    if !enabled {
+        return PublishGate::Proceed;
+    }
+    if level != Level::Eco && level != Level::Freeze {
+        return PublishGate::Proceed;
+    }
+    // 还没有推迟链（since == 0）时从「刚开始等」算起：elapsed = 0。
+    let elapsed = if since_ms == 0 { 0 } else { now_ms.saturating_sub(since_ms) };
+    if elapsed >= max_defer_ms {
+        PublishGate::BoundedProceed
+    } else {
+        PublishGate::Defer
+    }
+}
+
+/// 是否有一条仍在等待的「推迟发布」（维护轮据此补一次重试入口）。
+fn publish_defer_pending() -> bool {
+    PUBLISH_DEFER_PENDING.load(Ordering::Relaxed)
+}
+
+/// 发布开始前的忙时门：`true` = 允许发布，`false` = 推迟（调用方保持脏）。
+///
+/// 只读 QoS 档位（无锁原子读）与进程内单调时钟；不碰磁盘、不建线程。
+fn publish_pace_allows_start() -> bool {
+    if !publish_pace_enabled() {
+        PUBLISH_DEFER_SINCE_MS.store(0, Ordering::Relaxed);
+        PUBLISH_DEFER_PENDING.store(false, Ordering::Relaxed);
+        return true;
+    }
+    // proc_ms() 在进程启动瞬间可能为 0；用 1 当「有推迟链」的起点，避免被当成没有链。
+    let now = proc_ms().max(1);
+    let since = PUBLISH_DEFER_SINCE_MS.load(Ordering::Relaxed);
+    match publish_gate_decision(
+        crate::qos::level(),
+        true,
+        since,
+        now,
+        publish_max_defer_ms(),
+    ) {
+        PublishGate::Proceed => {
+            PUBLISH_DEFER_SINCE_MS.store(0, Ordering::Relaxed);
+            true
+        }
+        PublishGate::Defer => {
+            if since == 0 {
+                PUBLISH_DEFER_SINCE_MS.store(now, Ordering::Relaxed);
+            }
+            // 标记「base 还没补上」：即使 delta append 之后把代数追平，维护轮也要重试。
+            PUBLISH_DEFER_PENDING.store(true, Ordering::Relaxed);
+            STATS_PUBLISH_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        PublishGate::BoundedProceed => {
+            PUBLISH_DEFER_SINCE_MS.store(0, Ordering::Relaxed);
+            STATS_PUBLISH_DEFER_BOUNDED.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+}
+
+/// 块边界让路：Freeze 时 sleep 一小段，累计不超过单次发布上限。
+///
+/// 调用点在 `publish_to` 的「每写完一个 PUBLISH_CHUNK」处：此时索引锁已释放、
+/// 只有串行发布锁在手；暂停不会破坏代数一致性（内容变了下次循环就作废重来）。
+fn publish_yield_at_chunk_boundary(paused_ms: &mut u64) {
+    if !publish_pace_enabled() {
+        return;
+    }
+    if crate::qos::level() != crate::telemetry::Level::Freeze {
+        return;
+    }
+    let cap = publish_max_pause_ms();
+    if *paused_ms >= cap {
+        return;
+    }
+    let slice = publish_pause_slice_ms().min(cap - *paused_ms);
+    if slice == 0 {
+        return;
+    }
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_millis(slice));
+    // 用真实耗时记账（sleep 可能被调度器拖长），上限是「请求预算」的硬限。
+    let slept = (t.elapsed().as_millis() as u64).max(1);
+    *paused_ms = (*paused_ms).saturating_add(slept);
+    STATS_PUBLISH_PAUSED_MS.fetch_add(slept, Ordering::Relaxed);
+}
+
 /// 发布当前内存索引到缓存文件。调用方**不得持有** INDEX 锁。
 ///
 /// 三条不变量：
@@ -9565,6 +9788,12 @@ fn build_cache_bytes(index: &Index) -> Vec<u8> {
 /// 3. 成功后只能把 `SAVED_GEN` 推进到这份字节的代数，**绝不能**读「此刻最新」代数——
 ///    写盘期间若又发生刷新，读最新代数会把旧字节标成新内容已保存，之后永不补写。
 fn publish_cache() -> bool {
+    // M2 T2.3：机器忙（QoS Eco/Freeze）时先别写盘——保持脏，下一轮维护再试。
+    // 有界：连续推迟到上限后强制放行一次（见 publish_pace_allows_start）。
+    // 放在最前面：推迟时连缓存路径/发布租约都不碰（零磁盘、零锁文件）。
+    if !publish_pace_allows_start() {
+        return false;
+    }
     let Some(path) = cache_path() else { return false };
     // 跨进程发布租约：同一时刻只让一个进程写整份缓存。
     // 否则 N 个写者各写一份 400MB：临时峰值翻倍、磁盘队列堆深，还会互相盖旧快照。
@@ -9650,6 +9879,8 @@ fn publish_to(path: &Path) -> bool {
     // 只 write 不 fsync 的话，400MB 脏页由系统惰性写者按正常优先级刷盘，
     // 后台档等于白降。分块落盘把这段写回压回本线程的低优先级 I/O。
     let mut since_sync = 0usize;
+    // M2 T2.3：单次发布的块边界让出累计（毫秒，硬上限由 publish_max_pause_ms 给）。
+    let mut paused_ms = 0u64;
 
     // 任一步失败或发现内容已变：删掉半个临时文件，保持脏，下一轮重试。
     macro_rules! give_up {
@@ -9705,6 +9936,9 @@ fn publish_to(path: &Path) -> bool {
                     give_up!("sync", Some(e));
                 }
             }
+            // M2 T2.3：每写完一个块就给前台一次让路机会（只在 Freeze 档 sleep）。
+            // 暂停期间若内容变了，下一次循环的 CONTENT_GEN 检查会让整份作废重试。
+            publish_yield_at_chunk_boundary(&mut paused_ms);
         }
         let pad = pads[i];
         if pad > 0 {
@@ -9773,6 +10007,8 @@ fn publish_to(path: &Path) -> bool {
     write_exclusion_stamp(path);
     // 单调推进：即使有更旧的写迟到，也不能把「已保存代数」拉回去
     SAVED_GEN.fetch_max(snapshot_gen, Ordering::SeqCst);
+    // M2 T2.3：base 已经写出来了，之前因忙推迟的那次发布不再需要补。
+    PUBLISH_DEFER_PENDING.store(false, Ordering::Relaxed);
     STATS_PUBLISH_COUNT.fetch_add(1, Ordering::Relaxed);
     STATS_PUBLISH_BYTES.fetch_add(written, Ordering::Relaxed);
     LAST_PUBLISH_UNIX.store(now_unix(), Ordering::Relaxed);
@@ -12165,6 +12401,359 @@ mod tests {
         CONTENT_GEN.store(0, Ordering::SeqCst);
         SAVED_GEN.store(0, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- M2 T2.3：发布节奏（忙时推迟 / 块边界让出 / 有界不饿死） ----------
+
+    /// 全局 QoS 档位是进程级状态：发布节奏用例必须与 qos 自己的 force 用例互斥。
+    fn qos_force_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::qos::FORCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 用例收尾把档位恢复自动并清掉推迟链（panic 展开也会跑 Drop）。
+    struct PublishPaceGuard;
+
+    impl Drop for PublishPaceGuard {
+        fn drop(&mut self) {
+            crate::qos::force(None);
+            let _ = crate::qos::tick();
+            PUBLISH_DEFER_SINCE_MS.store(0, Ordering::Relaxed);
+            PUBLISH_DEFER_PENDING.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// 发布节奏用例的隔离根目录（当 LOCALAPPDATA 用：cache_path / 发布租约 /
+    /// 发布戳 / journal 全落在里面，绝不碰真实 `%LOCALAPPDATA%\rust-seek`）。
+    fn pace_isolated_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-seek-pace-{}-{}-{}",
+            tag,
+            std::process::id(),
+            CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 纯决策：忙时推迟 / 回退开关 / 上限边界（0 秒 = 必然发布）。
+    #[test]
+    fn publish_gate_decisions_are_bounded() {
+        use crate::telemetry::Level;
+        const MIN: u64 = 600_000;
+        assert_eq!(
+            publish_gate_decision(Level::Balanced, true, 0, 1_000, MIN),
+            PublishGate::Proceed,
+            "不忙时必须照旧发布"
+        );
+        assert_eq!(
+            publish_gate_decision(Level::Eco, true, 0, 1_000, MIN),
+            PublishGate::Defer,
+            "Eco 也必须让路"
+        );
+        assert_eq!(
+            publish_gate_decision(Level::Freeze, true, 1_000, 599_999, MIN),
+            PublishGate::Defer,
+            "未到上限必须继续推迟"
+        );
+        assert_eq!(
+            publish_gate_decision(Level::Freeze, true, 1_000, 601_000, MIN),
+            PublishGate::BoundedProceed,
+            "到上限必须强制放行（有界不饿死）"
+        );
+        assert_eq!(
+            publish_gate_decision(Level::Freeze, true, 0, 0, 0),
+            PublishGate::BoundedProceed,
+            "上限=0 必须直接发布"
+        );
+        assert_eq!(
+            publish_gate_decision(Level::Freeze, false, 0, 0, MIN),
+            PublishGate::Proceed,
+            "回退开关关闭时必须是旧行为"
+        );
+    }
+
+    /// 忙时推迟：Freeze 下 publish_cache 返回 false、内容保持脏、stats 记录；
+    /// 档位恢复后下一轮能成功发布且文件可载入。
+    #[test]
+    fn publish_pace_defers_under_freeze_and_recovers() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let iso = pace_isolated_dir("defer");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        let path = iso.join("rust-seek").join("index-v1.bin");
+
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(7, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        PUBLISH_DEFER_SINCE_MS.store(0, Ordering::Relaxed);
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+
+        let before = stats().publish_deferred;
+        assert!(!publish_cache(), "Freeze 下发布必须被推迟（保持脏）");
+        let after = stats().publish_deferred;
+        assert_eq!(after, before + 1, "stats.publish_deferred 必须记录这次推迟");
+        assert!(
+            stats().to_json().contains("\"publish_deferred\":"),
+            "publish_deferred 必须出现在 stats JSON（可观测）"
+        );
+        assert!(publish_defer_pending(), "被推迟的发布必须留下「待补发」标记");
+        assert_eq!(SAVED_GEN.load(Ordering::SeqCst), 0, "推迟不得推进已保存代数");
+        assert_ne!(
+            SAVED_GEN.load(Ordering::SeqCst),
+            CONTENT_GEN.load(Ordering::SeqCst),
+            "推迟后内容必须仍是脏的"
+        );
+        assert!(!path.exists(), "推迟发生在写盘之前，不得产生缓存文件");
+
+        // 机器恢复（用 forced Balanced 模拟）：下一轮必须能把积压发布出去。
+        crate::qos::force(Some(crate::telemetry::Level::Balanced));
+        assert!(publish_cache(), "恢复后下一轮必须能成功发布");
+        assert!(path.exists(), "发布必须落盘");
+        assert_eq!(SAVED_GEN.load(Ordering::SeqCst), 7);
+        assert!(!publish_defer_pending(), "发布成功后「待补发」标记必须清掉");
+        let back = load_cache_from(&path).expect("发布出来的缓存必须可载入");
+        assert_eq!(back.items().len(), 3);
+        drop(back);
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        drop(env_guard);
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    /// 块边界暂停：Freeze 下每写完一个 PUBLISH_CHUNK 让出，发布仍能完成且可载入。
+    #[test]
+    fn publish_pauses_at_chunk_boundary_under_freeze_and_completes() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _slice = EnvGuard::set("RUST_SEEK_PUBLISH_PAUSE_MS", "10");
+        let _cap = EnvGuard::set("RUST_SEEK_PUBLISH_MAX_PAUSE_MS", "2000");
+        let (dir, path) = test_cache_path("pace-freeze");
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(3, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+
+        let before = stats().publish_paused_ms;
+        assert!(publish_to(&path), "Freeze 下块边界停顿后仍必须发布成功");
+        let after = stats().publish_paused_ms;
+        assert!(
+            after > before,
+            "Freeze 下必须在块边界真实让出 I/O：{before} -> {after} ms"
+        );
+        assert_eq!(SAVED_GEN.load(Ordering::SeqCst), 3);
+        let back = load_cache_from(&path).expect("暂停后写出的缓存必须可载入");
+        assert_eq!(back.items().len(), 3);
+        drop(back);
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单次发布的让出总额有硬上限：slice=100ms / cap=150ms 时 4 个块最多只让 150ms，
+    /// 不会变成 4×100ms。
+    #[test]
+    fn publish_pause_budget_is_hard_capped() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _slice = EnvGuard::set("RUST_SEEK_PUBLISH_PAUSE_MS", "100");
+        let _cap = EnvGuard::set("RUST_SEEK_PUBLISH_MAX_PAUSE_MS", "150");
+        let (dir, path) = test_cache_path("pace-cap");
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(2, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+
+        let before = stats().publish_paused_ms;
+        assert!(publish_to(&path), "带暂停上限的发布必须成功");
+        let slept = stats().publish_paused_ms - before;
+        assert!(slept >= 150, "至少要让出预算内的 150 ms，实测 {slept} ms");
+        assert!(
+            slept < 400,
+            "4 个块若都按 100 ms 让就会 >400 ms；上限必须生效，实测 {slept} ms"
+        );
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 暂停期间内容变更：整份作废（既有 stale 语义），不残留 *.tmp。
+    #[test]
+    fn publish_stale_during_pause_discards_and_leaves_no_tmp() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _slice = EnvGuard::set("RUST_SEEK_PUBLISH_PAUSE_MS", "1500");
+        let _cap = EnvGuard::set("RUST_SEEK_PUBLISH_MAX_PAUSE_MS", "5000");
+        let (dir, path) = test_cache_path("pace-stale");
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(11, Ordering::SeqCst);
+        SAVED_GEN.store(11, Ordering::SeqCst);
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+
+        let publish_path = path.clone();
+        let worker = std::thread::spawn(move || publish_to(&publish_path));
+
+        // 等临时文件出现（发布已经真正开始写盘）后再进入暂停窗口。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_tmp = false;
+        while Instant::now() < deadline {
+            if std::fs::read_dir(&dir).ok().is_some_and(|rd| {
+                rd.flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            }) {
+                saw_tmp = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_tmp, "发布应已开始：目录里没看到临时文件");
+        std::thread::sleep(Duration::from_millis(100)); // 让它进入块边界暂停
+        CONTENT_GEN.fetch_add(1, Ordering::SeqCst); // 暂停期间内容变了
+
+        assert!(!worker.join().unwrap(), "暂停期间内容变更 ⇒ 整份作废，不能返回成功");
+        let tmp_left = std::fs::read_dir(&dir).ok().is_some_and(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        });
+        assert!(!tmp_left, "作废必须删掉临时文件，不能残留 *.tmp");
+        assert_eq!(SAVED_GEN.load(Ordering::SeqCst), 11, "作废不得推进已保存代数");
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有界性：推迟上限设 0 ⇒ 即使 Freeze 也必然发布（记录一次「触顶放行」）。
+    #[test]
+    fn publish_defer_limit_zero_always_publishes_under_freeze() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _limit = EnvGuard::set("RUST_SEEK_PUBLISH_MAX_DEFER_SECS", "0");
+        let iso = pace_isolated_dir("bounded");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        let path = iso.join("rust-seek").join("index-v1.bin");
+
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(5, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        PUBLISH_DEFER_SINCE_MS.store(0, Ordering::Relaxed);
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+
+        let deferred_before = stats().publish_deferred;
+        let bounded_before = stats().publish_deferred_bounded;
+        assert!(publish_cache(), "推迟上限=0 时必须直接发布（有界不饿死）");
+        let st = stats();
+        assert_eq!(st.publish_deferred, deferred_before, "上限=0 不应产生推迟");
+        assert_eq!(
+            st.publish_deferred_bounded,
+            bounded_before + 1,
+            "必须记录一次「触顶放行」"
+        );
+        assert!(path.exists());
+        assert_eq!(SAVED_GEN.load(Ordering::SeqCst), 5);
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        drop(env_guard);
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    /// 回退开关：RUST_SEEK_PUBLISH_PACE=0 时 Freeze 也照旧发布、不推迟、不暂停。
+    #[test]
+    fn publish_pace_off_restores_old_behavior_under_freeze() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _off = EnvGuard::set("RUST_SEEK_PUBLISH_PACE", "0");
+        let iso = pace_isolated_dir("off");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        let path = iso.join("rust-seek").join("index-v1.bin");
+
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(4, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+
+        let deferred_before = stats().publish_deferred;
+        let paused_before = stats().publish_paused_ms;
+        assert!(publish_cache(), "回退开关下 Freeze 也必须照旧发布");
+        let st = stats();
+        assert_eq!(st.publish_deferred, deferred_before, "回退后不得记录推迟");
+        assert_eq!(st.publish_paused_ms, paused_before, "回退后不得在块边界暂停");
+        assert!(path.exists());
+        assert_eq!(SAVED_GEN.load(Ordering::SeqCst), 4);
+        let back = load_cache_from(&path).expect("回退路径发布出来的缓存必须可载入");
+        assert_eq!(back.items().len(), 3);
+        drop(back);
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        drop(env_guard);
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    /// 有界不饿死的重试入口：首次建库的发布被推迟后，维护轮 persist_if_dirty
+    /// 必须在到上限时补发一次（否则正常路径可能长期不触发整份发布）。
+    #[test]
+    fn publish_defer_retry_hook_publishes_from_maintenance_round() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = qos_force_test_lock();
+        let _auto = PublishPaceGuard;
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let iso = pace_isolated_dir("retry");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let env_guard = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        let _secs = EnvGuard::set("RUST_SEEK_PUBLISH_SECS", "0"); // 取消 120 s 发布节流
+        let _limit = EnvGuard::set("RUST_SEEK_PUBLISH_MAX_DEFER_SECS", "0"); // 「已到上限」
+        let path = iso.join("rust-seek").join("index-v1.bin");
+
+        *lock() = Some(Box::new(tiny_index()));
+        CONTENT_GEN.store(5, Ordering::SeqCst);
+        SAVED_GEN.store(5, Ordering::SeqCst); // 模拟 delta append 已把代数追平
+        PUBLISH_DEFER_SINCE_MS.store(1, Ordering::Relaxed); // 模拟已有的推迟链
+        PUBLISH_DEFER_PENDING.store(true, Ordering::Relaxed); // 有待补发的 base
+        crate::qos::force(Some(crate::telemetry::Level::Freeze));
+        DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst); // 排除尾部兜底发布路径
+
+        let publish_before = stats().publish_count;
+        persist_if_dirty();
+        assert!(
+            stats().publish_count > publish_before,
+            "推迟链到上限后，维护轮必须把挂起的发布补出去（即使代数已被 delta 追平）"
+        );
+        assert!(path.exists(), "维护轮补发的发布必须落盘");
+        assert!(
+            load_cache_from(&path).is_some(),
+            "维护轮补发的缓存必须可载入"
+        );
+
+        *lock() = None;
+        CONTENT_GEN.store(0, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+        PUBLISH_DEFER_PENDING.store(false, Ordering::Relaxed);
+        drop(env_guard);
+        let _ = std::fs::remove_dir_all(&iso);
     }
 
     // ---------- 缓存格式：序列化/压缩 ----------

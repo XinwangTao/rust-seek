@@ -120,7 +120,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - **可观测性**：`--stats` / MCP `index_stats` 新增 `pending_dirty`、`refresh_rounds`、`drain_rounds`、`last_window_ms`、`keeper_wakes`、`slot_busy`、`refresh_skipped`、`rate_limited`、`churn_cooling`、`sweeps_deferred`、`query_lock_us`、`query_lock_max_us`。
 - **QoS**：采样与维护节奏解耦（1 s 采样），高负载降档 / 恢复升档进入秒级。
 
-**已知取舍**：写者 CPU 与外部真实写入量成正比（索引实时性的固有成本）；临时/缓存子树默认不可搜。
+**已知取舍**：写者 CPU 与外部真实写入量成正比（索引实时性的固有成本）；临时/缓存子树默认不可搜；**首次全盘建库期间对前台编译的干扰仍未达标**（实测 3.89%–20.94%，红线 3%，归因是元数据 `stat` 巡的读 I/O + CPU，不是发布写盘；稳态增量场景已实测 −0.39%/−2.46% 达标）。详见 `docs/optimization/M2-adaptive-qos.md` §4 与 `FINAL-ACCEPTANCE.md` §42。
 
 ---
 
@@ -357,6 +357,10 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
 - **限速**：后台每枚举一个目录按目标速率让出磁盘（`RUST_SEEK_BG_DIRS_PER_SEC`，默认 30000/秒，0 关闭）
 - **缓存发布限流**：整份索引约 765MB，之前「有脏目录就每 30 秒重写一次」= 常驻 25MB/s 写盘；
   现在定时发布最小间隔 120 秒（`RUST_SEEK_PUBLISH_SECS` 可调），建库完成仍立即落盘
+- **发布节奏（T2.3）**：QoS 进 Eco/Freeze 时**推迟整份发布**（保持脏、零磁盘），Freeze 时每写完
+  1 MB 就在块边界让出 2 ms（单次发布累计 ≤ 5 s，`RUST_SEEK_PUBLISH_PAUSE_MS` /
+  `RUST_SEEK_PUBLISH_MAX_PAUSE_MS`）；连续推迟 ≥ 600 s 后强制放行一次，保证不饿死
+  （`RUST_SEEK_PUBLISH_MAX_DEFER_SECS`）；`RUST_SEEK_PUBLISH_PACE=0` 一键回退旧行为
 - **前台搜索（含 MCP 与 IDE 触发）**：只降到 `THREAD_PRIORITY_BELOW_NORMAL`，
   并发封顶 16 条——机器保持可用，搜索速度基本不变
 - **维护心跳不中断**：维护工作放到独立的后台线程，主循环在它干活期间每 10 秒跳一次心跳，

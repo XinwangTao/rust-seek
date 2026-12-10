@@ -769,3 +769,44 @@ M1 判绿（含一条精度受限说明）。M2 仍为“条件满足”，待 �
 
 > 备注：重启后 catch-up 期间（约 1–2 分钟）零命中 P95 可能短暂越线（本次 33 ms，远低于早期 7.5 s 级）。
 > 这是「重启即用」与「立即全量对账」之间的固有取舍：索引先带旧快照服务，后台把 journal 补齐。
+
+## 42. 第 17 轮：M2 发布节奏（T2.3）与首次建库干扰归因
+
+### 42.1 问题
+
+`M2-adaptive-qos.md` §4 的「干扰对照实验」长期只有冷启动口径，测到的是**首次全盘建库**（2.2，实测 18.90%）；而真正的红线（2.1 稳态增量巡 + 发布 ≤ 3%）因为脚本不支持播种，从未被测过。同时 T2.3「忙时推迟发布」在设计里写了、实现里没落地：`publish_cache` 只做了 1 MB 分块，从未接过 QoS 档位。
+
+### 42.2 改动
+
+- **测量装置**（`scripts/acceptance/qos_interference.ps1`，+907/−115；新增 `qos_attribution_sampler.ps1`）：新增 `-SeedMode auto|real-cache|none` 稳态播种（真实缓存只读探测，MAGIC 过旧时在 `$DataRoot\seed` 派生一份当前 exe 认的收敛基座，30 分钟复用）、按秒 CPU/IO 归因采样（整机 `PhysicalDisk/_Total` raw 计数器手工差分 + 进程 `Read/WriteTransferCount`，取不到记 `null` 不中断）、`RUST_SEEK_QOS_FORCE=freeze` 控制组；JSON 升 schema v2，退出码语义不变（0/1/2）。只写 `$DataRoot`（默认 `C:\tmp\rust-seek-qos`），真实 `%LOCALAPPDATA%\rust-seek` 只读；清理先校验解析后的绝对路径 + `run-<时间戳>-<pid>` 叶子名 + `DataRoot` 前缀。
+- **发布节奏 T2.3**（`src/index.rs`，+595；`src/qos.rs` 仅加 `cfg(test)` 测试锁）：忙时门（Eco/Freeze 推迟、保持脏、零磁盘）、块边界让出（Freeze 时每 1 MB 块 sleep 2 ms，单次发布累计 ≤ 5 s）、有界不饿死（连续推迟 ≥ 600 s 强制放行；维护轮 `persist_if_dirty` 用「有被推迟的发布」标记而非代数差做重试入口）、回退开关 `RUST_SEEK_PUBLISH_PACE=0`。新增 8 个单测。
+- 未改 `src/telemetry.rs`、未新增线程、未引入持锁长任务（暂停发生在索引锁外）、未写真实用户目录、未改任何 QoS 阈值。
+
+### 42.3 实测（verifier 独立复跑，exe `sha256=90F93418…`，32 核）
+
+| # | 命令 | 结果 | exit |
+|---|---|---|---|
+| 1 | `qos_interference.ps1 -Samples 5 -SkipBuild -SeedMode none`（冷启动） | BASELINE 3217.0（n=10）/ INTERFERENCE 3342.0（n=5）/ **+3.89%**；rs_cpu 中位 1.97 峰 4.30 核；整机读 11.84 vs 写 9.54 MB/s、忙读 552% vs 忙写 3.18%；控制组 8.67% | **1** |
+| 2 | 同上，再跑一次（冷启动） | BASELINE 3252.9 / INTERFERENCE 3609.2 / **+10.95%**；rs_cpu 中位 4.655 峰 5.73 核；整机读 20.54 vs 写 0.93 MB/s、忙读 153% vs 忙写 1.06%；控制组 9.28% | **1** |
+| 3 | `qos_interference.ps1 -Samples 5 -SkipBuild -SeedMode real-cache`（稳态） | BASELINE 3397.3（n=10）/ INTERFERENCE 3313.9（n=5）/ **−2.46%**；`STEADY_STATE=True`、`seed_source=derived-cache`、`seed_rejected=CACHE_MAGIC_V6_UNSUPPORTED`；rs_cpu 中位 0.078 核；整机写 8.33 MB/s 却零拖慢；控制组 8.38% | **0** |
+| 4 | `qos_interference.ps1 -Samples 2 -SkipBuild -SeedMode real-cache`（分辨率对照） | BASELINE 3853.0（n=4）/ INTERFERENCE 3267.9（n=2）/ **−15.19%**（假阴性，与 n=5 的 −2.46% 同号但幅度失真） | 0 |
+| 5 | `run-gate.ps1 -SkipBuild`（原样口径） | `GATE UNMEASURABLE`：真实缓存 MAGIC v6 → 当前 exe 判废 → 全盘重建 117 s 超过默认 `-SettleTimeoutSec 90`（`REASON: 索引 90s 内未收敛`），**不是回归** | **2** |
+| 6 | `run-gate.ps1 -SkipBuild -SettleTimeoutSec 300` | `GATE PASSED`，SETTLED ~117 s、entries=8,000,000、`REAL_CACHE=unchanged`；`CPU_PCT_MACHINE=4.94`、`CPU_CORES_P75=1.463`、`WRITE_MB_S=0.0001`、journal 净增长 7,737 B（有回落）、liveness 通过；`SYS_CPU=28.8% > 15%` ⇒ **CPU 仅 advisory、未据此判红** | **0** |
+| 7 | `cargo test --release --lib` | **456 passed / 0 failed / 29 ignored**（14.17 s） | **0** |
+| 8 | `cargo build --release --locked --bins` | `Finished release`，exe `90F93418…`（10,830,336 B） | **0** |
+
+`git diff` 审查：改动只落在 `src/index.rs`、`src/qos.rs`、`scripts/acceptance/qos_interference.ps1`（+新增 `qos_attribution_sampler.ps1` 未跟踪文件）；无调试残留（仅 `RUST_SEEK_DEBUG` 既有守卫）、生产路径未新增 `unwrap`、四条不变量（串行发布 / `SAVED_GEN` 用快照代数推进 / 跨进程发布租约 / 临时文件 + 原子 rename）均未被破坏；测试用 `%TEMP%` 隔离目录 + `LOCALAPPDATA` 覆写，收尾 `Drop` 恢复档位并删目录。
+
+### 42.4 结论
+
+- **2.1 稳态口径：PASS**（两轮独立：−0.39% / −2.46%，`STEADY_STATE=True`）。这是 M2 第一条真正被测过的「日常场景」红线。
+- **2.2 首次全盘建库：FAIL，仍未达 3%**（本轮 3.89% / 10.95%，历史 20.94%）。归因已实测：主因是**元数据 `stat` 巡的读 I/O + CPU**（进程 Read/WriteTransferCount ≈ 0、整机忙读 153–552% vs 忙写 1–3%、稳态写盘更高却零拖慢），**发布写盘不是主因**。
+- **T2.3 发布节奏：已实现、可一键回退、门禁与单测通过**，但按归因它治的是次要路径，**不声称**修掉 2.2。
+- **不改口径、不改数字**：三轮冷启动数字原样保留，`exit 1` 是正确行为。
+
+### 42.5 仍开放
+
+1. **首次建库干扰（3.89%–20.94%）**：需要产品决策——自动 QoS 在 32 核机器上要整机 CPU ≥70% 才进 Eco，而建库期只吃 13%–20% 整机 CPU ⇒ 自动档位全程停在 Balanced，T2.3 的忙时门与暂停都不触发。可选方向：给「首次建库」单独一档（不按整机 CPU 判定）、建库期主动限速 stat、或明确接受该缺口。**未自行改阈值。**
+2. **测量分辨率**：3% 阈值与相位漂移（±10%）同阶；`-Samples 2` 可给出 −15.19% 的假阴性。判定必须 `-Samples ≥ 5`，若要 3% 级分辨力，需要把采样改成「有/无干扰交替 A/B」而不是「先基线后干扰」。
+3. **`run-gate.ps1` 的播种路径没有 MAGIC 校验**：真实缓存是 v6（当前 exe 只认 v8/v7/v5/v4），默认 `-SettleTimeoutSec 90` 会把「全盘重建」误当「未收敛」→ exit 2。建议后续给 gate 的播种加与 qos 脚本相同的只读探测 + 派生逻辑（或把默认 settle 超时提到 ≥180 s）。
+4. **本机背景噪声大**：`SYS_CPU=28.8%`（第三方进程 ztsmedr/flix 等长期占核），本轮 CPU 红线只能 advisory，无法给出干净的「空闲自身 CPU ≤ 2%」判定。
