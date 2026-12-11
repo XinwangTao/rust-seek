@@ -434,6 +434,261 @@ pub fn path_is_user_library_noise(_path: &Path) -> bool {
     false
 }
 
+// ---------- 路径级「用户缓存」排除（Windows，T1.1s） ----------
+//
+// 与 SKIP_DIRS 的分工：SKIP_DIRS 是「目录名、任意层级」匹配（排 `.rustup` 就整棵剪掉，
+// `.rustup\toolchains` 里的 rust-src 也没了）；这一层按「根 + 相对路径组件」判定，只排
+// 持续被写入的缓存子树，保留 `.rustup\toolchains`、`go\pkg\mod` 源码、`%APPDATA%\Code\User`。
+//
+// 为什么挂在 `path_in_noise_dir*` 而不是另起调用点：journal 入口（index.rs 的
+// `dir_key_is_pruned`）与遍历/建库共用这两个判定，挂在这里才能一处改、三处生效。
+// 实测的残余成本（2026-12-11：churn 窗口 ~400 事件/秒，CPU +0.11 核）正落在
+// 「watcher 事件摄取 + 逐事件剪枝判定」上，入口剪掉是唯一能治本的位置。
+
+/// 用户缓存噪声的三个根。显式传入而不是在判定函数里读 env：
+/// 单测用合成根（如 `C:\Users\x`）即可，不依赖本机真实 home / 盘符
+/// （与 `compose_prefixes` 的 drives 参数同一取舍）。
+#[cfg(windows)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UserCacheRoots {
+    pub home: Option<std::path::PathBuf>,
+    pub local_app_data: Option<std::path::PathBuf>,
+    pub app_data: Option<std::path::PathBuf>,
+}
+
+/// 相对 `%USERPROFILE%` 的缓存子树（每段小写，匹配时大小写不敏感）。
+#[cfg(windows)]
+const HOME_CACHE_RULES: &[&[&str]] = &[
+    // rustup 的解包临时目录 / 组件下载缓存；**toolchains 保留**（含 rust-src）
+    &[".rustup", "tmp"],
+    &[".rustup", "downloads"],
+    // Go module 下载缓存；`go\pkg\mod` 下的源码保留
+    &["go", "pkg", "mod", "cache"],
+    // bun 包缓存；`.bun\install` 其余（bin 等）保留
+    &[".bun", "install", "cache"],
+    // crate 源码/索引缓存（.cargo\bin 等保留）
+    &[".cargo", "registry"],
+    // npm 内容寻址缓存
+    &[".npm", "_cacache"],
+];
+
+/// 相对 `%LOCALAPPDATA%` 的缓存子树。
+#[cfg(windows)]
+const LOCAL_APP_DATA_CACHE_RULES: &[&[&str]] = &[&["temp"], &["npm-cache"], &["pip", "cache"]];
+
+/// 相对 `%APPDATA%` 的缓存子树：VS Code 的缓存与日志；`Code\User`（设置/键位）保留。
+#[cfg(windows)]
+const APP_DATA_CACHE_RULES: &[&[&str]] = &[
+    &["code", "cache"],
+    // 注意是 `CachedData`（Cached+Data，**两个 d**），小写即 `cacheddata`。
+    &["code", "cacheddata"],
+    &["code", "logs"],
+];
+
+/// 两个路径组件是否「Windows 语义相等」：大小写不敏感。
+#[cfg(windows)]
+fn component_eq_ci(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
+    match (a, b) {
+        (std::path::Component::Prefix(x), std::path::Component::Prefix(y)) => {
+            x.as_os_str().eq_ignore_ascii_case(y.as_os_str())
+        }
+        (std::path::Component::RootDir, std::path::Component::RootDir) => true,
+        (std::path::Component::CurDir, std::path::Component::CurDir) => true,
+        (std::path::Component::Normal(x), std::path::Component::Normal(y)) => {
+            x.eq_ignore_ascii_case(y)
+        }
+        _ => false,
+    }
+}
+
+/// 路径若以 `base` 为**组件前缀**（大小写不敏感），返回剩余组件迭代器。
+/// `C:\a\TempX` 不会被 `C:\a\Temp` 命中——比较按组件边界，不做字符串前缀。
+#[cfg(windows)]
+fn strip_prefix_ci<'a>(path: &'a Path, base: &Path) -> Option<std::path::Components<'a>> {
+    let mut rest = path.components();
+    for want in base.components() {
+        let got = rest.next()?;
+        if !component_eq_ci(&got, &want) {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+/// 剩余路径的前 4 段（规则最长 4 段；`None` = 段数不足或非 UTF-8 ⇒ 保守按不命中）。
+#[cfg(windows)]
+fn rel_head4(mut rest: std::path::Components<'_>) -> [Option<&str>; 4] {
+    let mut head: [Option<&str>; 4] = [None; 4];
+    for slot in head.iter_mut() {
+        match rest.next() {
+            Some(std::path::Component::Normal(s)) => match s.to_str() {
+                Some(s) => *slot = Some(s),
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    head
+}
+
+/// 相对路径段是否以 `rule` 开头（组件边界；规则必须被完整覆盖，`TempX` 不能命中 `Temp`）。
+#[cfg(windows)]
+fn rel_starts_with(head: &[Option<&str>; 4], rule: &[&str]) -> bool {
+    rule.len() <= head.len()
+        && rule
+            .iter()
+            .zip(head.iter())
+            .all(|(want, got)| got.is_some_and(|got| got.eq_ignore_ascii_case(want)))
+}
+
+/// 纯逻辑：相对路径段是否命中任一规则。
+#[cfg(windows)]
+fn rel_matches_rules(head: &[Option<&str>; 4], rules: &[&[&str]]) -> bool {
+    rules.iter().any(|rule| rel_starts_with(head, rule))
+}
+
+/// 纯逻辑：`path` 是否落在给定三根下的用户缓存噪声子树（大小写不敏感、按组件边界）。
+#[cfg(windows)]
+pub(crate) fn user_cache_noise_under_roots(path: &Path, roots: &UserCacheRoots) -> bool {
+    let under = |base: Option<&Path>, rules: &[&[&str]]| {
+        base.and_then(|base| strip_prefix_ci(path, base))
+            .is_some_and(|rest| rel_matches_rules(&rel_head4(rest), rules))
+    };
+    under(roots.home.as_deref(), HOME_CACHE_RULES)
+        || under(roots.local_app_data.as_deref(), LOCAL_APP_DATA_CACHE_RULES)
+        || under(roots.app_data.as_deref(), APP_DATA_CACHE_RULES)
+}
+
+/// 真实用户缓存根（进程内缓存一次：`dirs::home_dir()` 走 OS API，热路径每事件调太贵）。
+/// `LOCALAPPDATA` / `APPDATA` 优先读环境变量（与 `state_dir` 同一取舍），缺失时退回 dirs。
+#[cfg(all(windows, not(test)))]
+fn user_cache_roots() -> &'static UserCacheRoots {
+    static ROOTS: std::sync::OnceLock<UserCacheRoots> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| UserCacheRoots {
+        home: dirs::home_dir(),
+        local_app_data: std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::data_local_dir),
+        app_data: std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::config_dir),
+    })
+}
+
+/// 环境变量 RUST_SEEK_INDEX_USER_CACHE=1：关掉「用户缓存」这一层排除
+/// （与 exclusion.json 的 `index_user_cache=true` 等价，同 `RUST_SEEK_INDEX_TEMP` 风格）。
+fn env_index_user_cache() -> bool {
+    #[cfg(test)]
+    {
+        // 单测实时读：env 守卫用例要求「设了就立刻生效」，且 OnceLock 缓存首值后
+        // 后续用例无法再验证（沿用 index.rs 的 EnvGuard 惯例）。
+        std::env::var_os("RUST_SEEK_INDEX_USER_CACHE").is_some_and(|v| v == "1")
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::env::var_os("RUST_SEEK_INDEX_USER_CACHE").is_some_and(|v| v == "1")
+        })
+    }
+}
+
+/// 这一层是否被显式关掉（true = 用户缓存目录也索引；与 `index_temp=true` 同向）。
+fn user_cache_layer_disabled() -> bool {
+    if env_index_user_cache() {
+        return true;
+    }
+    user_cache_disabled_by_cfg()
+}
+
+/// 单测不读真实 exclusion.json（与 `excluded_prefixes` 同一护栏）：配置层恒 false。
+#[cfg(test)]
+fn user_cache_disabled_by_cfg() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+fn user_cache_disabled_by_cfg() -> bool {
+    static CFG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // 与排除前缀一样是「进程启动时定格」：改 exclusion.json 需要重启才生效。
+    *CFG.get_or_init(|| load_exclusion_config().index_user_cache)
+}
+
+/// 路径是否落在「用户缓存噪声」子树（Windows）：
+/// `~/.rustup/{tmp,downloads}`、`~/go/pkg/mod/cache`、`~/.bun/install/cache`、
+/// `~/.cargo/registry`、`~/.npm/_cacache`、`%LOCALAPPDATA%\Temp`、
+/// `%LOCALAPPDATA%\npm-cache`、`%LOCALAPPDATA%\pip\cache`、
+/// `%APPDATA%\Code\{Cache,CachedData,logs}`。
+///
+/// 保留：`.rustup\toolchains`、`go\pkg\mod` 源码、`%APPDATA%\Code\User` 等。
+/// 关闭：`RUST_SEEK_INDEX_USER_CACHE=1` 或 exclusion.json 的 `index_user_cache=true`。
+#[cfg(windows)]
+pub fn path_is_user_cache_noise(path: &Path) -> bool {
+    if user_cache_layer_disabled() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        // 单测默认关掉这一层（否则 %TEMP% 夹具会被真实 %LOCALAPPDATA%\Temp 剪掉）：
+        // 只有显式 set_test_user_cache_roots 才生效。
+        TEST_USER_CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|roots| user_cache_noise_under_roots(path, roots))
+        })
+    }
+    #[cfg(not(test))]
+    {
+        user_cache_noise_under_roots(path, user_cache_roots())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn path_is_user_cache_noise(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// 单测专用：本线程内开启用户缓存层并指定三根（默认 None = 关闭）。
+    static TEST_USER_CACHE: std::cell::RefCell<Option<UserCacheRoots>> =
+        std::cell::RefCell::new(None);
+}
+
+/// 单测专用：guard 存活期间本线程「用户缓存层生效并使用注入的根」。
+#[cfg(all(test, windows))]
+pub(crate) struct TestUserCacheRootsGuard;
+
+#[cfg(all(test, windows))]
+impl Drop for TestUserCacheRootsGuard {
+    fn drop(&mut self) {
+        TEST_USER_CACHE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// 单测专用：打开用户缓存层，并用**合成根**判定（不碰本机真实 home）。
+#[cfg(all(test, windows))]
+pub(crate) fn set_test_user_cache_roots(
+    home: &str,
+    local_app_data: &str,
+    app_data: &str,
+) -> TestUserCacheRootsGuard {
+    TEST_USER_CACHE.with(|c| {
+        *c.borrow_mut() = Some(UserCacheRoots {
+            home: Some(std::path::PathBuf::from(home)),
+            local_app_data: Some(std::path::PathBuf::from(local_app_data)),
+            app_data: Some(std::path::PathBuf::from(app_data)),
+        });
+    });
+    TestUserCacheRootsGuard
+}
+
+/// 单测专用：env 守卫用例与注入用例共用一把锁，避免并发跑时互相污染。
+#[cfg(all(test, windows))]
+pub(crate) fn user_cache_test_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
 
 // ---------- T1.1q 排除清单：文件化配置（<state_dir>/exclusion.json） ----------
 //
@@ -443,13 +698,15 @@ pub fn path_is_user_library_noise(_path: &Path) -> bool {
 // （index_temp）或追加任意绝对路径（extra），环境变量仍可覆盖。
 //
 // 配置从「只能靠环境变量」升级成「文件 + 环境变量」两层：
-//   <state_dir>/exclusion.json = {"index_temp": false, "extra": ["D:/scratch"]}
+//   <state_dir>/exclusion.json = {"index_temp": false, "index_user_cache": false, "extra": ["D:/scratch"]}
 // index_temp=true 等价于 RUST_SEEK_INDEX_TEMP=1（整体关掉默认规则，临时目录也索引）；
-// extra 是用户额外排除的绝对路径（前缀语义，含后代）；环境变量 RUST_SEEK_EXCLUDE
-// 仍然生效且优先级最高（追加在最后，不受 index_temp 影响）。
+// index_user_cache=true 等价于 RUST_SEEK_INDEX_USER_CACHE=1（关掉「用户缓存子树」那一层，
+// 见 path_is_user_cache_noise）；extra 是用户额外排除的绝对路径（前缀语义，含后代）；
+// 环境变量 RUST_SEEK_EXCLUDE 仍然生效且优先级最高（追加在最后，不受 index_temp 影响）。
 //
 // **改了这个文件需要重启进程才生效**：排除前缀在进程内用 OnceLock 缓存（索引建库、
-// 索引查询与遍历读同一份），文件只在启动时读一次。
+// 索引查询与遍历读同一份），文件只在启动时读一次；index_user_cache 这一位同样
+// 在用户缓存层首次判定时 OnceLock 定格。
 //
 // 重启后索引会按新清单重建：写者每次发布索引缓存（index-v1.bin）时把本进程的
 // 排除清单指纹写进缓存同目录的 exclusion-stamp（见 index.rs），下次启动发现指纹
@@ -458,13 +715,22 @@ pub fn path_is_user_library_noise(_path: &Path) -> bool {
 
 /// <state_dir>/exclusion.json 的结构。
 ///
-/// 缺省 / 文件不存在 / JSON 损坏 一律视为 { index_temp: false, extra: [] }：
+/// 缺省 / 文件不存在 / JSON 损坏 一律视为 [`ExclusionConfig::default`]
+/// （= 默认清单全部生效：index_temp=false、index_user_cache=false、extra 为空）：
 /// 配置坏了继续按默认清单排除（最多是搜不到临时文件），绝不能变成整机乱搜。
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExclusionConfig {
     /// true = 关掉「盘根 cache/{temp,tmp,.temp}」这条默认排除（= RUST_SEEK_INDEX_TEMP=1）。
     #[serde(default)]
     pub index_temp: bool,
+    /// true = 关掉「用户缓存子树」这一层排除（= RUST_SEEK_INDEX_USER_CACHE=1）：
+    /// `~/.rustup/{tmp,downloads}`、`~/go/pkg/mod/cache`、`%LOCALAPPDATA%\Temp`、
+    /// `~/.cargo/registry` 等。默认 false = 这一层生效（这些目录不索引/不搜索）。
+    ///
+    /// `#[serde(default)]`：旧 exclusion.json 没有这个键 ⇒ 读成 false（默认口径），
+    /// 升级不会因为缺键而报错，也不会把整盘索引白作废一次。
+    #[serde(default)]
+    pub index_user_cache: bool,
     /// 用户额外排除的绝对路径（/ 分隔、去尾斜杠后做前缀匹配，含后代）。
     #[serde(default)]
     pub extra: Vec<String>,
@@ -625,11 +891,15 @@ fn env_index_temp() -> bool {
 
 /// 当前进程生效的排除清单**语义指纹**（供索引缓存一致性判定）。
 ///
-/// 只把「配置输入」（index_temp / exclusion.json 的 extra / RUST_SEEK_EXCLUDE）算进去，
-/// **不包含盘符列表**：默认前缀虽然按盘符生成，但插拔 U 盘就换指纹会让整盘索引白重建
-/// 一次——那是另一类问题，不该由本指纹承担。
+/// 只把「配置输入」（index_temp / index_user_cache / exclusion.json 的 extra /
+/// RUST_SEEK_EXCLUDE）算进去，**不包含盘符列表、也不展开 home 路径**：默认前缀虽然
+/// 按盘符生成、用户缓存层按当前 home 展开，但插拔 U 盘 / 换 home 就换指纹会让整盘
+/// 索引白重建一次——那是另一类问题，不该由本指纹承担。
 pub fn exclusion_fingerprint() -> String {
-    exclusion_fingerprint_of(&excluded_prefix_snapshot(false))
+    exclusion_fingerprint_of(
+        &excluded_prefix_snapshot(false),
+        user_cache_layer_disabled(),
+    )
 }
 
 /// 由**生效中的前缀快照**派生指纹（不是重新读配置文件）。
@@ -639,7 +909,11 @@ pub fn exclusion_fingerprint() -> String {
 /// 恰好发生一次 base 发布（compaction / 全盘重建），stamp 就会被写成「新配置」而索引是旧口径；
 /// 下次启动 stamp 匹配 ⇒ **新配置静默不生效**（最长可拖到缓存 7 天过期）。
 /// 现在 stamp 与剪枝同源：配置一变，进程内快照仍是旧的 ⇒ stamp 仍旧 ⇒ 下次启动必然重建。
-pub fn exclusion_fingerprint_of(prefixes: &[String]) -> String {
+///
+/// `index_user_cache` 是「用户缓存层是否被关掉」的**语义位**（true = 这一层不生效，
+/// 缓存目录也索引），由调用方从进程内生效状态传入（[`user_cache_layer_disabled`]）。
+/// 与磁盘/盘符/home 无关：同一口径在不同机器上必须算出同一串指纹。
+pub fn exclusion_fingerprint_of(prefixes: &[String], index_user_cache: bool) -> String {
     // 默认规则是「按当前盘符展开」出来的（<盘>/cache/{temp,tmp,.temp}）。
     // **绝不能把它逐条算进指纹**：插一个 U 盘 / `subst` 一个盘符，前缀条数就变，
     // 指纹跟着变 ⇒ 388 MB 整盘索引被白作废、下次启动重建 30 s（实测复现：subst G: 后
@@ -673,9 +947,12 @@ pub fn exclusion_fingerprint_of(prefixes: &[String]) -> String {
     configured.dedup();
     // has_default_rule=false 等价于「index_temp 生效」：语义必须进指纹，否则
     // 「排除临时目录」与「索引临时目录」两种口径会算出同一个指纹。
+    // index_user_cache 同理：用户缓存层开/关必须换指纹，否则旧索引会继续缺/多那批目录。
+    // v3 → v4：这一版新增用户缓存层，旧 stamp 一律作废重建（只发生一次）。
     format!(
-        "exclusion-v3|index_temp={}|extra={}",
+        "exclusion-v4|index_temp={}|index_user_cache={}|extra={}",
         !has_default_rule,
+        index_user_cache,
         configured.join("|")
     )
 }
@@ -901,7 +1178,8 @@ pub(crate) fn set_test_excluded_prefixes(prefixes: &[&str]) -> ExcludedPrefixGua
 }
 
 /// 路径中任意一段是整机噪声目录：回收站/系统还原/WinSxS，以及 node_modules、
-/// .git、target 等常见构建/依赖目录；macOS 另加 `~/Library` 的抖动目录。
+/// .git、target 等常见构建/依赖目录；macOS 另加 `~/Library` 的抖动目录，
+/// Windows 另加「用户缓存」路径级噪声（见 [`path_is_user_cache_noise`]）。
 ///
 /// 口径必须与索引建库（`index::is_pruned`）一致：否则同一台机器的文件名搜索，
 /// 走索引和走遍历会返回不同结果集。
@@ -912,6 +1190,9 @@ pub(crate) fn set_test_excluded_prefixes(prefixes: &[&str]) -> ExcludedPrefixGua
 /// 两者混在一个判断里会让 `--no-prune` 顺带把临时目录也搜出来，与文档/帮助不符。
 pub fn path_in_noise_dir_ignoring_excluded(path: &Path) -> bool {
     path_is_user_library_noise(path)
+        // T1.1s：Windows 用户缓存（~/.rustup/tmp、%LOCALAPPDATA%\Temp 等）是路径级
+        // 噪声，不属于 T1.1q 的前缀排除层，挂在这里 ⇒ journal 入口自动生效。
+        || path_is_user_cache_noise(path)
         || path.components().any(|c| match c {
             std::path::Component::Normal(s) => s.to_str().map_or(false, |n| {
                 is_noise_dir_name(n) || SKIP_DIRS.iter().any(|d| n.eq_ignore_ascii_case(d))
@@ -926,6 +1207,8 @@ pub fn path_in_noise_dir(path: &Path) -> bool {
         return true;
     }
     path_is_user_library_noise(path)
+        // T1.1s：用户缓存路径级噪声（与 ignoring_excluded 同一判定，只是多了前缀层）
+        || path_is_user_cache_noise(path)
         || path.components().any(|c| match c {
             std::path::Component::Normal(s) => s.to_str().map_or(false, |n| {
                 is_noise_dir_name(n) || SKIP_DIRS.iter().any(|d| n.eq_ignore_ascii_case(d))
@@ -1359,26 +1642,69 @@ mod t11q_tests {
         };
         // 本机盘符无关：加一个盘仍然同指纹（默认规则用语义位表示）
         assert_eq!(
-            exclusion_fingerprint_of(&two_drives),
-            exclusion_fingerprint_of(&three_drives),
+            exclusion_fingerprint_of(&two_drives, false),
+            exclusion_fingerprint_of(&three_drives, false),
             "盘符增减不得改变指纹"
         );
         // index_temp 生效（默认规则为空）必须是**不同**指纹，否则两种口径混用同一份缓存
         assert_ne!(
-            exclusion_fingerprint_of(&two_drives),
-            exclusion_fingerprint_of(&[]),
+            exclusion_fingerprint_of(&two_drives, false),
+            exclusion_fingerprint_of(&[], false),
             "index_temp 开关必须改变指纹"
         );
-        assert!(exclusion_fingerprint_of(&[]).contains("index_temp=true"));
-        assert!(exclusion_fingerprint_of(&two_drives).contains("index_temp=false"));
+        assert!(exclusion_fingerprint_of(&[], false).contains("index_temp=true"));
+        assert!(exclusion_fingerprint_of(&two_drives, false).contains("index_temp=false"));
         // 用户自定义额外排除仍然进指纹
         let with_extra = {
             let mut v = two_drives.clone();
             v.push("D:/scratch".to_string());
             v
         };
-        assert_ne!(exclusion_fingerprint_of(&two_drives), exclusion_fingerprint_of(&with_extra));
-        assert!(exclusion_fingerprint_of(&with_extra).contains("d:/scratch"));
+        assert_ne!(
+            exclusion_fingerprint_of(&two_drives, false),
+            exclusion_fingerprint_of(&with_extra, false)
+        );
+        assert!(exclusion_fingerprint_of(&with_extra, false).contains("d:/scratch"));
+    }
+
+    /// T1.1s：用户缓存层必须用**语义位**进指纹：
+    /// - 开/关必须算出不同指纹（否则口径混用同一份索引缓存）；
+    /// - 同一语义位在不同盘符 / 不同 home 布局下必须算出**同一串**（不许把 home 路径展开进去，
+    ///   否则换用户名/换机器 / 插拔盘就白作废整盘索引——见 exclusion_fingerprint_of 的注释）。
+    #[test]
+    fn fingerprint_user_cache_bit_is_semantic_and_home_independent() {
+        // 同一台机器多盘（默认规则按盘符展开）⇒ 不同机器/home 的近似：语义位相同就必须同指纹
+        let c_home = vec![
+            "C:/cache/temp".to_string(),
+            "D:/cache/temp".to_string(),
+            "D:/work/scratch".to_string(),
+        ];
+        let f_home = vec![
+            "F:/cache/temp".to_string(),
+            "G:/cache/temp".to_string(),
+            "D:/work/scratch".to_string(),
+        ];
+        assert_eq!(
+            exclusion_fingerprint_of(&c_home, false),
+            exclusion_fingerprint_of(&f_home, false),
+            "盘符/homes 差异不得改变指纹"
+        );
+        assert_eq!(
+            exclusion_fingerprint_of(&c_home, true),
+            exclusion_fingerprint_of(&f_home, true),
+            "盘符/homes 差异不得改变指纹（层被关掉时同样）"
+        );
+        // 语义位必须真的进指纹
+        assert_ne!(
+            exclusion_fingerprint_of(&c_home, false),
+            exclusion_fingerprint_of(&c_home, true),
+            "用户缓存层开/关必须改变指纹"
+        );
+        assert!(exclusion_fingerprint_of(&c_home, false).contains("index_user_cache=false"));
+        assert!(exclusion_fingerprint_of(&c_home, true).contains("index_user_cache=true"));
+        // 指纹里绝不能出现任何展开后的 home 路径片段
+        let fp = exclusion_fingerprint_of(&c_home, false);
+        assert!(!fp.contains("users/"), "指纹不许展开 home 路径: {fp}");
     }
     #[test]
     fn excluded_prefix_matches_whole_path_segment_only() {
@@ -1547,6 +1873,7 @@ mod exclusion_config_tests {
 
         let cfg = ExclusionConfig {
             index_temp: true,
+            index_user_cache: true,
             extra: v(&["D:/scratch", "E:/build"]),
         };
         save_exclusion_config_to(&path, &cfg).expect("写 exclusion.json 应成功");
@@ -1560,6 +1887,34 @@ mod exclusion_config_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧 exclusion.json（只有 index_temp / extra，没有 index_user_cache）必须能读：
+    /// `#[serde(default)]` ⇒ index_user_cache=false（默认口径），不报错、不 panic。
+    /// 反向（新写出去多一个键）旧版本读回也只会忽略未知键——这里用 serde 自带的
+    /// 「不认识就跳过」语义验证新 JSON 能被同结构再次解析（round-trip 兼容）。
+    #[test]
+    fn exclusion_config_user_cache_field_is_backward_compatible() {
+        let old = r#"{"index_temp":false,"extra":["D:/scratch"]}"#;
+        let cfg: ExclusionConfig = serde_json::from_str(old).expect("旧 JSON 必须能解析");
+        assert!(!cfg.index_user_cache, "缺字段必须取默认值 false（这一层默认生效）");
+        assert!(!cfg.index_temp);
+        assert_eq!(cfg.extra, v(&["D:/scratch"]));
+
+        // 旧 → 新序列化 → 再解析：新键写出且取值稳定，不 panic。
+        let json = serde_json::to_string(&cfg).expect("序列化必须成功");
+        assert!(
+            json.contains("\"index_user_cache\":false"),
+            "新版本必须把该键写出来: {json}"
+        );
+        let back: ExclusionConfig = serde_json::from_str(&json).expect("新 JSON 必须能解析");
+        assert_eq!(back, cfg, "round-trip 后配置必须不变");
+
+        // 缺整个文件 / 全部缺键的 `{}` 也按默认值解析。
+        assert_eq!(
+            serde_json::from_str::<ExclusionConfig>("{}").expect("空对象必须能解析"),
+            ExclusionConfig::default()
+        );
     }
 
     /// 指纹只随「配置语义」变化：顺序/大小写/尾斜杠/反斜杠不算变，index_temp 与 extra 算变。
@@ -1591,5 +1946,181 @@ mod exclusion_config_tests {
             Some("默认排除规则生效 1 条（涉及 <盘符>/cache/{temp,tmp,.temp} 等目录），可在设置里调整")
         );
         assert!(excluded_hint_for_roots(&prefixes, &related).is_some());
+    }
+}
+
+/// T1.1s：Windows 用户缓存路径级排除的单测。
+///
+/// 全部用**合成根**（`C:\Users\x` …）而不是本机真实 home/`%LOCALAPPDATA%`：
+/// 机器无关、可复现，也不会因为本机恰好有 `.rustup` 而误判。
+#[cfg(all(test, windows))]
+mod user_cache_noise_tests {
+    use super::*;
+
+    const HOME: &str = r"C:\Users\x";
+    const LOCAL: &str = r"C:\Users\x\AppData\Local";
+    const ROAM: &str = r"C:\Users\x\AppData\Roaming";
+
+    fn roots() -> UserCacheRoots {
+        UserCacheRoots {
+            home: Some(std::path::PathBuf::from(HOME)),
+            local_app_data: Some(std::path::PathBuf::from(LOCAL)),
+            app_data: Some(std::path::PathBuf::from(ROAM)),
+        }
+    }
+
+    fn hit(p: &str) -> bool {
+        user_cache_noise_under_roots(Path::new(p), &roots())
+    }
+
+    /// env 守卫：用例结束恢复原值（并发用例不能互相污染；用 `user_cache_test_lock` 串行化）。
+    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> EnvGuard {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, val);
+            EnvGuard(key, old)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// brief 列出的每个缓存路径都要命中；对应「有搜索价值」的路径必须**保留**。
+    /// 这是本层存在的理由：SKIP_DIRS 的目录名匹配做不到「只排 .rustup\tmp、留 toolchains」。
+    #[test]
+    fn user_cache_paths_hit_and_toolchain_sources_are_kept() {
+        for p in [
+            r"C:\Users\x\.rustup\tmp\rustc-tmp-abc",
+            r"C:\Users\x\.rustup\tmp", // 缓存目录自身也要剪
+            r"C:\Users\x\.rustup\downloads\dist\2026-01-01\toolchain.tar.gz",
+            r"C:\Users\x\go\pkg\mod\cache\download\github.com\pkg\@v\v1.0.0.zip",
+            r"C:\Users\x\.bun\install\cache\foo-1.0.0.tgz",
+            r"C:\Users\x\AppData\Local\Temp\build-1\out.txt",
+            r"C:\Users\x\AppData\Local\Temp", // 目录自身
+            r"C:\Users\x\AppData\Local\npm-cache\_cacache\content-v2\sha512",
+            r"C:\Users\x\AppData\Local\pip\cache\http\abc",
+            r"C:\Users\x\AppData\Roaming\Code\Cache\abc",
+            r"C:\Users\x\AppData\Roaming\Code\CachedData\abc",
+            r"C:\Users\x\AppData\Roaming\Code\logs\20260101T000000",
+            r"C:\Users\x\.cargo\registry\cache\index.crates.io",
+            r"C:\Users\x\.npm\_cacache\content-v2\sha512\abc",
+        ] {
+            assert!(hit(p), "{p} 必须命中用户缓存噪声");
+        }
+        // 保留：这些目录虽然也在 home 下（或与缓存目录同前缀），但有搜索价值。
+        for p in [
+            r"C:\Users\x\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\lib.rs",
+            r"C:\Users\x\.rustup\toolchains",
+            r"C:\Users\x\.rustup", // 父目录本身不能剪（否则 toolchains 一起没了）
+            r"C:\Users\x\go\pkg\mod\github.com\foo\bar@v1.0.0\main.go",
+            r"C:\Users\x\go\pkg\mod", // 源码目录
+            r"C:\Users\x\.bun\install\bin\bun.exe", // .bun\install 其余保留
+            r"C:\Users\x\AppData\Roaming\Code\User\settings.json",
+            r"C:\Users\x\AppData\Roaming\Code", // Code 根目录不剪
+            r"C:\Users\x\.cargo\bin\cargo.exe",
+            r"C:\Users\x", // home 自身
+            LOCAL,          // %LOCALAPPDATA% 自身不剪
+            ROAM,           // %APPDATA% 自身不剪
+        ] {
+            assert!(!hit(p), "{p} 必须保留（不在缓存子树里）");
+        }
+    }
+
+    /// 组件边界：`TempX` / `.rustup\tmpx` / `Users\x2` 都不能被同名前缀误吃。
+    #[test]
+    fn user_cache_component_boundary_is_respected() {
+        for p in [
+            r"C:\Users\x\AppData\Local\TempX\a.txt",
+            r"C:\Users\x\AppData\Local\Temp2",
+            r"C:\Users\x\.rustup\tmpx",
+            r"C:\Users\x\.rustup\downloads2\x",
+            r"C:\Users\x\.cargo\registry2\x",
+            r"C:\Users\x\.npm\_cacache2\x",
+            r"C:\Users\x\go\pkg\mod\cachex\x",
+            r"C:\Users\x\.bun\install\cache2\x",
+            r"C:\Users\x\AppData\Roaming\Code\CachedDataX\x",
+            r"C:\Users\x\AppData\Roaming\Code\logs2\x",
+            r"C:\Users\x2\.rustup\tmp\a",     // 根的组件边界：x2 ≠ x
+            r"C:\Users\xy\AppData\Local\Temp", // 同上
+        ] {
+            assert!(!hit(p), "{p} 不许命中（组件边界）");
+        }
+    }
+
+    /// Windows 语义大小写不敏感：盘符/用户名/缓存目录任意大小写都要命中。
+    #[test]
+    fn user_cache_match_is_case_insensitive() {
+        for p in [
+            r"c:\users\X\appdata\local\temp",
+            r"C:\USERS\X\.RUSTUP\TMP\a",
+            r"C:\Users\x\AppData\Roaming\CODE\CACHEDDATA",
+            r"C:\Users\x\GO\PKG\MOD\CACHE\download\x",
+            r"c:\users\x\.NPM\_CACACHE\content-v2",
+        ] {
+            assert!(hit(p), "{p} 必须按 Windows 语义命中（大小写不敏感）");
+        }
+    }
+
+    /// 开关接线：`path_is_user_cache_noise` 生效后两个 noise 判定自动带上这一层；
+    /// `RUST_SEEK_INDEX_USER_CACHE=1` 必须整层关掉（与 index_temp 同风格的逃生口）。
+    #[test]
+    fn user_cache_layer_reaches_noise_pruning_and_respects_env_off() {
+        let _lock = user_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _g = set_test_user_cache_roots(HOME, LOCAL, ROAM);
+
+        let cache_file = Path::new(r"C:\Users\x\.rustup\tmp\rustc-tmp");
+        let cache_dir = Path::new(r"C:\Users\x\AppData\Local\Temp\build");
+        let keep = Path::new(
+            r"C:\Users\x\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src",
+        );
+        assert!(path_is_user_cache_noise(cache_file));
+        assert!(path_in_noise_dir(cache_dir), "path_in_noise_dir 必须自动带上这一层");
+        assert!(
+            path_in_noise_dir_ignoring_excluded(cache_dir),
+            "ignoring_excluded（journal 入口用的那层）必须自动带上"
+        );
+        assert!(!path_is_user_cache_noise(keep));
+        assert!(!path_in_noise_dir(keep));
+        assert!(!path_in_noise_dir_ignoring_excluded(keep));
+
+        // 逃生口：设了环境变量 ⇒ 整层立刻消失（含两个 noise 判定）。
+        let env = EnvGuard::set("RUST_SEEK_INDEX_USER_CACHE", "1");
+        assert!(
+            !path_is_user_cache_noise(cache_file),
+            "RUST_SEEK_INDEX_USER_CACHE=1 必须关掉这一层"
+        );
+        assert!(!path_in_noise_dir(cache_dir));
+        assert!(!path_in_noise_dir_ignoring_excluded(cache_dir));
+        drop(env);
+        // 撤掉后立刻恢复（env 在单测里是实时读的）。
+        assert!(path_is_user_cache_noise(cache_file), "env 撤掉后必须恢复");
+    }
+
+    /// 护栏：**单测默认关掉这一层**。否则 %TEMP% 夹具（本机 = %LOCALAPPDATA%\Temp）
+    /// 会被真实根剪掉，19 个用临时目录搭夹具的既有用例会集体失效。
+    #[test]
+    fn user_cache_layer_is_off_by_default_in_tests() {
+        let _lock = user_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+            return; // 环境没给 LOCALAPPDATA 的机器跳过（没有真实根可测）
+        };
+        let probe = local.join("Temp").join("rust-seek-user-cache-probe");
+        assert!(
+            !path_is_user_cache_noise(&probe),
+            "单测默认必须关掉用户缓存层，否则临时目录夹具会被误剪: {}",
+            probe.display()
+        );
     }
 }

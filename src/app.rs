@@ -4348,6 +4348,7 @@ impl App {
                         } else {
                         let cfg = crate::searcher::ExclusionConfig {
                             index_temp: self.exclusion_index_temp,
+                            index_user_cache: crate::searcher::load_exclusion_config().index_user_cache,
                             extra,
                         };
                         // 无变化就不写盘：写文件会刷新 mtime，让下次启动白重建一次整盘索引。

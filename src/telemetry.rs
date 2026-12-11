@@ -29,6 +29,7 @@
 //! 本模块只做「采样 + 纯函数分类」，**不接线**到索引/刷新行为（那是 T2.2 的活）。
 
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// CPU 累计时间（Windows `GetSystemTimes` 的 100 ns tick；非 Windows 不采样，
@@ -68,14 +69,83 @@ pub fn cpu_pct_delta(prev: &CpuTimes, cur: &CpuTimes) -> f32 {
 pub const CPU_FREEZE_PCT: f32 = 90.0;
 /// Eco：CPU 利用率达到这个百分比（`>=`）。
 pub const CPU_ECO_PCT: f32 = 70.0;
-/// Turbo：CPU 利用率必须低于这个百分比（`<`）。
-pub const CPU_TURBO_BELOW_PCT: f32 = 15.0;
+/// Turbo **进入**阈值：从 Balanced 晋升 Turbo 要求 CPU 低于这个百分比（`<`）。
+///
+/// 现场证据（2026-12-11，`docs/optimization/M6-deployed-staleness.md` §5.3）：
+/// `CPU_TURBO_BELOW_PCT = 15` 是单点阈值、无迟滞，`qos.json` 的 `switches` 实测
+/// 每分钟翻转数次（14.3% 进、15.4% 出、13.0% 再进）。而在场机器的整机 CPU 由
+/// 第三方进程主导，本进程并不产生这些读数，于是档位在阈值附近抖动——Turbo 的
+/// `pace_factor=0`（后台巡盘完全不限速）意味着每抖一次就松一次限速。
+///
+/// 因此与 [`CPU_TURBO_EXIT_ABOVE_PCT`] 组成迟滞带 `[10%, 18%)`：带内**既不进也不出**。
+pub const CPU_TURBO_ENTER_BELOW_PCT: f32 = 10.0;
+/// Turbo **退出**阈值：已处于 Turbo 时，CPU 达到这个百分比（`>=`）才算真的忙起来。
+///
+/// 必须严格大于进入阈值（由 [`resolve_turbo_thresholds`] 强制）；相等或倒挂会
+/// 把迟滞带缩回单点、抖动照旧，故按配置错误处理（回退默认，不 panic）。
+pub const CPU_TURBO_EXIT_ABOVE_PCT: f32 = 18.0;
+/// 旧单阈值常量（**已废弃**）：只表达「晋升」一侧，语义等同
+/// [`CPU_TURBO_ENTER_BELOW_PCT`]，仅为兼容历史引用而保留。
+///
+/// 新代码不要再用它——单点阈值正是要修掉的抖动来源，退出侧请用
+/// [`CPU_TURBO_EXIT_ABOVE_PCT`]。
+#[deprecated(
+    note = "改用 CPU_TURBO_ENTER_BELOW_PCT / CPU_TURBO_EXIT_ABOVE_PCT 的双阈值迟滞"
+)]
+pub const CPU_TURBO_BELOW_PCT: f32 = CPU_TURBO_ENTER_BELOW_PCT;
 /// Eco：可用物理内存占比低于这个百分比（`<`）。
 pub const MEM_ECO_BELOW_PCT: f32 = 10.0;
 /// Eco：电池供电且电量不高于这个百分比（`<=`）。
 pub const BATTERY_ECO_MAX_PCT: u8 = 30;
 /// Turbo：距上次用户输入不短于这个秒数（`>=`）。
 pub const IDLE_TURBO_MIN_SECS: u64 = 60;
+
+// ---------- Turbo 双阈值的 env 覆盖 ----------
+
+/// 覆盖 Turbo 进入阈值的环境变量（百分比，如 `12`）。
+pub const ENV_TURBO_ENTER_PCT: &str = "RUST_SEEK_QOS_TURBO_ENTER_PCT";
+/// 覆盖 Turbo 退出阈值的环境变量（百分比，如 `20`）。
+pub const ENV_TURBO_EXIT_PCT: &str = "RUST_SEEK_QOS_TURBO_EXIT_PCT";
+
+/// 阈值合法区间：有限值且严格落在 `(0, 100)` 内。
+fn is_valid_pct(v: f32) -> bool {
+    v.is_finite() && v > 0.0 && v < 100.0
+}
+
+/// 纯函数：校验并规整一对 Turbo 阈值（可表驱动单测，不读 env）。
+///
+/// - 任一侧缺失/非法（NaN / ∞ / `<= 0` / `>= 100`）→ 该侧回退默认值；
+/// - **强制 `enter < exit`**：规整后仍不满足（配错或相等）就两侧整体回退默认，
+///   绝不 panic，也绝不把迟滞带缩成单点。
+pub fn resolve_turbo_thresholds(enter: Option<f32>, exit: Option<f32>) -> (f32, f32) {
+    let enter = enter
+        .filter(|v| is_valid_pct(*v))
+        .unwrap_or(CPU_TURBO_ENTER_BELOW_PCT);
+    let exit = exit
+        .filter(|v| is_valid_pct(*v))
+        .unwrap_or(CPU_TURBO_EXIT_ABOVE_PCT);
+    if enter < exit {
+        (enter, exit)
+    } else {
+        (CPU_TURBO_ENTER_BELOW_PCT, CPU_TURBO_EXIT_ABOVE_PCT)
+    }
+}
+
+/// 从 env 读一个百分比；缺失/解析失败返回 None（交给 resolve 回退默认）。
+fn env_pct(name: &str) -> Option<f32> {
+    std::env::var(name).ok()?.trim().parse::<f32>().ok()
+}
+
+/// 当前生效的 Turbo 双阈值 `(enter_below_pct, exit_above_pct)`，保证 `enter < exit`。
+///
+/// 首次调用读一次 env（[`ENV_TURBO_ENTER_PCT`] / [`ENV_TURBO_EXIT_PCT`]），之后缓存；
+/// 非法/倒挂配置回退默认（见 [`resolve_turbo_thresholds`]），不会 panic。
+pub fn turbo_thresholds() -> (f32, f32) {
+    static RESOLVED: OnceLock<(f32, f32)> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        resolve_turbo_thresholds(env_pct(ENV_TURBO_ENTER_PCT), env_pct(ENV_TURBO_EXIT_PCT))
+    })
+}
 
 // ---------- `SHQueryUserNotificationState` 的原始值（`QUERY_USER_NOTIFICATION_STATE`） ----------
 //
@@ -208,10 +278,11 @@ fn is_real_fullscreen(quns_state: i32, fg_covers_monitor: bool, fg_is_shell: boo
 ///
 /// - Freeze：真的在全屏（D3D/演示/几何校验过的 QUNS_BUSY），或 CPU `>= 90%`
 /// - Eco：电池供电且剩余 `<= 30%`，或 CPU `>= 70%`，或可用内存 `< 10%`
-/// - Turbo：接电 + 空闲 `>= 60 s` + CPU `< 15%`
+/// - Turbo：接电 + 空闲 `>= 60 s` + CPU `< 进入阈值`（默认 10%，env 可覆盖）
 /// - 其余 Balanced
 ///
-/// 注意这是**无滞回**的瞬时判定；T2.2 会在外面套「升级需持续 N 秒、降级立即」。
+/// 注意这是**无滞回**的瞬时判定；「退出 Turbo 要 CPU 回到退出阈值以上」这类
+/// 迟滞由 T2.2 的 `qos::Machine` 负责（它同时读 [`turbo_thresholds`]）。
 pub fn level_for(s: &SystemSample) -> Level {
     // 1) Freeze：用户正在全屏游戏/演示，或机器已经压满
     if s.fullscreen || s.cpu_pct >= CPU_FREEZE_PCT {
@@ -228,7 +299,10 @@ pub fn level_for(s: &SystemSample) -> Level {
         return Level::Eco;
     }
     // 3) Turbo：插电 + 用户长时间没动 + CPU 闲着
-    if s.on_ac_power && s.idle_secs >= IDLE_TURBO_MIN_SECS && s.cpu_pct < CPU_TURBO_BELOW_PCT {
+    if s.on_ac_power
+        && s.idle_secs >= IDLE_TURBO_MIN_SECS
+        && s.cpu_pct < turbo_thresholds().0
+    {
         return Level::Turbo;
     }
     // 4) 默认
@@ -799,19 +873,23 @@ mod tests {
 
     #[test]
     fn turbo_needs_ac_idle_and_low_cpu() {
-        // 接电 + 空闲 60s + CPU 14.9 → Turbo
+        // 接电 + 空闲 60s + CPU 低于进入阈值（默认 10%）→ Turbo
         let mut s = neutral();
         s.idle_secs = 60;
-        s.cpu_pct = 14.9;
+        s.cpu_pct = 9.9;
         assert_eq!(level_for(&s), Level::Turbo);
 
         // 空闲 59s → 还没到 60s，Balanced
         s.idle_secs = 59;
         assert_eq!(level_for(&s), Level::Balanced);
 
-        // CPU 恰好 15 → Turbo 要求「< 15」，Balanced
+        // CPU 恰好等于进入阈值（默认 10）→ 要求「< 10」，Balanced（进入态的确切边界）
         s.idle_secs = 60;
-        s.cpu_pct = 15.0;
+        s.cpu_pct = CPU_TURBO_ENTER_BELOW_PCT;
+        assert_eq!(level_for(&s), Level::Balanced);
+
+        // 12% 落在迟滞带 (10,18) 内：瞬时判定既不晋升，也不构成本模块的退出条件
+        s.cpu_pct = 12.0;
         assert_eq!(level_for(&s), Level::Balanced);
 
         // 电池供电：再闲也不升 Turbo（避免拿电池去跑重活）
@@ -819,6 +897,53 @@ mod tests {
         s.on_ac_power = false;
         s.battery_pct = Some(80);
         assert_eq!(level_for(&s), Level::Balanced);
+    }
+
+    /// 进入/退出阈值必须严格递增，否则迟滞带退化成单点。
+    #[test]
+    fn turbo_thresholds_are_ordered_and_valid() {
+        assert!(CPU_TURBO_ENTER_BELOW_PCT < CPU_TURBO_EXIT_ABOVE_PCT);
+        #[allow(deprecated)]
+        {
+            assert_eq!(CPU_TURBO_BELOW_PCT, CPU_TURBO_ENTER_BELOW_PCT);
+        }
+    }
+
+    /// 表驱动：env 值的校验/回退规则（不碰真实 env，纯函数）。
+    #[test]
+    fn resolve_turbo_thresholds_table() {
+        let def = (CPU_TURBO_ENTER_BELOW_PCT, CPU_TURBO_EXIT_ABOVE_PCT);
+        // (enter 输入, exit 输入, 期望)
+        let cases: [(Option<f32>, Option<f32>, (f32, f32)); 11] = [
+            (None, None, def),
+            (Some(12.0), Some(20.0), (12.0, 20.0)), // 合法覆盖
+            (Some(12.0), None, (12.0, def.1)),      // 只覆盖一侧
+            (Some(f32::NAN), Some(20.0), (def.0, 20.0)),
+            (Some(f32::INFINITY), Some(20.0), (def.0, 20.0)),
+            (Some(0.0), Some(20.0), (def.0, 20.0)),
+            (Some(-5.0), Some(20.0), (def.0, 20.0)),
+            (Some(12.0), Some(100.0), (12.0, def.1)),
+            // 配错：enter >= exit → 两侧整体回退默认，不 panic
+            (Some(20.0), Some(12.0), def),
+            (Some(18.0), Some(18.0), def),
+            (Some(99.0), Some(99.0), def),
+        ];
+        for (enter, exit, expected) in cases {
+            assert_eq!(
+                resolve_turbo_thresholds(enter, exit),
+                expected,
+                "enter={enter:?} exit={exit:?}"
+            );
+        }
+    }
+
+    /// 真实 env 读取路径：只验证「不 panic 且返回合法有序对」。
+    /// 不动 env 变量（并行测试里改 env 会污染其它用例），也不断言具体数值。
+    #[test]
+    fn turbo_thresholds_from_env_is_sane() {
+        let (enter, exit) = turbo_thresholds();
+        assert!(enter > 0.0 && enter < 100.0, "enter={enter}");
+        assert!(exit > enter && exit <= 100.0, "enter={enter} exit={exit}");
     }
 
     #[test]

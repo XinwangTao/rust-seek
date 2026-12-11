@@ -74,6 +74,20 @@ const FREEZE_MIN_DWELL_MS: u64 = FREEZE_MIN_DWELL_SECS * 1_000;
 pub const FREEZE_VALVE_CONFIRM_SECS: u64 = 5;
 const FREEZE_VALVE_CONFIRM_MS: u64 = FREEZE_VALVE_CONFIRM_SECS * 1_000;
 
+/// 进入 Turbo 后的**最低驻留**：这段时间内不因 CPU 上升而退出 Turbo。
+///
+/// 动机（2026-12-11，`docs/optimization/M6-deployed-staleness.md` §5.3）：现场
+/// `qos.json` 的 `switches` 每分钟翻转数次（`balanced→turbo` 14.3%、
+/// `turbo→balanced` 15.4% / 27.2%）。Turbo 的 `pace_factor=0`（后台巡盘**完全不
+/// 限速**），每抖一次就把限速松开一次，所以退出侧要挡住「刚进就被一次 CPU 尖峰
+/// 顶出去」。双阈值迟滞（[`telemetry::CPU_TURBO_ENTER_BELOW_PCT`] /
+/// [`telemetry::CPU_TURBO_EXIT_ABOVE_PCT`]）挡带内抖动，驻留下限挡尖峰。
+///
+/// 安全让路优先：目标是 Freeze（真全屏 / CPU≥90）时**不受**这条限制；非 CPU
+/// 原因（用户结束空闲、电池低电、可用内存紧张、自身写 I/O 过载）也照旧立即降档。
+pub const TURBO_MIN_DWELL_SECS: u64 = 30;
+const TURBO_MIN_DWELL_MS: u64 = TURBO_MIN_DWELL_SECS * 1_000;
+
 /// 自身写 I/O 的 EWMA 平滑系数（0.3 ≈ 3 个采样点收敛，单次突发不致降档）。
 pub const SELF_IO_EWMA_ALPHA: f64 = 0.3;
 /// 自身写 I/O 过载阈值：2 MB/s（M2 红线：自身 I/O 压力要进 EWMA 并参与降档）。
@@ -211,6 +225,51 @@ pub fn effective_level(sample: &SystemSample, quns_state: Option<i32>) -> Level 
     }
 }
 
+/// Turbo 退出的**纯判定**（表驱动单测用）：返回 `true` 表示「本轮继续留在 Turbo」。
+///
+/// 规则（双阈值迟滞 + 最短驻留，方向与 Freeze 的入口/驻留防护相反）：
+/// - 目标为 Freeze（真全屏 / CPU≥90）：安全让路优先，永不 hold；
+/// - 仅因 CPU 回到迟滞带内（`enter <= cpu < exit`，且接电 + 空闲仍达标）得到的
+///   Balanced：留在 Turbo——带内「既不进也不出」；
+/// - 因 CPU 上升（`cpu >= exit`，或 CPU 直接顶到 Eco 的 `>= 70%`）得到的
+///   Balanced/Eco：进入 Turbo 未满 [`TURBO_MIN_DWELL_SECS`] 时留在 Turbo；
+/// - 其它原因（用户结束空闲、电池、内存、QUNS 假全屏、自身写 I/O 过载）：
+///   立即降档，不受驻留限制。
+fn turbo_should_hold(
+    sample: &SystemSample,
+    target: Level,
+    enter_pct: f32,
+    exit_pct: f32,
+    turbo_since_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    // 安全让路优先：真全屏 / CPU≥90 的 Freeze 立即生效。
+    if target == Level::Freeze {
+        return false;
+    }
+    // 「晋升条件全部满足，只差 CPU 不够闲」——只有这种样本才能把降档归因到 CPU。
+    let idle_and_ac = sample.on_ac_power && sample.idle_secs >= telemetry::IDLE_TURBO_MIN_SECS;
+    // 1) 迟滞带：CPU 只是回到 enter..exit 之间，并没有真的忙起来 → 不退出。
+    if target == Level::Balanced
+        && idle_and_ac
+        && sample.cpu_pct >= enter_pct
+        && sample.cpu_pct < exit_pct
+    {
+        return true;
+    }
+    // 2) CPU 确实上升：未满最短驻留 → 先留在 Turbo（拒绝这一次尖峰）。
+    let cpu_rise_exit = (target == Level::Balanced && idle_and_ac && sample.cpu_pct >= exit_pct)
+        || (target == Level::Eco && sample.cpu_pct >= telemetry::CPU_ECO_PCT);
+    if cpu_rise_exit {
+        return match turbo_since_ms {
+            Some(since) => now_ms.saturating_sub(since) < TURBO_MIN_DWELL_MS,
+            // 没有起点（强制档残留/测试直接置位）：宁可退出，也不把 Turbo 卡死。
+            None => false,
+        };
+    }
+    false
+}
+
 /// 状态机（可注入时间与样本，便于单测；全局只实例化一份）。
 #[derive(Debug)]
 struct Machine {
@@ -220,6 +279,8 @@ struct Machine {
     candidate_since_ms: u64,
     /// 进入 Freeze 的时刻（单调毫秒）；不在 Freeze 时为 None
     freeze_since_ms: Option<u64>,
+    /// 进入 Turbo 的时刻（单调毫秒）；不在 Turbo 时为 None（用于最短驻留）
+    turbo_since_ms: Option<u64>,
     /// 本时刻之前禁止进入 Freeze（30 分钟护栏 Escape 后的冷却）
     freeze_holdoff_until_ms: u64,
     /// 本轮「自身写 I/O 过载」判定（tick() 每轮写入；单测可直接注入，默认 false）。
@@ -241,6 +302,7 @@ impl Machine {
             candidate: None,
             candidate_since_ms: 0,
             freeze_since_ms: None,
+            turbo_since_ms: None,
             freeze_holdoff_until_ms: 0,
             self_io_overload: false,
             valve_freeze_since_ms: None,
@@ -265,6 +327,12 @@ impl Machine {
         self.level = to;
         self.candidate = None;
         self.freeze_since_ms = if to == Level::Freeze {
+            Some(now_ms)
+        } else {
+            None
+        };
+        // Turbo 的最短驻留起点：只有真正切进 Turbo 才重置（与 Freeze 同风格）
+        self.turbo_since_ms = if to == Level::Turbo {
             Some(now_ms)
         } else {
             None
@@ -349,6 +417,23 @@ impl Machine {
         if self.self_io_overload && rank(target) < rank(Level::Eco) {
             target = Level::Eco;
             io_downgraded = true;
+        }
+        // 2.6) Turbo 双阈值迟滞 + 最短驻留（与 Freeze 的入口门槛/驻留对称）。
+        //      Turbo 的 pace_factor=0 表示后台巡盘完全不限速，所以退出不能只看瞬时
+        //      判定：迟滞带内不出、刚进 30 s 内不因 CPU 上升而退。目标为 Freeze
+        //      （真全屏 / CPU≥90）与非 CPU 原因不受影响（见 turbo_should_hold）。
+        if self.level == Level::Turbo && rank(target) > rank(Level::Turbo) {
+            let (enter_pct, exit_pct) = telemetry::turbo_thresholds();
+            if turbo_should_hold(
+                sample,
+                target,
+                enter_pct,
+                exit_pct,
+                self.turbo_since_ms,
+                now_ms,
+            ) {
+                target = Level::Turbo;
+            }
         }
 
         if target == self.level {
@@ -1237,6 +1322,174 @@ mod tests {
             .map(|r| (r.mono_ms, r.from.as_str(), r.to.as_str(), r.reason))
             .collect();
         assert!(m.switches.len() < 3, "12 s 内切换 {:?}（≥3 次即抖动）", trace);
+    }
+
+    // --- Turbo 双阈值迟滞 + 最短驻留 ---
+
+    /// 满足晋升条件的样本：接电 + 空闲 120 s + CPU 5%（低于进入阈值 10%）。
+    fn turbo_sample() -> SystemSample {
+        let mut s = neutral();
+        s.idle_secs = 120;
+        s.cpu_pct = 5.0;
+        s
+    }
+
+    /// Balanced → Turbo：候选需连续 HYSTERESIS_SECS；返回进入 Turbo 的时刻。
+    fn enter_turbo(m: &mut Machine) -> u64 {
+        let s = turbo_sample();
+        assert!(!m.step(&s, None, 0, 0), "第一次只记候选，不切档");
+        assert_eq!(m.candidate, Some(Level::Turbo));
+        assert!(m.step(&s, None, HYSTERESIS_MS, 0), "候选满 5 s 必须晋升");
+        assert_eq!(m.level, Level::Turbo);
+        HYSTERESIS_MS
+    }
+
+    /// ① 迟滞带 (enter, exit) 内：Balanced 侧不晋升、Turbo 侧不退出。
+    #[test]
+    fn turbo_hysteresis_band_holds_both_ways() {
+        let mut in_band = turbo_sample();
+        in_band.cpu_pct = 12.0; // 落在默认迟滞带 (10, 18) 内
+        // Balanced 侧：目标始终是 Balanced，候选窗口再长也不得晋升
+        let mut m = Machine::new();
+        for t in [0u64, HYSTERESIS_MS, 60_000] {
+            assert!(!m.step(&in_band, None, t, 0));
+        }
+        assert_eq!(m.level, Level::Balanced, "带内 12% 不得晋升 Turbo");
+        // Turbo 侧：不因 CPU 回到带内而退出（双阈值迟滞的关键方向）
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        for t in [since + 1_000, since + 60_000] {
+            assert!(!m.step(&in_band, None, t, 0));
+            assert_eq!(m.level, Level::Turbo, "带内 12% 不得退出 Turbo");
+        }
+        assert_eq!(m.switches.len(), 1, "只应有「进入 Turbo」那一次切换");
+    }
+
+    /// ② CPU 低于进入阈值且空闲足够 ⇒ 晋升 Turbo。
+    #[test]
+    fn turbo_enters_below_enter_threshold() {
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        assert_eq!(m.turbo_since_ms, Some(since), "晋升时必须记录驻留起点");
+        assert_eq!(m.switches.back().unwrap().reason, "eager_upgrade_5s");
+    }
+
+    /// ③ 进 Turbo 后 CPU 19% 但未满 30 s 驻留 ⇒ 不退。
+    #[test]
+    fn turbo_exit_blocked_before_min_dwell() {
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut busy = turbo_sample();
+        busy.cpu_pct = 19.0; // >= 退出阈值 18
+        assert!(!m.step(&busy, None, since + 1_000, 0));
+        assert_eq!(m.level, Level::Turbo, "未满 30 s 驻留时 CPU 19% 不得退出");
+        assert!(!m.step(&busy, None, since + TURBO_MIN_DWELL_MS - 1, 0));
+        assert_eq!(m.level, Level::Turbo, "差 1 ms 满驻留也不许退出");
+    }
+
+    /// ④ 满驻留后 CPU 19% ⇒ 立即退出（conservative_immediate）。
+    #[test]
+    fn turbo_exits_after_min_dwell() {
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut busy = turbo_sample();
+        busy.cpu_pct = 19.0;
+        assert!(m.step(&busy, None, since + TURBO_MIN_DWELL_MS, 0));
+        assert_eq!(m.level, Level::Balanced, "满 30 s 驻留后 CPU 19% 必须退出");
+        assert_eq!(m.switches.back().unwrap().reason, "conservative_immediate");
+        assert_eq!(m.turbo_since_ms, None);
+    }
+
+    /// ⑤（阈值校验在 telemetry 的单测里）与本模块的纯判定表驱动。
+    #[test]
+    fn turbo_should_hold_table() {
+        let enter = telemetry::CPU_TURBO_ENTER_BELOW_PCT;
+        let exit = telemetry::CPU_TURBO_EXIT_ABOVE_PCT;
+        // (cpu_pct, idle_secs, target, turbo_since_ms, now_ms, 期望 hold)
+        let cases: [(f32, u64, Level, Option<u64>, u64, bool); 8] = [
+            (12.0, 120, Level::Balanced, Some(0), 60_000, true), // 带内：留
+            (19.0, 120, Level::Balanced, Some(0), 1_000, true),  // CPU 升 + 驻留未满
+            (
+                19.0,
+                120,
+                Level::Balanced,
+                Some(0),
+                TURBO_MIN_DWELL_MS,
+                false, // 满驻留：走
+            ),
+            (19.0, 0, Level::Balanced, Some(0), 1_000, false), // 用户活动：立即走
+            (19.0, 120, Level::Freeze, Some(0), 1_000, false), // 安全让路：不走留
+            (72.0, 120, Level::Eco, Some(0), 1_000, true),    // CPU 顶到 Eco：驻留内留
+            (72.0, 120, Level::Eco, Some(0), TURBO_MIN_DWELL_MS, false),
+            (5.0, 120, Level::Eco, Some(0), 1_000, false), // 内存/电池等非 CPU 原因：立即走
+        ];
+        for (cpu, idle, target, since, now, expected) in cases {
+            let mut s = turbo_sample();
+            s.cpu_pct = cpu;
+            s.idle_secs = idle;
+            assert_eq!(
+                turbo_should_hold(&s, target, enter, exit, since, now),
+                expected,
+                "cpu={cpu} idle={idle} target={target:?} now={now}"
+            );
+        }
+        // 没有驻留起点（强制档残留）：宁可退出，不把 Turbo 卡死
+        let mut s = turbo_sample();
+        s.cpu_pct = 19.0;
+        assert!(!turbo_should_hold(&s, Level::Balanced, enter, exit, None, 1_000));
+    }
+
+    /// ⑥ 真全屏 / CPU≥90 的 Freeze 路径不受驻留限制（安全让路优先）。
+    #[test]
+    fn turbo_dwell_does_not_block_freeze() {
+        // 真全屏：刚进 Turbo 1 s 也立即 Freeze
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let (full, quns) = fullscreen_sample(3);
+        assert!(m.step(&full, quns, since + 1_000, 0));
+        assert_eq!(m.level, Level::Freeze);
+        assert_eq!(m.switches.back().unwrap().reason, "freeze_enter");
+        // CPU 90：同上
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut hot = turbo_sample();
+        hot.cpu_pct = telemetry::CPU_FREEZE_PCT;
+        assert!(m.step(&hot, None, since + 1_000, 0));
+        assert_eq!(m.level, Level::Freeze);
+        assert_eq!(m.switches.back().unwrap().reason, "freeze_enter");
+    }
+
+    /// 非 CPU 原因退出 Turbo 不受驻留限制（用户活动 / 内存紧张）。
+    #[test]
+    fn turbo_exits_immediately_for_non_cpu_reasons() {
+        // 用户结束空闲：即使 CPU 低、驻留未满，也立即退出（Turbo 不限速要马上收回）
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut active = neutral();
+        active.cpu_pct = 5.0;
+        active.idle_secs = 0;
+        assert!(m.step(&active, None, since + 500, 0));
+        assert_eq!(m.level, Level::Balanced);
+        // 可用内存紧张 → 立即 Eco
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut tight = turbo_sample();
+        tight.mem_avail_pct = 5.0;
+        assert!(m.step(&tight, None, since + 500, 0));
+        assert_eq!(m.level, Level::Eco);
+    }
+
+    /// CPU 顶到 Eco 阈值（70%）也属于「CPU 上升」：驻留内先不退 Turbo。
+    #[test]
+    fn turbo_eco_from_cpu_rise_respects_dwell() {
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut hot = turbo_sample();
+        hot.cpu_pct = 72.0;
+        assert!(!m.step(&hot, None, since + 1_000, 0));
+        assert_eq!(m.level, Level::Turbo, "未满驻留时不得因 CPU 70%+ 转 Eco");
+        assert!(m.step(&hot, None, since + TURBO_MIN_DWELL_MS, 0));
+        assert_eq!(m.level, Level::Eco);
     }
 
     // --- QUNS_BUSY 逃生阀 ---

@@ -19225,6 +19225,48 @@ mod tests {
         }
     }
 
+    /// T1.1s：用户缓存（路径级）排除必须**自动**作用到 journal 入口：
+    /// `.rustup\tmp\...` 入口丢弃，`.rustup\toolchains\...`（含 rust-src）保留。
+    ///
+    /// 调用链：watcher 事件 → note_dirty → `dir_key_is_pruned` →
+    /// `searcher::path_in_noise_dir_ignoring_excluded` → `searcher::path_is_user_cache_noise`。
+    /// 本测试即「这一层为什么能治 journal 入口成本」的可执行证据（无需另加调用点）。
+    #[cfg(windows)]
+    #[test]
+    fn dir_key_is_pruned_drops_user_cache_but_keeps_toolchains() {
+        let _lock = crate::searcher::user_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::searcher::set_test_user_cache_roots(
+            r"C:\Users\x",
+            r"C:\Users\x\AppData\Local",
+            r"C:\Users\x\AppData\Roaming",
+        );
+        // journal 键是 `/` 分隔路径；大小写混写也要命中（Windows 语义）。
+        assert!(dir_key_is_pruned(r"C:/Users/x/.rustup/tmp/rustc-pack-1234"));
+        assert!(dir_key_is_pruned(r"C:/Users/x/go/pkg/mod/cache/download/pkg/@v"));
+        assert!(dir_key_is_pruned(r"c:/users/X/AppData/Local/Temp/build"));
+        assert!(dir_key_is_pruned(r"C:/Users/x/.cargo/registry/cache/index.crates.io"));
+        // 保留：toolchains 里的 rust-src 与 go 源码不剪。
+        assert!(
+            !dir_key_is_pruned(
+                r"C:/Users/x/.rustup/toolchains/stable-x86_64-pc-windows-msvc/lib/rustlib/src"
+            ),
+            "rust-src 必须保留（有搜索价值）"
+        );
+        assert!(!dir_key_is_pruned(r"C:/Users/x/go/pkg/mod/github.com/foo/bar"));
+        // 入口判定与建库/查询口径（is_pruned）必须一致。
+        for (p, want) in [
+            (r"C:/Users/x/.rustup/tmp/a", true),
+            (r"C:/Users/x/.rustup/toolchains/x/lib", false),
+            (r"C:/Users/x/AppData/Roaming/Code/logs/x", true),
+            (r"C:/Users/x/AppData/Roaming/Code/User/settings.json", false),
+        ] {
+            assert_eq!(dir_key_is_pruned(p), want, "dir_key_is_pruned({p})");
+            assert_eq!(is_pruned(Path::new(p)), want, "is_pruned({p})");
+        }
+    }
+
     /// E 验收：排除前缀的事件在入口丢弃（不入队、不写 journal），普通目录照常入队。
     #[test]
     fn dirty_entry_drops_excluded_prefix_but_keeps_real_dirs() {
