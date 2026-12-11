@@ -1,0 +1,233 @@
+# M6 · 部署版本漂移（机器上跑的是 v6.1.0，落后 master 十天）
+
+> 用途：下次「rust-seek 又吃 CPU 了 / 又卡了」时，**先花 10 秒确认部署的二进制是不是当前 master 构建的**，再谈优化。
+> 事实来源：2026-12-11 本机实测（部署 exe 指纹、`%LOCALAPPDATA%\rust-seek\stats.json` / `qos.json` / `journal-v1.txt`）
+> + `git log`（`D:\Project\rust-seek`）。行号会变，**字段名、提交短哈希、路径才是锚点**。
+> 配套脚本：`scripts/verify-deployed-build.ps1`（只读，一条命令出 `VERDICT=OK|STALE|UNKNOWN`）。
+
+## 0. 一句话结论
+
+不是新代码慢，是**部署的二进制没跟上仓库**：机器上跑的是 v6.1.0（2026-12-01 构建），
+落后 master 的 2026-12-08/09 那批修复，于是「journal 写放大 + 索引维护活锁」的原始形态被原样跑了一遍。
+本文只记录**根因与检测手段**；部署动作与前后测量由 Lead 执行，本文不声称「已修复 CPU」。
+
+## 1. 现象（用户视角）
+
+| 观测项 | 实测值 | 说明 |
+|---|---|---|
+| 4 小时累计 CPU 时间 | **2,083 s** | ≈ 14.5% 单核持续占用，用户报「4 小时吃了 2083 秒 CPU」 |
+| 单线程 CPU | **0.92 核** | 16 核机器上整机只有 ≈5.8%，**单看整机百分比会漏判** |
+| 进程 | 2 个 `rust-seek.exe`（PID 23900 / 28624，启动于 2026-12-11 10:27 / 10:30） | 都指向部署位；进程启动时间早于部署位被替换的时间（见 §5.1），**在跑的是旧映像** |
+
+## 2. 证据
+
+### 2.1 journal 里 99.6% 是「永远不会被索引的目录」
+
+| 指标 | 事故快照（2026-12-10/11） |
+|---|---|
+| `journal-v1.txt` 行数 | **17,344** |
+| 其中被排除规则命中的行 | **17,270（99.6%）** |
+| 压缩后唯一目录 | **13** |
+
+Top churn（按行数）：`.gradle/caches` **6,896**、`.cache` **2,221**，其余为零散缓存/构建目录。
+⇒ 这 17,270 条脏事件进队后**必然被剪枝掉**，除了把 journal 撑大、让维护轮空转，没有任何产出。
+master 的 `dir_key_is_pruned`（`src/index.rs`）就是在**入口**把这类目录丢掉（`journal 不再为永不索引的目录记账`）。
+
+### 2.2 维护侧追不上（活着但空转）
+
+| 字段（`stats.json`） | 实测 | 判读 |
+|---|---|---|
+| `pending_dirty` | 在 **1.0–2.0 万** 之间摆动（15:52 复测 11,662） | 脏队列长期上万 = 消费速度 < 产生速度 |
+| `sweeps_deferred` | 1,454 | 维护在持续自我退避 |
+| `refresh_skipped` / `slot_busy` | 249 / 344 | 维护轮被占满、跳过 |
+| `publish_count` | 2 | 长时间几乎不发布（脏的没变成可查的） |
+
+补充铁证：这份 `stats.json` **根本没有** `journal_bytes` / `journal_cap` / `journal_base` /
+`need_full_scan` / `dirty_dropped_total` / `dirty_overflowed_total` / `build_paced` 这些字段——
+它们是 38ea36b 才加进 `IndexStats` 的。**写出这个文件的进程早于 38ea36b**。
+
+### 2.3 QoS 档位在 15% 阈值附近抖动，且 Turbo 不限速
+
+`qos.json` 在 2026-12-11 15:47–15:49 的 2 分 19 秒里翻转 **8 次**：
+
+| 切换 | `cpu_pct` | `reason` |
+|---|---|---|
+| turbo → balanced | 8.7 / 18.4 / 15.6 / 17.0 | `conservative_immediate` |
+| balanced → turbo | 14.2 / 9.9 / 11.1 / 10.7 | `eager_upgrade_5s` |
+
+阈值是 `telemetry::CPU_TURBO_BELOW_PCT = 15.0`（单点、无迟滞）；`qos::factor_for` 里
+**Turbo 的 pace 倍数 = 0（不限速）**、Balanced = 1、Eco = 10、Freeze = 100。
+⇒ 「越闲越跑满 → 跑满触发降档 → 降档后变闲 → 升回 Turbo」的自我振荡，
+CPU 消耗的正是本可以用来收敛 `pending_dirty` 的那部分。
+
+### 2.4 部署二进制指纹
+
+| 项 | 值 |
+|---|---|
+| 路径 | `C:\Users\Administrator\rust-seek\target\release\rust-seek.exe` |
+| `--version` | `rust-seek 6.1.0` |
+| 大小 / mtime | 10,736,128 B / `2026-12-10T16:16:40`（事故期间） |
+| sha256 | `56C3113436BFEA86AA240FFF820132A88967854491AE24B1E289C617991EFF19`（事故期间） |
+| 仓库 HEAD（同一时刻） | `a386d84`，2026-12-10T13:14:14，`v6.1.0-20-g…` |
+
+### 2.5 关键判据：二进制里没有 12-08 之后才有的字符串
+
+`dirty_dropped_total` 是 38ea36b 新增的 stats 字段名，在 release 二进制里是**字符串字面量**：
+
+| 二进制 | `dirty_dropped_total` |
+|---|---|
+| 部署位 exe | **ABSENT** |
+| 仓库 `target\release\rust-seek.exe`（2026-12-10 13:31 构建） | **FOUND@9,240,649** |
+
+⇒ 部署二进制确实早于 38ea36b，不是「同一份代码的另一次构建」。
+
+## 3. 根因
+
+1. **部署 v6.1.0 缺 2026-12-08/09 的全部修复**，其中直接相关的是：
+   - `38ea36b` journal 写放大 + 索引维护活锁根治：**入口过滤**（`dir_key_is_pruned`）、
+     内存去重缓冲（4096 条 / 500 ms）、相对阈值压缩、撞 cap 先压缩不早退；
+   - `f715953` journal 压缩改**相对阈值**（把 O(n) 全量重写变成 O(新增)）；
+   - `596c721` **假全屏误判**修复（`QUNS_BUSY(2)` 不再折叠成 fullscreen）+ `usn` PollBackoff 200→1000 ms；
+   - `a386d84` 发布节奏 T2.3（Eco/Freeze 时推迟发布、块边界让出）。
+2. **入口不过滤**：旧二进制对每个事件都先记账再判排除，17,270 条无用目录照样进 journal，
+   压缩判据又是绝对阈值 ⇒ 写放大回归。
+3. **没有任何「部署版本 vs 仓库 HEAD」的检测手段**：`--version` 从 2026-12-01 起就是 `6.1.0`
+   没 bump 过，所以「版本号相同」既不能证明是同一份代码，也没人能在 10 秒内发现漂移——
+   这次只能靠事后翻 journal 倒推。
+
+## 4. 检测手段（本次新增，只读）
+
+```powershell
+# 默认检查本机部署位；漂移则 exit 1
+pwsh -NoProfile -File scripts\verify-deployed-build.ps1
+
+# 收紧「多久没重新部署」的容忍度
+pwsh -NoProfile -File scripts\verify-deployed-build.ps1 -MaxAgeDays 7
+
+# 检查任意发布产物是否由该仓库当前 HEAD 构建
+pwsh -NoProfile -File scripts\verify-deployed-build.ps1 -DeployedPath D:\ci\drop\rust-seek.exe -RepoPath D:\src\rust-seek
+```
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `-DeployedPath` | `C:\Users\Administrator\rust-seek\target\release\rust-seek.exe` | 正在跑的 exe |
+| `-RepoPath` | `D:\Project\rust-seek` | 源码仓库根（含 `.git` / `Cargo.toml`） |
+| `-MaxAgeDays` | `14` | mtime 距今超过这么多天即 STALE |
+| `-VersionProbeTimeoutSec` | `20` | 单次 `--version` 探测超时 |
+| `-BuildArtifactPath` | `<RepoPath>\target\release\rust-seek.exe` | **权威基准**：与部署 exe 逐字节比较；文件不存在则退化为「mtime vs HEAD」 |
+
+判定规则与退出码（与 `scripts\run-gate.ps1` 的 0/1/2 约定一致，**不抛裸异常**）：
+
+| 退出码 | `VERDICT` | 触发条件 |
+|---|---|---|
+| 0 | `OK` | 未命中任何一条 |
+| 1 | `STALE` | ① 仓库构建产物存在且与部署 exe **sha256 不等**（`BINARY_DIFFERS_FROM_REPO_BUILD`）；② 无构建产物时退化为「部署 exe mtime **早于仓库 HEAD 提交时间**」；③ mtime 距今 **> `-MaxAgeDays`**；④ `--version` **≠** `Cargo.toml` 版本 |
+| 2 | `UNKNOWN` | 部署 exe 不存在 / 版本读不到 / `git` 不可用 / 目录不是 git 仓库 / HEAD 时间无法解析 |
+
+**为什么先认逐字节比较、而不认 mtime**（2026-12-11 实测踩到）：只有 `#[cfg(test)]` 的提交
+（`5e9788c` 就是）**不进 release 二进制**，但它的提交时间晚于构建时间 ⇒ 纯时间戳判据会把
+「部署位就是当前源码的产物」误报成 STALE（首版脚本实测 `VERDICT=STALE` / exit 1）。
+仓库里 `target\release\rust-seek.exe` 若按当前源码构建，sha256 相等才是「部署位 == 这份源码产物」
+的硬证据；实测 `FD0161D7…` 两侧一致 ⇒ `VERDICT=OK` / exit 0。
+
+输出的关键行：`DEPLOYED_VERSION` / `DEPLOYED_SHA256` / `DEPLOYED_MTIME` / `DEPLOYED_AGE_DAYS` /
+`REPO_HEAD` / `REPO_HEAD_COMMIT_TIME` / `REPO_HEAD_DESCRIBE` / `REPO_CARGO_VERSION` /
+`REPO_DIRTY_FILES` / `REPO_BUILD_ARTIFACT` / `REPO_BUILD_SHA256` / `BINARY_MATCHES_REPO_BUILD` /
+`REASON` / `VERDICT`。
+
+**只读保证**：脚本绝不替换 / 移动 / 删除 exe，不启动常驻进程（只做一次带隔离环境变量的
+`--version` 短命探测，超时强杀，临时目录在 `finally` 里删除），不写真实 `%LOCALAPPDATA%`
+（探测进程的 `LOCALAPPDATA` / `RUST_SEEK_STATE_DIR` 指向 `$env:TEMP` 下的唯一目录，
+并设 `RUST_SEEK_TEST_ISOLATED=1`）。
+
+## 5. 现状与未闭环
+
+### 5.1 事实记录：部署与修复结果（Lead 执行）
+
+| 时刻 | 部署位 exe | 说明 |
+|---|---|---|
+| 2026-12-11 15:26 首次读取 | sha256 `56C3113…`，10,736,128 B，mtime `2026-12-10T16:16:40` | 旧二进制（早于 38ea36b） |
+| 2026-12-11 15:52 | sha256 `FD0161D…`，10,825,728 B，mtime `2026-12-10T13:31:56`，CreationTime `2026-12-11T15:52:42` | 与仓库 `target\release` 构建**逐字节相同** |
+| 2026-12-11 15:55:50 | 新进程 PID 28816 启动（旧 10:27 进程已停止） | 新映像生效 |
+
+**修复前后实测（同一台机、同一索引、`--hidden` 常驻）**：
+
+| 指标 | 修复前（v6.1.0 旧二进制） | 修复后（master 构建） |
+|---|---|---|
+| `journal-v1.txt` | 2,019,026 B / 17,344 行 | **190 B / 6 行**（稳态 80 B） |
+| `pending_dirty` | 10,198 ↔ 19,758 摆动 | **1–3** |
+| `dirty_dropped_total` | 字段不存在 | **4,879**（入口过滤在丢弃永不索引的目录） |
+| 自身 CPU（60 s 窗口） | 0.894 核 | 0.02–0.12 核 |
+| 自身 CPU（8 min 窗口） | — | **0.014 核**（6.9 s / 480 s） |
+| 自身 CPU（20 min 窗口） | — | **0.012 核**（14.5 s / 1200 s）⇒ 折合 4 小时 ≈ **174 CPU 秒**（修复前 2,083–2,869 s） |
+| `sweeps_deferred` / `last_sweep_ms` | 1454 / 53,634 ms | 0 / 0（20 min 窗口内未再触发全盘巡） |
+
+即：**4 小时 CPU 从 2,083–2,869 秒降到约 174 秒（约 −92%）**；journal 从 2 MB 收敛到 190 B。
+
+### 5.2 未闭环 1：SKIP_DIRS 的覆盖率是决策，不是 bug
+
+`src/searcher.rs` 的 `SKIP_DIRS` 只有 17 项（`$recycle.bin` / `$extend` /
+`system volume information` / `winsxs` / `node_modules` / `.git` / `.hg` / `.svn` / `target` /
+`__pycache__` / `.venv` / `venv` / `.tox` / `.cache` / `.gradle` / `.next` / `.nuxt`），
+`is_noise_dir_name` 再补 4 项（含 `recovery`）。
+`.bun` / `.rustup` / `go/pkg` / `AppData` 等目录**不在其中**，它们在本机持续 churn。
+加不加属于「索引覆盖率 vs 常驻开销」的产品决策，**本文不替它下结论**，需另立任务评估。
+
+### 5.3 未闭环 2：QoS 15% 阈值抖动需加迟滞
+
+`CPU_TURBO_BELOW_PCT = 15.0` 是单点阈值、无迟滞，实测在 15% 附近每分钟翻转数次（§2.3）。
+修法（迟滞 / 双阈值 / 最短驻留时间）需另立任务，且必须与 `run-gate.ps1` 的
+「整机 CPU ≤15% 才设门」判据一起改，否则门禁本身会跟着抖。
+
+### 5.4 未闭环 3：部署动作没有脚本化
+
+本次漂移能发生十天的根本原因是「构建 → 部署 → 确认版本」全靠手工。
+下一步应把 `cargo build --release` + 拷贝 + `verify-deployed-build.ps1` 串成一条发布脚本，
+并在部署后**强制**跑一次本脚本（`VERDICT=OK` 才算部署完成）。
+
+## 6. 已知陷阱（判读前先读这一节）
+
+- **mtime 不是构建时间**。`Copy-Item` 会把**源文件 mtime 带过来**，而 `CreationTime` 才是落地时间：
+  本机实测部署位 `CreationTime=2026-12-11T15:52:42`、`mtime=2026-12-10T13:31:56`。
+  任何只拿 mtime 当「构建时间」的推论都会错，**除非**你确认文件没被复制过。
+- **版本号不代表代码**。`Cargo.toml` 的版本从 v6.1.0（2026-12-01）起没 bump 过，
+  两个 `--version` 都是 `6.1.0` 的二进制可能差 20+ 个提交。这也是本脚本要同时看
+  「mtime 早于 HEAD 提交时间」和「版本不一致」两条启发式的原因。
+- **权威判据只有一条**：用当前 HEAD 重新构建、比 sha256。脚本已把它做成主判据
+  （`BINARY_MATCHES_REPO_BUILD`），只在仓库没有 `target\release\rust-seek.exe` 时才退化到
+  「mtime 早于 HEAD」这条启发式——后者会**误判**（构建后仓库又提交了只含测试/文档的提交，
+  二进制没缺任何东西但 mtime 早于新 HEAD；2026-12-11 实测踩到）也会**漏判**
+  （HEAD 因无关提交前移、二进制确实缺修复，只要 mtime 够新就报 OK）。
+  「版本不一致」这条同理只能抓跨版本漂移，抓不到同版本内落后 20+ 提交的情况。
+- **进程活着 ≠ 正常**。`pending_dirty` 上万摆动 + 0.92 核 = 活着但空转；此时
+  「不写 journal / 不发布」不是省电，是增量通道在空转（同 M5 §4 第 2 条）。
+- **`stats.json` / `qos.json` 落盘被节流到 ≤1 次/60 s**（M5 §0），判前进性优先看
+  `journal-v1.txt` / `index-v1.delta` / `publish-stamp` 的 size/mtime。
+- **部署 exe 是 GUI 子系统**（`build.rs` 里 `/SUBSYSTEM:WINDOWS`），直接 `& exe --version`
+  可能拿不到 stdout；必须重定向（本脚本就是这么做的）或读 `VersionInfo.FileVersion` 兜底。
+- **`--version` 探测会起一个短命进程**。这不是「启动常驻进程」：不传 `--hidden`、
+  不碰 GUI/托盘/热键，且用 `RUST_SEEK_TEST_ISOLATED=1` + 隔离状态目录 + 20 s 超时。
+
+## 7. 一条命令复核
+
+```powershell
+pwsh -NoProfile -File scripts\verify-deployed-build.ps1
+# 关注：VERDICT / REASON / BINARY_MATCHES_REPO_BUILD / DEPLOYED_MTIME / REPO_HEAD_DESCRIBE
+git -C D:\Project\rust-seek log -1 --format='%h %cI %s'
+git -C D:\Project\rust-seek rev-list --count v6.1.0..HEAD   # 落后 release tag 多少个提交
+```
+
+**部署后的运行时复核**（CPU 是否真的降了，不能只看 exe 换了）：
+
+```powershell
+$pid2 = (Get-CimInstance Win32_Process -Filter "Name='rust-seek.exe'" |
+         Where-Object { $_.CommandLine -like '*--hidden*' }).ProcessId
+$p = Get-Process -Id $pid2; $c = $p.TotalProcessorTime.TotalSeconds; $t = Get-Date
+Start-Sleep -Seconds 120; $p.Refresh()
+$cores = ($p.TotalProcessorTime.TotalSeconds - $c) / ((Get-Date) - $t).TotalSeconds
+"cores=$cores"                      # 健康：<= 0.10；故障态：~0.9
+Get-Content "$env:LOCALAPPDATA\rust-seek\stats.json" -Raw   # pending_dirty 应 <= 10
+```
+
+**关键**：换 exe 之后必须确认**在跑的进程**是新映像（看 `StartTime` 晚于替换时刻），
+否则旧映像会继续烧 CPU，而 `verify-deployed-build.ps1` 仍报 `VERDICT=OK`。
