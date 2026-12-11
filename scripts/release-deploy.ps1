@@ -127,7 +127,7 @@ param(
     # 保留几个 .bak-* 备份
     [ValidateRange(1, [int]::MaxValue)][int]$BackupKeep = 5,
     # 重启等待超时（秒）
-    [ValidateRange(1, 600)][int]$RestartTimeoutSec = 30,
+    [ValidateRange(1, 600)][int]$RestartTimeoutSec = 60,
     # 运行时 CPU 采样秒数（0 = 跳过）
     [ValidateRange(0, 3600)][int]$WatchSec = 0,
     # 跳过构建
@@ -221,28 +221,41 @@ function Get-SafeDeployChildPath {
 # 只列出：可执行路径 == 部署位、且命令行含 --hidden 的实例（不碰 --mcp / 其它进程）
 function Get-HiddenInstances {
     param([string]$ExeName, [string]$ExpectedExeFull)
+    # 性能：**优先用 Get-Process，不用 Get-CimInstance**。
+    # 2026-12-11 实测：本机 Win32_Process CIM 查询单次可达数十秒（WMI 争用），
+    # 30 s 的轮询窗口里只跑到 1–2 次，把「其实已重启成功」误判成 RESTART_TIMEOUT。
+    # Get-Process 走进程快照，毫秒级；PowerShell 7 的 Process 对象自带 Path / CommandLine。
     $procs = @()
     try {
-        $procs = @(Get-CimInstance -ClassName Win32_Process -Filter ("Name='{0}'" -f $ExeName) -ErrorAction Stop)
+        $procs = @(Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($ExeName)) -ErrorAction Stop)
     }
     catch {
         return @()
     }
     $result = foreach ($p in $procs) {
         $path = $null
-        try { $path = [string]$p.ExecutablePath } catch { $path = $null }
+        try { $path = [string]$p.Path } catch { $path = $null }
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            # Path 拿不到（权限/竞态）才退回 CIM，且只查这一个 PID
+            try { $path = [string](Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId={0}' -f $p.Id) -ErrorAction Stop).ExecutablePath } catch { $path = $null }
+        }
         if ([string]::IsNullOrWhiteSpace($path)) { continue }
         $full = $path
         try { $full = [System.IO.Path]::GetFullPath($path) } catch { }
         if (-not [string]::Equals($full.TrimEnd([char[]]@('\', '/')), $ExpectedExeFull.TrimEnd([char[]]@('\', '/')), [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         $cmd = ''
         try { $cmd = [string]$p.CommandLine } catch { $cmd = '' }
+        if ([string]::IsNullOrWhiteSpace($cmd)) {
+            try { $cmd = [string](Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId={0}' -f $p.Id) -ErrorAction Stop).CommandLine } catch { $cmd = '' }
+        }
         if ($cmd -notmatch '(?i)(^|\s)--hidden(\s|$)') { continue }
+        $start = [datetime]::MinValue
+        try { $start = [datetime]$p.StartTime } catch { $start = [datetime]::MinValue }
         [pscustomobject]@{
-            Id             = [int]$p.ProcessId
+            Id             = [int]$p.Id
             ExecutablePath = $full
             CommandLine    = $cmd
-            StartTime      = [datetime]$p.CreationDate
+            StartTime      = $start
         }
     }
     return @($result)
@@ -640,11 +653,23 @@ else {
         $startAttempts = 0
         $lastStartAt = [datetime]::MinValue
         $newHidden = @()
+        $pollNo = 0
+        $directLaunchTried = $false
+        $lastDiagAt = [datetime]::MinValue
         while ([datetime]::Now -lt $deadline) {
+            $pollNo++
             $newHidden = @(Get-HiddenInstances -ExeName $exeName -ExpectedExeFull $expectedExeFull | Where-Object { $null -ne $script:swapCompletedAt -and $_.StartTime -gt $script:swapCompletedAt })
             if ($newHidden.Count -gt 0) { break }
             $curTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
             $state = if ($null -ne $curTask) { [string]$curTask.State } else { 'Unknown' }
+            # 诊断行（每 ~5 s 一行）：超时时能直接看出「没进程」「进程在但 StartTime 不新」还是「任务状态卡住」。
+            if (([datetime]::Now - $lastDiagAt).TotalSeconds -ge 5) {
+                $anyPid = @(Get-CimInstance -ClassName Win32_Process -Filter ("Name='{0}'" -f $exeName) -ErrorAction SilentlyContinue |
+                    ForEach-Object { 'PID={0} START={1}' -f $_.ProcessId, (([datetime]$_.CreationDate).ToString('o')) }) -join '; '
+                Write-Host ('RESTART_WAIT poll={0} elapsed={1:N0}s task={2} fresh={3} all=[{4}]' -f `
+                    $pollNo, ([datetime]::Now - ($deadline.AddSeconds(-$RestartTimeoutSec))).TotalSeconds, $state, $newHidden.Count, $anyPid)
+                $lastDiagAt = [datetime]::Now
+            }
             $shouldStart = ($startAttempts -lt 3) -and (($startAttempts -eq 0) -or (([datetime]::Now - $lastStartAt).TotalSeconds -gt 5))
             if ($state -ne 'Running' -and $shouldStart) {
                 Write-Host ('START_SCHEDULED_TASK attempt={0} state={1}' -f ($startAttempts + 1), $state)
@@ -652,10 +677,18 @@ else {
                 $startAttempts++
                 $lastStartAt = [datetime]::Now
             }
+            # 兜底：计划任务连续 3 次都没拉起进程（或任务卡在 Running 但无进程）⇒ 直接起一次部署位的
+            # --hidden 实例。这不是「绕过计划任务」，因为计划任务本身就是同一条命令行；先任务、后直起，
+            # 只是为了不把「任务管理器状态滞后」误判成部署失败（2026-12-11 实测踩到一次假 FAILED）。
+            if (-not $directLaunchTried -and $startAttempts -ge 3 -and ([datetime]::Now - $lastStartAt).TotalSeconds -gt 10) {
+                Write-Host ('DIRECT_LAUNCH_FALLBACK exe={0} args=--hidden' -f $DeployedPath)
+                Start-Process -FilePath $DeployedPath -ArgumentList '--hidden' -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+                $directLaunchTried = $true
+            }
             Start-Sleep -Milliseconds 250
         }
         if ($newHidden.Count -eq 0) {
-            throw ('RESTART_TIMEOUT: {0}s 内没有出现 StartTime > 替换完成时刻({1}) 的新 --hidden 实例' -f $RestartTimeoutSec, $script:swapCompletedAt.ToString('o'))
+            throw ('RESTART_TIMEOUT: {0}s 内没有出现 StartTime > 替换完成时刻({1}) 的新 --hidden 实例（见上面 RESTART_WAIT 诊断行）' -f $RestartTimeoutSec, $script:swapCompletedAt.ToString('o'))
         }
         Write-Field 'NEW_PID' $newHidden[0].Id
         Write-Field 'NEW_PID_START' $newHidden[0].StartTime.ToString('o')

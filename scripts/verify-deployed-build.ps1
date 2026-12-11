@@ -114,6 +114,19 @@ function Invoke-Git {
     }
 }
 
+# 带一次重试的 git：本机安全软件（ztsmedr/ztsmrtp）会拖慢或偶发阻断**进程创建**，
+# 单次 spawn 实测可达 15 s 甚至偶发失败；一次 git 失败就让整轮判定落到 UNKNOWN 过于脆弱
+# （2026-12-11 实测：release-deploy 内嵌调用偶发 HEAD_TIME_UNREADABLE，standalone 重跑就 OK）。
+function Invoke-GitRetry {
+    param([string]$GitExe, [string]$Repo, [string[]]$GitArgs, [int]$Attempts = 2)
+    $last = $null
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        $last = Invoke-Git -GitExe $GitExe -Repo $Repo -GitArgs $GitArgs
+        if ($last.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($last.StdOut)) { return $last }
+    }
+    return $last
+}
+
 # 结果先全部置空：任何一步失败都落到 UNKNOWN，而不是抛裸异常
 $verdict = 'UNKNOWN'
 $reasons = [System.Collections.Generic.List[string]]::new()
@@ -155,26 +168,32 @@ try {
         }
         else {
             $isGitRepo = $true
-            $r = Invoke-Git -GitExe $gitExe -Repo $RepoPath -GitArgs @('rev-parse', '--short', 'HEAD')
-            if ($r.ExitCode -eq 0) { $headShort = $r.StdOut }
-            $r = Invoke-Git -GitExe $gitExe -Repo $RepoPath -GitArgs @('rev-parse', 'HEAD')
-            if ($r.ExitCode -eq 0) { $headFull = $r.StdOut }
-            $r = Invoke-Git -GitExe $gitExe -Repo $RepoPath -GitArgs @('log', '-1', '--format=%cI')
+            # 一次 git 调用取齐 HEAD 的短哈希 / 全哈希 / 提交时间（本机进程启动开销大，
+            # 6 次 spawn 实测 100 s+；合并成一次后整轮从 ~120 s 降到 ~40 s）。
+            $r = Invoke-GitRetry -GitExe $gitExe -Repo $RepoPath -GitArgs @('log', '-1', '--format=%h%n%H%n%cI')
             if ($r.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($r.StdOut)) {
-                $parsed = [datetimeoffset]::MinValue
-                if ([datetimeoffset]::TryParse($r.StdOut, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) {
-                    $headCommitTime = $parsed
+                $parts = @($r.StdOut -split "`n" | ForEach-Object { $_.Trim() })
+                if ($parts.Count -ge 1) { $headShort = $parts[0] }
+                if ($parts.Count -ge 2) { $headFull = $parts[1] }
+                if ($parts.Count -ge 3) {
+                    $parsed = [datetimeoffset]::MinValue
+                    if ([datetimeoffset]::TryParse($parts[2], [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+                        $headCommitTime = $parsed
+                    }
+                    else {
+                        $reasons.Add('HEAD_TIME_UNPARSEABLE')
+                    }
                 }
                 else {
-                    $reasons.Add('HEAD_TIME_UNPARSEABLE')
+                    $reasons.Add('HEAD_TIME_UNREADABLE')
                 }
             }
             else {
                 $reasons.Add('HEAD_TIME_UNREADABLE')
             }
-            $r = Invoke-Git -GitExe $gitExe -Repo $RepoPath -GitArgs @('describe', '--tags', '--long', 'HEAD')
+            $r = Invoke-GitRetry -GitExe $gitExe -Repo $RepoPath -GitArgs @('describe', '--tags', '--long', 'HEAD')
             if ($r.ExitCode -eq 0) { $headDescribe = $r.StdOut }
-            $r = Invoke-Git -GitExe $gitExe -Repo $RepoPath -GitArgs @('status', '--porcelain')
+            $r = Invoke-GitRetry -GitExe $gitExe -Repo $RepoPath -GitArgs @('status', '--porcelain')
             if ($r.ExitCode -eq 0) {
                 $dirtyCount = if ([string]::IsNullOrWhiteSpace($r.StdOut)) { 0 } else { ($r.StdOut -split "`n").Count }
             }
@@ -200,11 +219,35 @@ try {
         $deployedSha = (Get-FileHash -LiteralPath $DeployedPath -Algorithm SHA256).Hash
     }
 
+    # ---------- 3.5 与仓库自身构建产物逐字节比较（权威判据；必须在版本探测之前） ----------
+    # 为什么要这一层：`mtime < HEAD 提交时间` 会把「只改了测试/文档的提交」误判成
+    # 部署过期（`#[cfg(test)]` 根本不进 release 二进制）。反过来，仓库里的
+    # `target\release\rust-seek.exe` 若是**按当前源码**构建出来的，它与部署 exe 的
+    # sha256 相等就等价于「部署位就是这份源码的产物」——这比时间戳硬得多。
+    # 放在版本探测之前是为了**懒探测**：sha 匹配时版本号已确定，没必要再起一次 exe。
+    $artifactPath = if ([string]::IsNullOrWhiteSpace($BuildArtifactPath)) {
+        Join-Path $RepoPath 'target\release\rust-seek.exe'
+    }
+    else { $BuildArtifactPath }
+    $artifactItem = if (Test-Path -LiteralPath $artifactPath -PathType Leaf) { Get-Item -LiteralPath $artifactPath } else { $null }
+    $artifactSha = $null
+    $binaryMatchesRepoBuild = $null
+    if ($null -ne $artifactItem) {
+        $artifactSha = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash
+        if ($null -ne $deployedSha) {
+            $binaryMatchesRepoBuild = ($artifactSha -eq $deployedSha)
+        }
+    }
+
     # ---------- 4. 版本探测（隔离 + 超时 + 强杀，绝不落真实 %LOCALAPPDATA%） ----------
+    # **懒探测**：sha 已与仓库构建产物逐字节相等时，版本号是确定的，不必再起一次 exe。
+    # 本机实测（2026-12-11）单次 `--version` 探测要 ~60 s（GUI 子系统 + 10 MB 被安全软件
+    # 扫），占了整轮一半以上；而它在「sha 匹配」这条权威判据下不提供任何额外信息。
     $cliVersion = $null
     $probeState = 'skipped'
+    $probeNeeded = ($null -ne $deployedItem) -and ($binaryMatchesRepoBuild -ne $true)
     $tempRoot = Join-Path $env:TEMP ('rust-seek-verify-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
-    if ($null -ne $deployedItem) {
+    if ($probeNeeded) {
         try {
             New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
             $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -255,25 +298,6 @@ try {
     $fileVersion = $null
     if ($null -ne $deployedItem) {
         try { $fileVersion = $deployedItem.VersionInfo.FileVersion } catch { $fileVersion = $null }
-    }
-
-    # ---------- 4.5 与仓库自身构建产物逐字节比较（权威判据） ----------
-    # 为什么要这一层：`mtime < HEAD 提交时间` 会把「只改了测试/文档的提交」误判成
-    # 部署过期（`#[cfg(test)]` 根本不进 release 二进制）。反过来，仓库里的
-    # `target\release\rust-seek.exe` 若是**按当前源码**构建出来的，它与部署 exe 的
-    # sha256 相等就等价于「部署位就是这份源码的产物」——这比时间戳硬得多。
-    $artifactPath = if ([string]::IsNullOrWhiteSpace($BuildArtifactPath)) {
-        Join-Path $RepoPath 'target\release\rust-seek.exe'
-    }
-    else { $BuildArtifactPath }
-    $artifactItem = if (Test-Path -LiteralPath $artifactPath -PathType Leaf) { Get-Item -LiteralPath $artifactPath } else { $null }
-    $artifactSha = $null
-    $binaryMatchesRepoBuild = $null
-    if ($null -ne $artifactItem) {
-        $artifactSha = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash
-        if ($null -ne $deployedSha) {
-            $binaryMatchesRepoBuild = ($artifactSha -eq $deployedSha)
-        }
     }
 
     # ---------- 5. 判定 ----------
