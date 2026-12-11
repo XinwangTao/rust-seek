@@ -204,13 +204,33 @@ pub fn auto_refresh_secs() -> u64 {
 /// 遍历线程数：后台维护把并发压到浅队列（Windows 上核数一半、最多 8 条），
 /// 用户主动发起的搜索封顶 16 条。索引巡盘本身是随机元数据读，
 /// 线程开太多只会把磁盘队列堆深、把前台应用饿死，吞吐并不涨。
+///
+/// 第 18 轮：首次全盘建库期（BUILD_PHASE）再统一封顶到
+/// [`crate::qos::build_threads_cap`]（默认 2）——后台建库那条路已经被
+/// `qos::background_threads` 压过，这里兜住**非后台入口**（`build_sync` 走礼貌档
+/// ≤8 条），否则「建库期线程封顶」只在 GUI 后台构建上成立。
 fn walk_threads(background: bool) -> usize {
-    if background {
+    let threads = if background {
         crate::qos::background_threads(num_cpus::get())
     } else {
         // 建库 / 全盘 stat 巡 → 半前台档：有人等结果，但不该把磁盘打满
         crate::qos::interactive_threads()
+    };
+    if crate::qos::is_build_paced() {
+        threads.min(crate::qos::build_threads_cap())
+    } else {
+        threads
     }
+}
+
+/// 在一趟**全盘建库**外面套上建库期限速（线程封顶 + pace 倍数），
+/// 返回后立即复位。守卫在 Drop 里复位，`panic` 展开也不会把限速留在进程里。
+///
+/// 只包「真正遍历」那一段：建库结束后的落盘/发布按原样走（publish 有自己的
+/// 推迟/让出节奏，第 18 轮不动它）。
+fn with_build_phase<T>(f: impl FnOnce() -> T) -> T {
+    let _paced = crate::qos::enter_build_phase();
+    f()
 }
 
 #[repr(C)]
@@ -2134,6 +2154,16 @@ pub struct IndexStats {
     pub usn_poll_wakes: u64,
     /// 事件驱动刷新线程当前的轮询间隔（毫秒；0 = 还没跑过）。
     pub usn_backoff_ms: u64,
+    /// 第 18 轮：本进程**此刻**是否处于「建库期主动限速」生效状态
+    /// （BUILD_PHASE 且 `RUST_SEEK_BUILD_PACE` 没关）。首次全盘建库结束 /
+    /// panic 展开后自动回 false。
+    pub build_paced: bool,
+    /// 建库期遍历线程上限（`RUST_SEEK_BUILD_THREADS`，默认 2，1..=16）。
+    /// 报的是**配置值**：限速开关关掉时它仍是配置值，靠 `build_paced` 区分是否生效。
+    pub build_threads: u32,
+    /// 建库期 pace 倍数下限（`RUST_SEEK_BUILD_PACE_FACTOR`，默认 2）：与 QoS 档位倍数
+    /// 取 max 后真正用于 `qos::pace`（默认 30k → 15k dirs/s）。
+    pub build_pace_factor: u32,
 }
 
 impl IndexStats {
@@ -2157,7 +2187,8 @@ impl IndexStats {
                 "\"utf8_verify\":\"{}\",\"cache_corrupt\":{},",
                 "\"journal_bytes\":{},\"journal_cap\":{},\"journal_base\":{},",
                 "\"need_full_scan\":{},\"dirty_dropped_total\":{},\"dirty_overflowed_total\":{},",
-                "\"usn_poll_wakes\":{},\"usn_backoff_ms\":{}}}"
+                "\"usn_poll_wakes\":{},\"usn_backoff_ms\":{},",
+                "\"build_paced\":{},\"build_threads\":{},\"build_pace_factor\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2211,13 +2242,16 @@ impl IndexStats {
             self.dirty_overflowed_total,
             self.usn_poll_wakes,
             self.usn_backoff_ms,
+            self.build_paced,
+            self.build_threads,
+            self.build_pace_factor,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2270,6 +2304,9 @@ impl IndexStats {
             self.dirty_overflowed_total,
             self.usn_poll_wakes,
             self.usn_backoff_ms,
+            self.build_paced,
+            self.build_threads,
+            self.build_pace_factor,
         )
     }
 }
@@ -2356,6 +2393,10 @@ pub fn stats() -> IndexStats {
         dirty_overflowed_total: DIRTY_OVERFLOWED.load(Ordering::Relaxed),
         usn_poll_wakes: STATS_USN_POLL_WAKES.load(Ordering::Relaxed),
         usn_backoff_ms: STATS_USN_BACKOFF_MS.load(Ordering::Relaxed),
+        // 第 18 轮：建库期主动限速的观测出口（阈值/开关/生效状态都不靠日志）。
+        build_paced: crate::qos::is_build_paced(),
+        build_threads: crate::qos::build_threads_cap() as u32,
+        build_pace_factor: crate::qos::build_pace_factor(),
     }
 }
 
@@ -3132,7 +3173,9 @@ fn spawn_build(slot: BuildSlot) {
         };
         // 建索引期间照样在遍历全盘：先记下日志位置，建完提交，下次启动就能走增量
         let sweep = crate::usn::snapshot_before_sweep(&integration::local_drives());
-        let mut built = build();
+        // 第 18 轮：建库期主动限速（线程封顶 2 + pace 倍数 ≥2）。守卫只包真正遍历的
+        // 那一段，落盘/发布仍按原节奏走；panic 展开时 Drop 自动复位。
+        let mut built = with_build_phase(build);
         if let Some(index) = built.as_mut() {
             index.usn = sweep;
             stamp_snapshot(LAST_BUILD_SNAP.load(Ordering::Relaxed));
@@ -3175,7 +3218,11 @@ pub fn build_sync() -> bool {
         crate::lease::Acquire::AlreadyMine => None,
     };
     let sweep = crate::usn::snapshot_before_sweep(&integration::local_drives());
-    let outcome = build_with_match(None, None, 0, false, false).map(|(index, _)| index);
+    // 第 18 轮：建库期主动限速（同上）。只读进程在上面 `reader_mode()` 早退路径里
+    // 直接 return false，不会置位 BUILD_PHASE。
+    let outcome = with_build_phase(|| {
+        build_with_match(None, None, 0, false, false).map(|(index, _)| index)
+    });
     let ok = outcome.is_some();
     if let Some(mut index) = outcome {
         index.usn = sweep;
@@ -19542,4 +19589,110 @@ mod tests {
         );
     }
 
+    // ---------- 第 18 轮：建库期主动限速 ----------
+
+    /// stats 必须暴露建库期限速的三个观测字段（追加在末尾，不破坏 JSON 合法性）。
+    #[test]
+    fn stats_exposes_build_pace_fields() {
+        let st = stats();
+        let json = st.to_json();
+        let v: serde_json::Value = serde_json::from_str(&json)
+            .unwrap_or_else(|e| panic!("stats JSON 必须合法：{e}: {json}"));
+        assert_eq!(
+            v["build_threads"].as_u64(),
+            Some(crate::qos::build_threads_cap() as u64),
+            "build_threads 必须等于生效的建库期线程上限：{json}"
+        );
+        assert_eq!(
+            v["build_pace_factor"].as_u64(),
+            Some(crate::qos::build_pace_factor() as u64),
+            "build_pace_factor 必须等于生效的建库期倍数下限：{json}"
+        );
+        assert!(v["build_paced"].is_boolean(), "build_paced 必须是布尔值：{json}");
+        assert_eq!(st.build_threads as usize, crate::qos::build_threads_cap());
+        assert_eq!(st.build_pace_factor, crate::qos::build_pace_factor());
+        assert!(json.ends_with("}"), "追加字段后 JSON 仍须正常收尾：{json}");
+
+        let lines = st.to_lines();
+        let pos = |key: &str| {
+            lines
+                .find(&format!("\n{key}: "))
+                .unwrap_or_else(|| panic!("逐行输出必须带 {key}：{lines}"))
+        };
+        // 新增字段追加在末尾：既有的 usn_* 仍在新字段之前
+        assert!(pos("usn_backoff_ms") < pos("build_paced"), "字段顺序必须沿用「追加在末尾」约定");
+        assert!(
+            pos("build_paced") < pos("build_threads") && pos("build_threads") < pos("build_pace_factor"),
+            "新字段内部次序必须稳定：build_paced / build_threads / build_pace_factor"
+        );
+    }
+
+    /// 建库期遍历线程封顶：两条入口（后台 build / 礼貌档 build_sync）都受限，
+    /// 复位后立刻恢复；`RUST_SEEK_BUILD_PACE=0` 回退时完全不封顶。
+    #[test]
+    fn walk_threads_respects_build_phase_cap() {
+        let _g = crate::qos::BUILD_PHASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::qos::set_build_phase(false);
+        let bg_before = walk_threads(true);
+        let polite_before = walk_threads(false);
+        assert!(bg_before >= 1 && polite_before >= 1);
+
+        let cap = crate::qos::build_threads_cap();
+        let guard = crate::qos::enter_build_phase();
+        let bg_build = walk_threads(true);
+        let polite_build = walk_threads(false);
+        drop(guard);
+        let bg_after = walk_threads(true);
+        let polite_after = walk_threads(false);
+
+        if crate::qos::build_pace_enabled() {
+            assert!(bg_build <= cap, "后台建库线程必须封顶到 {cap}：{bg_build}");
+            assert!(
+                polite_build <= cap,
+                "礼貌档建库线程也必须封顶到 {cap}（否则 build_sync 完全不受限）：{polite_build}"
+            );
+        } else {
+            assert_eq!(bg_build, bg_before, "RUST_SEEK_BUILD_PACE=0 必须回到旧行为");
+            assert_eq!(polite_build, polite_before, "RUST_SEEK_BUILD_PACE=0 必须回到旧行为");
+        }
+        assert_eq!(bg_after, bg_before, "复位后后台线程数必须恢复");
+        assert_eq!(polite_after, polite_before, "复位后礼貌档线程数必须恢复");
+    }
+
+    /// 守卫包住「真正遍历」：期间 BUILD_PHASE=true（限速生效），返回后复位；
+    /// panic 展开同样复位。`spawn_build` / `build_sync` 都走这个包装。
+    #[test]
+    fn build_phase_wrapper_resets_after_traversal_and_panic() {
+        let _g = crate::qos::BUILD_PHASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::qos::set_build_phase(false);
+        assert!(!crate::qos::is_build_phase());
+
+        let seen = with_build_phase(|| crate::qos::is_build_phase());
+        assert!(seen, "遍历期间必须处于建库期（限速生效）");
+        assert!(!crate::qos::is_build_phase(), "遍历结束必须复位");
+
+        let boom = std::panic::catch_unwind(|| with_build_phase(|| -> u8 { panic!("模拟建库遍历 panic") }));
+        assert!(boom.is_err(), "用例本身要 panic 才能验证展开路径");
+        assert!(!crate::qos::is_build_phase(), "panic 展开必须复位 BUILD_PHASE");
+    }
+
+    /// 只读进程（`reader_mode`）不建库、也不进建库期：`build_sync` 的早退分支
+    /// 必须在 `enter_build_phase()` 之前 return。
+    #[test]
+    fn reader_mode_build_sync_never_enters_build_phase() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _bp = crate::qos::BUILD_PHASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set("RUST_SEEK_READONLY", "1");
+        crate::qos::set_build_phase(false);
+        assert!(reader_mode(), "RUST_SEEK_READONLY 下必须是读者");
+        assert!(!build_sync(), "读者进程绝不能建库");
+        assert!(!crate::qos::is_build_phase(), "读者早退路径不得置位 BUILD_PHASE");
+        assert!(walk_threads(false) >= 1, "读者线程档位不受影响");
+    }
 }

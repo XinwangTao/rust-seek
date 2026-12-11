@@ -36,7 +36,8 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::sync::Mutex;
 
 use crate::telemetry::{self, Level, SystemSample};
@@ -434,6 +435,12 @@ static SELF_IO: Mutex<SelfIoMeter> = Mutex::new(SelfIoMeter::new());
 #[cfg(test)]
 pub(crate) static FORCE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// 测试专用：`BUILD_PHASE` / `build_pace_*` 也是**进程全局**态（建库期限速用例会置位、
+/// 复位），凡断言线程数 / pace 倍数的用例都要先拿这把锁，否则并行跑时互相搅黄。
+/// 与 [`FORCE_TEST_LOCK`] 同时需要时先拿 FORCE 再拿 BUILD（固定顺序，不会死锁）。
+#[cfg(test)]
+pub(crate) static BUILD_PHASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 // ---------- 自身写 I/O 自省（M2 红线：自身 I/O 压力 EWMA） ----------
 // 既有判定只看整机状态，不看「自己在写多少盘」；而现场写放大恰恰出在自己身上
 //（qos.json/stats.json 1 Hz 重写）。这里补一条独立判据：WriteTransferCount 差分
@@ -763,7 +770,14 @@ pub fn is_background() -> bool {
 /// 索引巡盘是随机元数据读，队列越深越挤占前台（机械盘上还会退化成寻道抖动），
 /// 8 条以上吞吐基本不再涨，只是把磁盘队列堆得更深。
 /// 可用 RUST_SEEK_BG_THREADS 覆盖（1～64）。
+///
+/// **建库期例外**（第 18 轮）：`BUILD_PHASE` 期间改按 [`build_threads_cap`]
+/// （RUST_SEEK_BUILD_THREADS，默认 2）封顶——首次全盘建库要连扫几十万目录，
+/// 8 条线程 + 30k dirs/s 的元数据 stat 会把前台编译干扰顶到 +3.89%/+10.95%。
 pub fn background_threads(desired: usize) -> usize {
+    if build_pace_applies(build_pace_enabled(), is_build_phase()) {
+        return threads_for_build(desired, build_threads_cap());
+    }
     imp::background_threads(desired)
 }
 
@@ -785,12 +799,152 @@ pub fn interactive_threads() -> usize {
 /// 后台遍历每枚举 dirs 个目录调用一次：按目标速率休眠，给前台留出磁盘。
 /// 速率用 RUST_SEEK_BG_DIRS_PER_SEC 覆盖，0 表示不限速；再乘上当前 QoS 档位的
 /// pace_factor（Turbo 不限速、Balanced ×1、Eco ×10、Freeze ×100）。
+///
+/// **建库期例外**（第 18 轮）：倍数取 `max(档位倍数, build_pace_factor())`
+/// （RUST_SEEK_BUILD_PACE_FACTOR，默认 2 ⇒ 30k dirs/s 降到 15k dirs/s）。
+/// 见 [`effective_pace_factor`]。
 pub fn pace(dirs: u64) {
-    let factor = pace_factor();
+    let factor = effective_pace_factor();
     if factor == 0 || dirs == 0 {
         return;
     }
     imp::pace(dirs, factor as u64);
+}
+
+// ---------- 建库期主动限速（第 18 轮；可回退） ----------
+//
+// 背景：首次全盘建库要连扫几十万目录，实测自身占用 ~4.2 核、~30k dirs/s 元数据 stat，
+// 冷启动对前台编译的干扰 +3.89%/+10.95%（门槛 3%），而稳态增量已经 PASS。
+// 产品决策：**建库期主动让路**，稳态路径一点不动：
+//   1) 遍历线程封顶 `RUST_SEEK_BUILD_THREADS`（默认 2，1..=16）；
+//   2) pace 倍数至少 `RUST_SEEK_BUILD_PACE_FACTOR`（默认 2）。
+// 建库结束 / panic 展开由 RAII 守卫自动复位；`RUST_SEEK_BUILD_PACE=0|false|off`
+// 整套回退旧行为（线程、倍数都不动），方便现场对比与回滚。
+
+/// 建库期标志（进程级）。只由 [`enter_build_phase`] 的守卫翻，`Relaxed` 足够：
+/// 它只影响「用几条线程 / 睡多久」这类启发式，不需要与其它内存操作排序。
+static BUILD_PHASE: AtomicBool = AtomicBool::new(false);
+
+/// 建库期遍历线程上限的默认值（2 条：把自身占用压到 ~1 核）。
+pub const BUILD_THREADS_DEFAULT: usize = 2;
+/// 建库期遍历线程上限的合法区间（越界按默认值处理，别让误配把建库拖成几小时）。
+pub const BUILD_THREADS_RANGE: std::ops::RangeInclusive<usize> = 1..=16;
+/// 建库期 pace 倍数下限的默认值（2 ⇒ 默认 30k dirs/s 降到 15k dirs/s）。
+pub const BUILD_PACE_FACTOR_DEFAULT: u32 = 2;
+
+/// 进入建库期，返回的守卫在 Drop 时把标志写回**进入前的值**（panic 展开也会 Drop）。
+///
+/// 写回原值而不是无条件 false：万一将来出现嵌套（或测试里手工 `set_build_phase(true)`
+/// 再套一层守卫），内层结束不会把外层还需要的限速提前撤掉。
+pub fn enter_build_phase() -> BuildPhaseGuard {
+    let prev = BUILD_PHASE.swap(true, Ordering::Relaxed);
+    BuildPhaseGuard { prev }
+}
+
+/// 直接置位/复位建库期（诊断与单测用；生产走 [`enter_build_phase`] 的守卫）。
+pub fn set_build_phase(on: bool) {
+    BUILD_PHASE.store(on, Ordering::Relaxed);
+}
+
+/// 当前是否处于建库期。
+pub fn is_build_phase() -> bool {
+    BUILD_PHASE.load(Ordering::Relaxed)
+}
+
+/// 建库期守卫：Drop 复位 BUILD_PHASE（panic 安全）。
+#[must_use = "守卫一创建就被丢掉的话限速等于没开"]
+pub struct BuildPhaseGuard {
+    /// 进入前的值（嵌套安全，见 [`enter_build_phase`]）。
+    prev: bool,
+}
+
+impl Drop for BuildPhaseGuard {
+    fn drop(&mut self) {
+        BUILD_PHASE.store(self.prev, Ordering::Relaxed);
+    }
+}
+
+/// 建库期限速总开关：`RUST_SEEK_BUILD_PACE=0|false|off`（大小写不敏感）关掉，
+/// 其余（含未设置）为开。关掉 = 线程与倍数都完全回到旧行为。
+pub fn build_pace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_build_pace_switch(std::env::var("RUST_SEEK_BUILD_PACE").ok().as_deref())
+    })
+}
+
+fn parse_build_pace_switch(v: Option<&str>) -> bool {
+    match v {
+        None => true,
+        Some(text) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
+    }
+}
+
+/// 建库期遍历线程上限：`RUST_SEEK_BUILD_THREADS`（默认 2，1..=16；非法/越界回退默认）。
+pub fn build_threads_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_build_threads(std::env::var("RUST_SEEK_BUILD_THREADS").ok().as_deref())
+    })
+}
+
+fn parse_build_threads(v: Option<&str>) -> usize {
+    v.and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|n| BUILD_THREADS_RANGE.contains(n))
+        .unwrap_or(BUILD_THREADS_DEFAULT)
+}
+
+/// 建库期 pace 倍数下限：`RUST_SEEK_BUILD_PACE_FACTOR`（默认 2，>=1；非法回退默认）。
+pub fn build_pace_factor() -> u32 {
+    static FACTOR: OnceLock<u32> = OnceLock::new();
+    *FACTOR.get_or_init(|| {
+        parse_build_pace_factor(std::env::var("RUST_SEEK_BUILD_PACE_FACTOR").ok().as_deref())
+    })
+}
+
+fn parse_build_pace_factor(v: Option<&str>) -> u32 {
+    v.and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(BUILD_PACE_FACTOR_DEFAULT)
+}
+
+/// 建库期限速此刻是否真的生效（总开关开 且 处于建库期）。
+pub fn is_build_paced() -> bool {
+    build_pace_applies(build_pace_enabled(), is_build_phase())
+}
+
+/// 限速是否适用于当前时刻（纯函数，便于单测覆盖「回退开关」与「非建库期」两种不生效）。
+fn build_pace_applies(enabled: bool, in_build: bool) -> bool {
+    enabled && in_build
+}
+
+/// 建库期线程数封顶（纯函数）：至少 1 条，至多 `cap` 条。
+fn threads_for_build(desired: usize, cap: usize) -> usize {
+    desired.clamp(1, cap.max(1))
+}
+
+/// 建库期把 pace 倍数抬到 `max(基础倍数, min_factor)`：
+/// 纯函数，四档（Turbo 0 / Balanced 1 / Eco 10 / Freeze 100）都能直接单测。
+fn elevate_for_build(base: u32, min_factor: u32, enabled: bool, in_build: bool) -> u32 {
+    if build_pace_applies(enabled, in_build) {
+        base.max(min_factor)
+    } else {
+        base
+    }
+}
+
+/// 当前**生效**的 pace 倍数（档位倍数 + 建库期抬高）。观测/单测用；
+/// 非建库期恒等于 [`pace_factor`]。
+pub fn effective_pace_factor() -> u32 {
+    elevate_for_build(
+        pace_factor(),
+        build_pace_factor(),
+        build_pace_enabled(),
+        is_build_phase(),
+    )
 }
 
 // ---------- Windows ----------
@@ -1395,5 +1549,179 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    // ---------- 建库期主动限速（第 18 轮） ----------
+
+    /// 守卫：进入即置位、Drop 复位；嵌套时内层结束不得撤掉外层限速。
+    #[test]
+    fn build_phase_guard_sets_and_restores() {
+        let _g = BUILD_PHASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_build_phase(false);
+        assert!(!is_build_phase());
+        assert!(!is_build_paced(), "没进建库期时不能报告限速生效");
+        {
+            let _outer = enter_build_phase();
+            assert!(is_build_phase(), "进入建库期必须置位");
+            assert_eq!(is_build_paced(), build_pace_enabled(), "生效判定 = 开关 && 建库期");
+            {
+                let _inner = enter_build_phase();
+                assert!(is_build_phase());
+            }
+            assert!(is_build_phase(), "内层守卫结束不得提前撤掉外层限速");
+        }
+        assert!(!is_build_phase(), "守卫 Drop 必须复位 BUILD_PHASE");
+    }
+
+    /// panic 展开同样复位（RAII；建库线程 panic 不能把限速永久留在进程里）。
+    #[test]
+    fn build_phase_guard_restores_on_panic_unwind() {
+        let _g = BUILD_PHASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_build_phase(false);
+        let boom = std::panic::catch_unwind(|| {
+            let _guard = enter_build_phase();
+            assert!(is_build_phase(), "panic 前必须已经在建库期");
+            panic!("模拟建库期 panic");
+        });
+        assert!(boom.is_err(), "用例本身要真的 panic 才能验证展开路径");
+        assert!(!is_build_phase(), "panic 展开也必须复位 BUILD_PHASE");
+    }
+
+    /// 回退开关解析：只有 0/false/off（大小写不敏感）关；未设置默认开。
+    #[test]
+    fn build_pace_switch_parsing() {
+        assert!(parse_build_pace_switch(None), "未设置 = 开（默认限速）");
+        for off in ["0", "false", "off", " OFF ", "False"] {
+            assert!(!parse_build_pace_switch(Some(off)), "必须关闭: {off}");
+        }
+        for on in ["1", "true", "on", "yes", ""] {
+            assert!(parse_build_pace_switch(Some(on)), "不该关闭: {on}");
+        }
+    }
+
+    /// 线程上限：默认 2，1..=16 生效，非法/越界回退默认。
+    #[test]
+    fn build_threads_cap_parsing() {
+        assert_eq!(BUILD_THREADS_DEFAULT, 2);
+        assert_eq!(parse_build_threads(None), 2, "默认必须是 2 条");
+        assert_eq!(parse_build_threads(Some(" 1 ")), 1);
+        assert_eq!(parse_build_threads(Some("16")), 16);
+        for bad in ["0", "17", "999", "-1", "abc", ""] {
+            assert_eq!(parse_build_threads(Some(bad)), 2, "非法值必须回退默认: {bad}");
+        }
+        assert!(
+            BUILD_THREADS_RANGE.contains(&build_threads_cap()),
+            "生效值必须在 1..=16: {}",
+            build_threads_cap()
+        );
+    }
+
+    /// 倍数下限：默认 2，>=1 生效，0/负数/非法回退默认。
+    #[test]
+    fn build_pace_factor_parsing() {
+        assert_eq!(BUILD_PACE_FACTOR_DEFAULT, 2);
+        assert_eq!(parse_build_pace_factor(None), 2, "默认必须是 2（30k → 15k dirs/s）");
+        assert_eq!(parse_build_pace_factor(Some("1")), 1);
+        assert_eq!(parse_build_pace_factor(Some(" 7 ")), 7);
+        for bad in ["0", "-2", "x", ""] {
+            assert_eq!(parse_build_pace_factor(Some(bad)), 2, "非法值必须回退默认: {bad}");
+        }
+        assert!(build_pace_factor() >= 1, "生效值必须 >= 1");
+    }
+
+    /// 建库期线程封顶：32 核（desired 远大于上限）与 1 核都成立；
+    /// 非建库期 / 回退开关下完全不封顶，复位后恢复原值。
+    #[test]
+    fn build_phase_caps_threads_only_while_building() {
+        let _g = BUILD_PHASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_build_phase(false);
+        let baseline = background_threads(32); // 32 核默认 8
+        let base_huge = background_threads(1024);
+        assert!(baseline >= 1 && baseline <= 1024);
+
+        let cap = build_threads_cap();
+        let guard = enter_build_phase();
+        let capped = background_threads(32);
+        let one = background_threads(1);
+        let huge = background_threads(1024);
+        drop(guard);
+        let restored = background_threads(32);
+        let restored_huge = background_threads(1024);
+
+        if build_pace_enabled() {
+            assert_eq!(capped, 32.min(cap), "建库期必须压到 RUST_SEEK_BUILD_THREADS（默认 2）");
+            assert_eq!(huge, cap, "核数再多也不超过建库期上限");
+            assert_eq!(one, 1, "1 核不会被抬到建库期上限");
+            if cap < baseline {
+                assert!(capped < baseline, "建库期必须比后台档更紧：{capped} vs {baseline}");
+            }
+        } else {
+            assert_eq!(capped, baseline, "RUST_SEEK_BUILD_PACE=0 必须回到旧行为（线程不变）");
+            assert_eq!(huge, base_huge, "回退开关下不受建库期上限约束");
+            assert_eq!(one, 1);
+        }
+        assert_eq!(restored, baseline, "复位后线程数必须恢复原值");
+        assert_eq!(restored_huge, base_huge, "复位后核数上限也必须恢复");
+    }
+
+    /// 建库期倍数 = max(档位倍数, RUST_SEEK_BUILD_PACE_FACTOR)：四档都要成立。
+    #[test]
+    fn build_pace_factor_is_max_of_level_and_build_floor() {
+        // Turbo 0 → 2、Balanced 1 → 2、Eco 10 → 10、Freeze 100 → 100
+        for (level, expected) in [
+            (Level::Turbo, 2u32),
+            (Level::Balanced, 2),
+            (Level::Eco, 10),
+            (Level::Freeze, 100),
+        ] {
+            let base = factor_for(level);
+            assert_eq!(elevate_for_build(base, 2, true, true), expected, "{level:?}");
+            assert_eq!(
+                elevate_for_build(base, 2, false, true),
+                base,
+                "回退开关必须不改倍数（{level:?}）"
+            );
+            assert_eq!(
+                elevate_for_build(base, 2, true, false),
+                base,
+                "非建库期必须不改倍数（{level:?}）"
+            );
+        }
+        // 倍数下限可配（>=1）：只抬不降
+        assert_eq!(elevate_for_build(0, 5, true, true), 5);
+        assert_eq!(elevate_for_build(10, 5, true, true), 10);
+        assert_eq!(elevate_for_build(0, 1, true, true), 1, "下限 1 = 只保证 Turbo 不乱限速");
+    }
+
+    /// 生效倍数接进全局态：建库期被抬高、复位后回到档位倍数；
+    /// 回退开关关闭时建库期倍数不变。（与 force 用例互斥：先 FORCE 后 BUILD。）
+    #[test]
+    fn effective_pace_factor_follows_build_phase() {
+        let _fg = FORCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _bg = BUILD_PHASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_build_phase(false);
+        force(Some(Level::Balanced));
+        let base = effective_pace_factor();
+        assert_eq!(base, pace_factor(), "非建库期生效倍数必须等于档位倍数");
+        assert_eq!(base, 1, "Balanced 基础倍数必须是 1");
+
+        let guard = enter_build_phase();
+        let paced = effective_pace_factor();
+        drop(guard);
+        let restored = effective_pace_factor();
+        force(None);
+
+        if build_pace_enabled() {
+            assert_eq!(
+                paced,
+                build_pace_factor().max(1),
+                "建库期倍数必须至少 RUST_SEEK_BUILD_PACE_FACTOR"
+            );
+            assert!(paced >= 2, "默认必须抬到 2（30k → 15k dirs/s）");
+            assert!(paced > base, "建库期必须真的比档位更慢");
+        } else {
+            assert_eq!(paced, base, "RUST_SEEK_BUILD_PACE=0 时倍数不得改变");
+        }
+        assert_eq!(restored, base, "复位后倍数必须恢复");
     }
 }
