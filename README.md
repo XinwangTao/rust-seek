@@ -76,7 +76,7 @@ Most search tools are either too slow, too complex, or require a runtime environ
 - **冷启动解耦**：写者声明「可信 UTF-8」+ 写入内容哈希，读者跳过全量校验、后台哈希兜底（不匹配则重建，绝不返回坏数据）。**v8 缓存不能被 5.14 及更早版本读取。**
 - **增量刷新提速**：监听器拿到的文件名直接用于定点 stat（不再整棵重枚举热目录）；归并式净变化计算；自适应去抖窗口；repack / compaction 移出刷新路径。
 - **扩展名倒排**：带 `exts` 的查询只扫命中条目。
-- **闭环自适应 QoS**：Turbo / Balanced / Eco / Freeze 四档 + 5 s 滞回 + 全屏/电池感知；维护步长 30/60/120 s；`seek --telemetry --json` 可读整机状态。
+- **闭环自适应 QoS**：Turbo / Balanced / Eco / Freeze 四档 + 5 s 滞回 + 全屏/电池感知；维护步长 30/60/120 s；`seek --telemetry --json` 可读整机状态。Turbo 进/出用**双阈值迟滞**（默认 `<10%` 进、`>=18%` 出，`RUST_SEEK_QOS_TURBO_ENTER_PCT` / `RUST_SEEK_QOS_TURBO_EXIT_PCT` 可调）+ 进档后 30 s 最短驻留，避免整机 CPU 在阈值附近抖动导致「后台巡盘限速被反复松开」。
 - **AI 友好（MCP 6 工具）**：`search_files` / `search_text` / `list_drives` / `index_stats` / `read_snippet` / `recent_modified_files`；compact 输出（目录前缀树，最坏分布省 **62%**）、`max_output_chars` 硬上限 + `next_cursor` 分页、相关性排序、结构化错误（`code/hint/suggestion`）。
 - **一键接入**：`seek --install-mcp`（支持 dry-run、幂等、自动备份）。
 - **用户友好**：右侧预览抽屉、中文拼音首字母/全拼/路径缩写容错、`Ctrl+K` 动作面板、通俗状态胶囊 + 三档性能预设、首次启动引导、结果列表虚拟化。
@@ -181,12 +181,17 @@ Most search tools are either too slow, too complex, or require a runtime environ
 为控制功耗，**临时/缓存子树默认既不建索引、也不参与搜索**（GUI / CLI / MCP 同一份口径）：
 
 - 默认排除 `<盘>/cache/temp`、`<盘>/cache/tmp`、`<盘>/cache/.temp`（例如 `F:/cache/temp`；remotion / puppeteer 这类工具会在这里高频重写，索引它们会让写者 CPU 长期 3–14%）
+- **用户缓存子树（v6.2.0 起，路径级而非目录名级）**：`~/.rustup/{tmp,downloads}`、`~/go/pkg/mod/cache`、`~/.bun/install/cache`、`~/.cargo/registry`、`~/.npm/_cacache`、`%LOCALAPPDATA%\Temp`、`%LOCALAPPDATA%\npm-cache`、`%LOCALAPPDATA%\pip\cache`、`%APPDATA%\Code\{Cache,CachedData,logs}`。
+  **只排持续被写入的缓存子树**，同前缀下有搜索价值的目录一律保留：`.rustup\toolchains`（含 rust-src）、`go\pkg\mod` 源码、`%APPDATA%\Code\User`（设置/键位）、`~/.cargo/bin`、`~/.bun/install/bin`。
+  用 `RUST_SEEK_INDEX_USER_CACHE=1` 或 `exclusion.json` 的 `index_user_cache: true` 整层关掉（与 `RUST_SEEK_INDEX_TEMP` 同风格）。
+  > 这些目录每秒被写数百次却永远不会被搜到；入口剪掉它们是「常驻 CPU 从 0.9 核降到 0.01 核」的关键（`docs/optimization/M6-deployed-staleness.md`）。
 - **GUI 里可见可改**：设置（面板右下角 **⚙**）→「默认不搜的目录」：一行只读「当前生效：…（共 N 条）」+ 两个控件：
   - `索引临时/缓存目录（重启生效）` 复选框——勾上 = 恢复索引临时/缓存目录（与 `RUST_SEEK_INDEX_TEMP=1` 等价）；
   - `额外排除路径（分号分隔）` 输入框——如 `D:\scratch;E:\build-cache`，**必须绝对路径**（相对路径在别的进程工作目录下含义不同，GUI 会**拒绝保存并指出是哪几条**，不会静默丢掉）；
-  - 点「保存」写入 `%LOCALAPPDATA%\rust-seek\exclusion.json`（`RUST_SEEK_STATE_DIR` 可整体改状态目录），文件内容为 `{"index_temp": false, "extra": ["D:/scratch"]}`，也可直接手改；**重启 GUI 才生效**——改配置后首次启动会按新口径重建索引，期间搜索走遍历、较慢
+  - 点「保存」写入 `%LOCALAPPDATA%\rust-seek\exclusion.json`（`RUST_SEEK_STATE_DIR` 可整体改状态目录），文件内容为 `{"index_temp": false, "index_user_cache": false, "extra": ["D:/scratch"]}`，也可直接手改；**重启 GUI 才生效**——改配置后首次启动会按新口径重建索引，期间搜索走遍历、较慢
 - **优先级（高 → 低）：环境变量 > `exclusion.json` > 内置默认**（环境变量能强制恢复/追加，不会被文件里更弱的设置压掉）：
   - `RUST_SEEK_INDEX_TEMP=1` —— 恢复索引临时/缓存目录（同勾选复选框；文件里 `index_temp` 仍是 false 也照样生效）；
+  - `RUST_SEEK_INDEX_USER_CACHE=1` —— 恢复索引用户缓存子树（`.rustup/tmp`、`go/pkg/mod/cache`、`AppData\Local\Temp` 等，见上一条）；
   - `RUST_SEEK_EXCLUDE=D:\scratch;E:\build-cache` —— 额外排除清单（分号分隔，绝对路径），与 GUI 里填的额外排除**取并集**，不是替换。
 - **单次查询放开**：CLI 加 `--include-excluded`，MCP 传 `include_excluded: true`（只影响本次查询，不改全局配置）
 - 排除清单只有一份（`searcher.rs` 的 `excluded_prefixes`）：索引与遍历都按它剪枝，单次查询开关也只对这一份清单生效
@@ -361,6 +366,10 @@ Windows 没有 macOS 那样的 I/O 档位，之前 `qos::set_background()` 在 W
   1 MB 就在块边界让出 2 ms（单次发布累计 ≤ 5 s，`RUST_SEEK_PUBLISH_PAUSE_MS` /
   `RUST_SEEK_PUBLISH_MAX_PAUSE_MS`）；连续推迟 ≥ 600 s 后强制放行一次，保证不饿死
   （`RUST_SEEK_PUBLISH_MAX_DEFER_SECS`）；`RUST_SEEK_PUBLISH_PACE=0` 一键回退旧行为
+- **首次建库期限速（v6.2.0）**：`BUILD_PHASE` 期间后台遍历线程封顶 2 条
+  （`RUST_SEEK_BUILD_THREADS`）、pace 倍数至少 2（30k → 15k dirs/s，
+  `RUST_SEEK_BUILD_PACE_FACTOR`）；建库结束或 panic 自动复位，`RUST_SEEK_BUILD_PACE=0` 回退。
+  实测把建库期自身 CPU 从 4.18 核压到 1.72 核（−59%），代价是建库时间约 2×（73 s → 142 s，一次性）
 - **前台搜索（含 MCP 与 IDE 触发）**：只降到 `THREAD_PRIORITY_BELOW_NORMAL`，
   并发封顶 16 条——机器保持可用，搜索速度基本不变
 - **维护心跳不中断**：维护工作放到独立的后台线程，主循环在它干活期间每 10 秒跳一次心跳，
