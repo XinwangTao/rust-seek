@@ -179,11 +179,28 @@ pwsh -NoProfile -File scripts\verify-deployed-build.ps1 -DeployedPath D:\ci\drop
 修法（迟滞 / 双阈值 / 最短驻留时间）需另立任务，且必须与 `run-gate.ps1` 的
 「整机 CPU ≤15% 才设门」判据一起改，否则门禁本身会跟着抖。
 
-### 5.4 未闭环 3：部署动作没有脚本化
+### 5.4 已闭环：发布通道（v6.2.0，2026-12-11）
 
-本次漂移能发生十天的根本原因是「构建 → 部署 → 确认版本」全靠手工。
-下一步应把 `cargo build --release` + 拷贝 + `verify-deployed-build.ps1` 串成一条发布脚本，
-并在部署后**强制**跑一次本脚本（`VERDICT=OK` 才算部署完成）。
+本次漂移能发生十天的根本原因是「修复早在 master 上、但从未发过 release」——
+`v6.1.0`（2026-12-01）之后有 **23 个提交已推送到 origin/master 却没有 tag**，
+而自动更新只读 GitHub Release 的 `latest.json`。于是：
+
+- 2026-12-10 15:15 自动更新把本机装成 v6.1.0（含 0.92 核缺陷）；
+- 2026-12-11 才被人肉发现。
+
+已处置：
+1. `Cargo.toml` 6.1.0 → **6.2.0**，提交 `42c4808`，tag `v6.2.0`，推 master + tag；
+2. GitHub Release（非草稿）产出 `windows_x64` / `windows_arm64` 的 exe+zip 与
+   `latest.json`（version 6.2.0，两架构 sha256 齐全）；
+3. 本机用新脚本 `release-deploy.ps1` 完成部署，`DEPLOY_VERDICT=OK`，
+   在跑进程为 v6.2.0、`StartTime` 晚于替换时刻；
+4. 升级代价（一次性）：排除清单指纹升到 `exclusion-v4` ⇒ 首次启动全盘重建，
+   实测 `dirs` 382,584 → 366,666（−15,918，即被新排除层剪掉的缓存子树），
+   重建后稳态 **0.009 核**、`journal` 80 B、`pending_dirty` 1。
+
+仍未闭环：**发布本身没有自动化**（仍要人手打 tag）。下一步建议在
+`.github/workflows/` 加一条「master 连续 N 天/累计 M 个提交未发版则提醒」，
+或在 `run-gate` 里加一条「距上个 tag 的提交数」软告警。
 
 ## 6. 已知陷阱（判读前先读这一节）
 
@@ -207,6 +224,20 @@ pwsh -NoProfile -File scripts\verify-deployed-build.ps1 -DeployedPath D:\ci\drop
   可能拿不到 stdout；必须重定向（本脚本就是这么做的）或读 `VersionInfo.FileVersion` 兜底。
 - **`--version` 探测会起一个短命进程**。这不是「启动常驻进程」：不传 `--hidden`、
   不碰 GUI/托盘/热键，且用 `RUST_SEEK_TEST_ISOLATED=1` + 隔离状态目录 + 20 s 超时。
+- **本机进程创建本身很慢**（安全软件 `ztsmedr`/`ztsmrtp` 干预）：单次 `git` 或 exe
+  spawn 实测 **~15 s**，`Get-CimInstance Win32_Process` 可达 **数十秒**。后果是
+  「轮询重启」和「多次 git 查询」都会假超时：
+  - `release-deploy.ps1` 首版用 CIM 轮询，30 s 窗口只跑了 2 次轮询（诊断行
+    `poll=1 elapsed=2s → poll=2 elapsed=59s`），把**已成功**的重启报成
+    `RESTART_TIMEOUT` / `DEPLOY_VERDICT=FAILED`。已改成 `Get-Process` 快照 +
+    `RESTART_WAIT` 诊断行 + 超时 60 s + 计划任务启不动时直起兜底。
+  - `verify-deployed-build.ps1` 原用 6 次独立 git spawn，整轮 **123.5 s** 且单次
+    偶发失败即 UNKNOWN；改为一次 `git log -1 --format=%h%n%H%n%cI` 取齐 + 重试 +
+    sha 匹配时**跳过 `--version` 探测**（懒探测），降到 **61.4 s**。
+- **判据的可靠性排序**（本机实测）：sha 逐字节比较 > 版本号 > mtime。
+  `--version` 在 sha 已匹配时是纯冗余（60 s 换一个已知答案），所以脚本把 sha 比较
+  提到探测之前。**任何依赖「多起几次子进程」的判据在这台机器上都不可靠**——
+  先想办法把子进程数降到最少，再谈超时。
 
 ## 7. 一条命令复核
 
