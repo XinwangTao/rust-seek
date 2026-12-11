@@ -19249,6 +19249,65 @@ mod tests {
         assert_eq!(take_dirty(), vec!["F:/projects/real/sub".to_string()]);
     }
 
+    /// E 补测：`SKIP_DIRS` 类噪声目录（`.gradle/caches`、`.cache`、`node_modules`）
+    /// 必须被**两条独立入口**同时丢弃，普通用户目录不受影响（防止过度剪枝）。
+    ///
+    /// 为什么单列：既有的 `dirty_entry_drops_excluded_prefix_but_keeps_real_dirs` 只覆盖
+    /// T1.1q 的排除前缀（`F:/cache/temp`），`journal_compact_drops_legacy_excluded_prefixes`
+    /// 同样只压前缀；**没有任何用例钉住 SKIP_DIRS 分支**。而现场 17,344 行 journal 里
+    /// 17,270 行来自这些目录（`.gradle/caches` 6,896 行），正是这条分支在兜底。
+    ///
+    /// 证明力：
+    /// 1. 脏队列入口：三类目录不进队列、不进 journal 记录集合、计入 `dirty_dropped_total`；
+    /// 2. journal 落盘入口：直接调 `journal_append_at`（模拟 USN/watch 批量口绕过脏队列）
+    ///    也不得把噪声目录写进日志正文 —— 日志正文逐行等于预期，不是「子串不出现」。
+    #[test]
+    fn dirty_and_journal_drop_skip_dirs_but_keep_user_dir() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 清空排除前缀，隔离出 SKIP_DIRS 这一条判定分支。
+        let _ex = crate::searcher::set_test_excluded_prefixes(&[]);
+        let _ = take_dirty();
+        let dropped_before = DIRTY_DROPPED.load(Ordering::Relaxed);
+        let pruned = [
+            "C:/Users/Administrator/.gradle/caches/8.7/transforms/deadbeef",
+            "C:/Users/Administrator/.cache/codex-runtimes/abc/runtime",
+            "D:/work/social-auto-upload/node_modules/react/cjs",
+        ];
+        for d in pruned {
+            assert!(
+                !note_dirty_queued(d),
+                "SKIP_DIRS 命中的目录不得进脏队列（现场 churn 源）：{d}"
+            );
+        }
+        assert_eq!(pending_backlog(), 0, "被剪枝事件不得进脏队列");
+        assert!(
+            DIRTY_DROPPED.load(Ordering::Relaxed) >= dropped_before + pruned.len() as u64,
+            "每个被剪枝事件都必须计入 dirty_dropped_total（可观测性契约）"
+        );
+
+        let keep = "D:/auto/data/reports/2026";
+        assert!(note_dirty_queued(keep), "普通用户目录必须正常入队");
+        assert_eq!(take_dirty(), vec![keep.to_string()], "只应入队普通目录");
+
+        // journal 入口独立复验：调用方绕过脏队列直接给混合批量。
+        let dir = t11x_tmp("skipdirs");
+        let path = dir.join("journal-v1.txt");
+        let mut st = JournalState::new();
+        let mut mixed: Vec<String> = pruned.iter().map(|d| d.to_string()).collect();
+        mixed.push(keep.to_string());
+        journal_append_at(&mut st, &path, 77, &mixed, Instant::now());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let body: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(body, vec![keep], "journal 正文必须只有普通目录：{text}");
+        assert!(
+            st.journaled.contains(keep) && st.journaled.len() == 1,
+            "噪声目录不得进 journal 记录集合：{:?}",
+            st.journaled
+        );
+        assert!(st.pending.is_empty(), "落盘后缓冲必须清空");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D 验收 1：同一目录被 push 3 万次 + 另 5 千个不同目录 ⇒ 长度受控且积压可消费。
     #[test]
     fn dirty_queue_dedups_repeated_events_for_same_dir() {
