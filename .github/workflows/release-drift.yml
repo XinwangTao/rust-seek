@@ -1,0 +1,130 @@
+# 发布通道漂移提醒（不是门禁）。
+#
+# 为什么要有它：2026-12-11 的事故根因不是代码，而是「修复存在但没发出去」——
+# v6.1.0（2026-12-01）之后 19 个提交（含 journal 写放大根治，常驻 CPU 0.9 核 -> 0.01 核）
+# 已推 master 却从未打 tag，而自动更新只读 GitHub Release 的 latest.json。
+# 结果本机被自动更新装回旧版，4 小时烧掉 2083–2869 秒 CPU。
+#
+# 判据必须与 scripts/check-release-drift.ps1 保持一致：
+#   1. 距最近 tag 的提交数 > MAX_COMMITS
+#   2. 最近 tag 距今 > MAX_AGE_DAYS 天
+#
+# 为什么只 warning、不 fail：
+#   这条是**提醒**（「该考虑发版了」），不是质量门禁。发版节奏应由人决定；
+#   把它做成红会把「每天红一次」变成噪音，最后没人看。
+#   这与 ci-gate 的「测不了也判红」是两件事：那个是回归门，红=必须拦。
+name: release-drift
+
+on:
+  schedule:
+    # 每天 01:00 UTC（= 09:00 Asia/Shanghai）
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+env:
+  MAX_COMMITS: 10
+  MAX_AGE_DAYS: 14
+
+jobs:
+  check:
+    name: release channel drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history + tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Evaluate drift
+        id: drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest_tag="$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)"
+          if [ -z "$latest_tag" ]; then
+            echo "::warning::仓库里没有任何 tag，无法判断发布漂移"
+            echo "verdict=UNKNOWN" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag_date_iso="$(git log -1 --format=%cI "$latest_tag")"
+          tag_epoch="$(git log -1 --format=%ct "$latest_tag")"
+          now_epoch="$(date -u +%s)"
+          age_days=$(( (now_epoch - tag_epoch) / 86400 ))
+
+          commits_since="$(git rev-list --count "$latest_tag..HEAD")"
+          head_short="$(git rev-parse --short HEAD)"
+
+          echo "LATEST_TAG=$latest_tag"
+          echo "LATEST_TAG_DATE=$tag_date_iso"
+          echo "TAG_AGE_DAYS=$age_days"
+          echo "COMMITS_SINCE_TAG=$commits_since"
+          echo "HEAD=$head_short"
+
+          drift_reasons=()
+          if [ "$commits_since" -gt "$MAX_COMMITS" ]; then
+            drift_reasons+=("距 $latest_tag 已 $commits_since 个提交（阈值 $MAX_COMMITS）")
+          fi
+          if [ "$age_days" -gt "$MAX_AGE_DAYS" ]; then
+            drift_reasons+=("最近 tag $latest_tag 距今 $age_days 天（阈值 $MAX_AGE_DAYS）")
+          fi
+
+          {
+            echo "### 发布通道状态"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| HEAD | \`$head_short\` |"
+            echo "| 最近 tag | \`$latest_tag\` |"
+            echo "| tag 提交时间 | \`$tag_date_iso\` |"
+            echo "| tag 年龄 | $age_days 天 |"
+            echo "| 距 tag 提交数 | $commits_since |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${#drift_reasons[@]}" -eq 0 ]; then
+            echo "VERDICT=OK（未发现发布漂移）"
+            echo "verdict=OK" >> "$GITHUB_OUTPUT"
+            {
+              echo "✅ **未发现漂移**：master 上的提交都已进入 release。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          for r in "${drift_reasons[@]}"; do
+            echo "::warning title=发布通道漂移::$r"
+            echo "DRIFT: $r"
+          done
+
+          echo "VERDICT=DRIFT"
+          echo "verdict=DRIFT" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "⚠️ **发布通道漂移**：以下修复已在 master 上，但没有进入任何 release"
+            echo "（自动更新只读 GitHub Release 的 latest.json，不发版等于没修）："
+            echo ""
+            for r in "${drift_reasons[@]}"; do
+              echo "- $r"
+            done
+            echo ""
+            echo "未发布的提交（最多 10 条）："
+            echo '```'
+            git log --oneline -10 "$latest_tag..HEAD"
+            echo '```'
+            echo ""
+            echo "处置：确认这些改动该发版后，升 \`Cargo.toml\` 版本并打 tag（会触发 release.yml）。"
+            echo "本地复核：\`pwsh -File scripts/check-release-drift.ps1\`。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Note (reminder, not a gate)
+        shell: bash
+        run: |
+          echo "本 workflow 只提醒、不失败：发版节奏由人决定，做成红会变成噪音。"
+          echo "判据与 scripts/check-release-drift.ps1 一致（MAX_COMMITS=$MAX_COMMITS, MAX_AGE_DAYS=$MAX_AGE_DAYS）。"
