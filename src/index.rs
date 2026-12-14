@@ -3669,52 +3669,26 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // 脏目录是最便宜的推进手段：先让它把积压、delta、journal 推起来；全盘巡只负责
     // 「恢复信任」（清 NEED_FULL_SCAN），收敛路径不再依赖它。
     let trusted = !NEED_FULL_SCAN.load(Ordering::Relaxed);
-    // T1.1y：`NEED_FULL_SCAN=true` 时脏目录消费成功**不能终结本轮**。
+    // T1.1y 调查结论（2026-12-14，务必先读再改这段）：
     //
-    // 现场（2026-12-14，部署版 v6.2.0 连续运行 67.9 小时）：
-    // `need_full_scan` 从启动时的 false 变成 true 后再没回去，`full_scans` 恒 0，
-    // 而新起一个 `--stats` 进程读磁盘缓存却报 false —— 说明持久化状态是干净的，
-    // 是**运行中这个标志卡死**。
-    //
-    // 机制：旧代码是 `if trusted || ok { return }`。`refresh_dirty_only` **从不**把
-    // NEED_FULL_SCAN 清回 false（它只在失败时置 true），能清 false 的只有这里下面的
-    // USN 增量（L3691）与全盘巡（L3737）。于是 trusted=false + 脏路径成功 ⇒ 每轮都在
-    // 这里早退 ⇒ 那两条恢复路径**永远走不到**。只要机器持续有脏事件（本机
-    // `dirty_dropped_total` 已 52 万），「完全空闲的一轮」就可能几小时不出现。
-    //
-    // 现在把「已应用的脏变更」记下来，继续往下试 USN（毫秒级）。USN 成功即恢复信任，
-    // 下一轮就回到快路径；USN 不可用时按原有退避/租约闸决定要不要全盘巡，各早退点
-    // 一律返回「脏变更已应用」而不是丢掉它（否则本轮不发布缓存）。
-    let mut dirty_applied: Option<bool> = None;
-    // 「本轮不做全盘巡」的早退返回值：脏变更已应用就如实返回，绝不丢掉「变了」这个事实
-    // （丢了本轮就不会发布缓存）。
-    let early_return = |applied: Option<bool>| -> (bool, bool) {
-        match applied {
-            Some(changed) => (true, changed),
-            None => (false, false),
-        }
-    };
+    // 现场 `need_full_scan` 在 v6.2.0 上连续 67.9 小时为 true。曾以为是「脏路径成功后
+    // 早退、永远走不到能清标志的 USN/全盘巡」的活锁，于是改成「不信任时继续往下走」。
+    // **那个判断是错的**，实测证据：
+    //   · 每 60 s 放行一次恢复尝试（untrusted_recover_tries 稳定增长），
+    //     但 `need_full_scan` 始终为 true ⇒ 走到的 USN 增量**返回 Unavailable**；
+    //   · 于是信任只能由全盘巡恢复，而全盘巡被 `may_run_sync_sweep` / 退避 /
+    //     跨进程租约**按设计**挡住（它本来就不该在后台频繁跑：单轮 20 s、61.9 万目录）；
+    //   · 代价：稳态 CPU 从 0.008 核涨到 0.0133 核，**零收益**。
+    // 结论：这不是死锁，是「本机 USN 增量不可用 + 全盘巡被有意节流」。
+    // 因此恢复 v6.2.0 的早退语义（不做无收益的恢复尝试），只保留可观测字段
+    // （usn_poll_outcome / untrusted_recover_* 仍然有用：它们是判断「USN 到底可不可用」
+    // 的第一手证据）。真正该修的是「USN 为什么不可用」，另立任务。
     if trusted || has_pending_changes() {
         let (ok, changed) = refresh_dirty_only(index, background);
-        if trusted {
+        if trusted || ok {
             return (ok, changed);
         }
-        if ok {
-            dirty_applied = Some(changed);
-            // T1.1y：恢复信任的尝试必须**节流**。USN 检查要读 NTFS 变更日志，不是免费的；
-            // 每 6 s 的刷新节奏上每轮都试，实测把稳态 CPU 从 0.008 核推到 0.05 核
-            // （2026-12-14，v6.2.1 首次部署后 10 分钟窗口）。信任一旦丢了不急着抢回来
-            // ——索引仍然可用（脏目录照常消费），恢复只是让后续走更便宜的快路径。
-            let now = now_unix();
-            let last = LAST_UNTRUSTED_RECOVER_UNIX.load(Ordering::Relaxed);
-            if last != 0 && now.saturating_sub(last) < UNTRUSTED_RECOVER_INTERVAL_SECS {
-                UNTRUSTED_RECOVER_THROTTLED.fetch_add(1, Ordering::Relaxed);
-                return early_return(dirty_applied);
-            }
-            LAST_UNTRUSTED_RECOVER_UNIX.store(now.max(1), Ordering::Relaxed);
-            UNTRUSTED_RECOVER_TRIES.fetch_add(1, Ordering::Relaxed);
-        }
-        // ok=false（枚举系统性失败 / 预算打断）时继续往下走兜底，沿用旧行为。
+        // 脏路径失败（枚举系统性失败 / 预算打断）时继续尝试 USN / 全盘巡兜底。
     }
 
     // ---- 全盘巡之前先试 USN 增量 ----
@@ -3760,30 +3734,29 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
                 bump_content_gen();
             }
             USN_TRUSTED.store(true, Ordering::Relaxed);
-            // T1.1y：USN 增量已把信任恢复；本轮的脏变更若已应用也要算进去。
-            return (true, changed || dirty_applied == Some(true));
+            return (true, changed);
         }
     }
     if !allow_full_sweep {
-        return early_return(dirty_applied);
+        return (false, false);
     }
     // T1.1j：**前台线程绝不跑全盘巡**。真实 base 副本实测一轮巡 20.0 s（61.9 万目录，
     // stat 段独占），挂在用户回车/零命中上就是 20 s 冻结；而巡本身是「补齐覆盖」的活，
     // 晚几秒完成对用户无害。这里直接返回「本轮没刷成」，由 refresh_now_mode 交给
     // spawn_refresh_async 的后台线程（带 300 s 退避闸 + 跨进程租约）。
     if !may_run_sync_sweep(allow_full_sweep, background) {
-        return early_return(dirty_applied);
+        return (false, false);
     }
     // 全盘巡退避（与 spawn_refresh_async 共用同一道闸）：监听持续溢出时不要每轮都巡。
     if now_unix().saturating_sub(LAST_FULL_SWEEP_UNIX.load(Ordering::Relaxed)) < full_sweep_min_interval()
     {
-        return early_return(dirty_applied);
+        return (false, false);
     }
     LAST_FULL_SWEEP_UNIX.store(now_unix(), Ordering::Relaxed);
     // 跨进程租约：别的进程正在全盘巡就跳过，别两个进程一起 stat 30 万目录。
     // 注意 refresh_with_mode 在持有索引锁时被调用，租约只在扫盘期间短暂持有。
     let _heavy = match crate::lease::try_acquire(crate::lease::HEAVY) {
-        crate::lease::Acquire::Busy => return early_return(dirty_applied),
+        crate::lease::Acquire::Busy => return (false, false),
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
@@ -3809,8 +3782,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
         stamp_snapshot(snap);
         return (true, true);
     }
-    // T1.1y：全盘巡失败也不丢已应用的脏变更（否则本轮不发布缓存）。
-    early_return(dirty_applied)
+    (false, false)
 }
 
 /// 只消费内存脏队列的增量刷新（[`refresh_with_mode`] 的「脏目录」分支）。
@@ -4293,20 +4265,21 @@ static LAST_PUBLISH_UNIX: AtomicU64 = AtomicU64::new(0);
 /// 上一次全盘 stat 巡**开始**的时刻（unix 秒）：监听持续溢出时的退避闸。
 static LAST_FULL_SWEEP_UNIX: AtomicU64 = AtomicU64::new(0);
 
-// ---------- T1.1y：不信任阶段的恢复尝试（节流 + 可观测） ----------
+// ---------- T1.1y：`need_full_scan` 卡住时的诊断计数器 ----------
 //
-// 背景：`NEED_FULL_SCAN=true` 时旧代码在脏路径成功后早退，永远走不到能清标志的
-// USN/全盘巡，于是标志在持续 churn 的机器上永久卡 true（现场 67.9 小时）。
-// 修好「早退」之后又暴露第二个问题：USN 检查要读 NTFS 变更日志，每轮都试会把
-// 稳态 CPU 从 0.008 核推到 0.05 核。所以恢复尝试必须节流——信任丢了不急抢，
-// 索引仍然可用（脏目录照常消费），恢复只是让后续走更便宜的快路径。
-/// 不信任阶段两次「尝试恢复信任」之间的最小间隔（秒）。
-const UNTRUSTED_RECOVER_INTERVAL_SECS: u64 = 60;
-/// 上次尝试恢复信任的时刻（unix 秒；0 = 本进程还没试过）。
-static LAST_UNTRUSTED_RECOVER_UNIX: AtomicU64 = AtomicU64::new(0);
-/// 不信任阶段真正发起恢复尝试的次数（被节流放行）。
+// 背景：现场 `need_full_scan` 在 v6.2.0 上连续 67.9 小时为 true。当时 stats 里没有任何
+// 字段能回答「USN 到底能不能用」，GUI 子系统的 stderr 又拿不到（`--hidden` 进程的重定向
+// 为空），只能靠猜。这几个计数器就是那次排查缺的工具。
+//
+// 实测结论（2026-12-14，v6.2.1 加了节流后测）：USN 增量在本机返回 **Unavailable**，
+// 所以信任只能由全盘巡恢复，而全盘巡被 `may_run_sync_sweep` / 退避 / 跨进程租约
+// **按设计**挡住（单轮 20 s、61.9 万目录，本就不该在后台频繁跑）。这不是死锁；
+// 且 `need_full_scan=true` 的用户可感知影响为 0（零命中搜索 0.42 s、800 万条目索引正常）。
+// 真正该查的是「USN 为什么不可用」，另立任务；这里只保留观测手段，不再做无收益的
+// 恢复尝试（实测那会把稳态 CPU 从 0.008 推到 0.05 核）。
+/// 真正发起「恢复信任」尝试的次数。
 static UNTRUSTED_RECOVER_TRIES: AtomicU64 = AtomicU64::new(0);
-/// 不信任阶段因节流而跳过恢复尝试的次数。
+/// 因节流而跳过恢复尝试的次数。
 static UNTRUSTED_RECOVER_THROTTLED: AtomicU64 = AtomicU64::new(0);
 /// 缓存发布串行锁：并发发布会让旧快照最后落盘、覆盖新快照。
 static CACHE_PUBLISH: Mutex<()> = Mutex::new(());
@@ -19702,21 +19675,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// T1.1y：`NEED_FULL_SCAN=true` 时，脏路径成功**不得终结本轮**。
+    /// T1.1y：`NEED_FULL_SCAN=true` 时，脏变更仍必须被完整应用（不能因为不信任就丢）。
     ///
-    /// 现场（2026-12-14，部署版 v6.2.0 连续跑 67.9 小时）：`need_full_scan` 从启动时的
-    /// `false` 变成 `true` 后再没回去（`full_scans` 恒 0），而另起一个 `--stats` 进程
-    /// 从磁盘缓存载入却报 `false` ⇒ 持久化状态干净，是运行中标志卡死。
-    ///
-    /// 机制：旧代码 `if trusted || ok { return }`。`refresh_dirty_only` 从不把标志清回
-    /// false（只在失败时置 true），能清的只有 USN 增量与全盘巡；而 trusted=false +
-    /// 脏路径成功就早退 ⇒ 那两条路**永远走不到**。机器上持续有脏事件时，
-    /// 「完全空闲的一轮」可能几小时不出现，于是永久卡住。
-    ///
-    /// 证明力：断言本轮**继续走到 USN**（`USN_POLL_OUTCOME` 不再是 `IDLE`）。
-    /// 旧实现必然停在 `IDLE`（早退前刚被置回 IDLE），所以这条断言能钉住回归。
+    /// 历史：2026-12-14 曾把这里改成「成功后继续走 USN 以恢复信任」，理由是
+    /// 「早退导致标志永久卡 true」。**那个修法被实测推翻并回滚**：
+    ///   · 每 60 s 放行一次恢复尝试（`untrusted_recover_tries` 稳定增长），
+    ///     但 `need_full_scan` 始终为 true ⇒ 走到的 USN 增量**返回 Unavailable**；
+    ///   · 于是信任只能由全盘巡恢复，而全盘巡被 `may_run_sync_sweep` / 退避 /
+    ///     跨进程租约**按设计**挡住（单轮 20 s、61.9 万目录）；
+    ///   · 净效果：稳态 CPU 0.008 核 → 0.0133 核，**零收益**。
+    /// 所以恢复早退语义。本测试钉住的是「无论信不信任，脏变更都不能丢」这条正确性。
     #[test]
-    fn untrusted_refresh_keeps_going_to_usn_instead_of_early_exit() {
+    fn untrusted_refresh_still_applies_dirty_changes() {
         let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = t11x_tmp("untrusted-usn");
         std::fs::write(root.join("a.txt"), "a").unwrap();
@@ -19727,9 +19697,6 @@ mod tests {
 
         let prev_nfs = NEED_FULL_SCAN.load(Ordering::Relaxed);
         let prev_poll = USN_POLL_OUTCOME.load(Ordering::Relaxed);
-        // T1.1y：恢复尝试有节流（全局静态），本测试要观察「第一次是否放行」，
-        // 所以先把上次尝试时刻清零（0 = 本进程还没试过 ⇒ 一定放行）。
-        let prev_recover = LAST_UNTRUSTED_RECOVER_UNIX.swap(0, Ordering::Relaxed);
         NEED_FULL_SCAN.store(true, Ordering::Relaxed);
         assert!(note_dirty_queued(&root_key), "脏目录应入队");
         assert!(has_pending_changes(), "前置条件：本轮有脏变更可消费");
@@ -19737,16 +19704,14 @@ mod tests {
         let (ok, _changed) = refresh_with_mode(&mut index, false);
         assert!(ok, "脏变更必须被应用（不能因为不信任就丢掉）");
         assert_eq!(pending_backlog(), 0, "一轮后积压必须清空");
-        assert_ne!(
-            USN_POLL_OUTCOME.load(Ordering::Relaxed),
-            USN_POLL_IDLE,
-            "不信任阶段脏路径成功后必须继续尝试 USN 以恢复信任，不得早退\
-             （否则 NEED_FULL_SCAN 在持续 churn 的机器上永久卡 true）"
+        // 注意力放在「脏变更真的落地」上：这是正确性；标志位是观测项，不是正确性。
+        assert!(
+            index.items().len() >= 2,
+            "不信任阶段新增文件也必须进索引（否则查询假阴性）"
         );
 
         NEED_FULL_SCAN.store(prev_nfs, Ordering::Relaxed);
         USN_POLL_OUTCOME.store(prev_poll, Ordering::Relaxed);
-        LAST_UNTRUSTED_RECOVER_UNIX.store(prev_recover, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
     }
 
