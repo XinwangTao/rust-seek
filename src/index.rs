@@ -3648,13 +3648,40 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // 脏目录是最便宜的推进手段：先让它把积压、delta、journal 推起来；全盘巡只负责
     // 「恢复信任」（清 NEED_FULL_SCAN），收敛路径不再依赖它。
     let trusted = !NEED_FULL_SCAN.load(Ordering::Relaxed);
+    // T1.1y：`NEED_FULL_SCAN=true` 时脏目录消费成功**不能终结本轮**。
+    //
+    // 现场（2026-12-14，部署版 v6.2.0 连续运行 67.9 小时）：
+    // `need_full_scan` 从启动时的 false 变成 true 后再没回去，`full_scans` 恒 0，
+    // 而新起一个 `--stats` 进程读磁盘缓存却报 false —— 说明持久化状态是干净的，
+    // 是**运行中这个标志卡死**。
+    //
+    // 机制：旧代码是 `if trusted || ok { return }`。`refresh_dirty_only` **从不**把
+    // NEED_FULL_SCAN 清回 false（它只在失败时置 true），能清 false 的只有这里下面的
+    // USN 增量（L3691）与全盘巡（L3737）。于是 trusted=false + 脏路径成功 ⇒ 每轮都在
+    // 这里早退 ⇒ 那两条恢复路径**永远走不到**。只要机器持续有脏事件（本机
+    // `dirty_dropped_total` 已 52 万），「完全空闲的一轮」就可能几小时不出现。
+    //
+    // 现在把「已应用的脏变更」记下来，继续往下试 USN（毫秒级）。USN 成功即恢复信任，
+    // 下一轮就回到快路径；USN 不可用时按原有退避/租约闸决定要不要全盘巡，各早退点
+    // 一律返回「脏变更已应用」而不是丢掉它（否则本轮不发布缓存）。
+    let mut dirty_applied: Option<bool> = None;
     if trusted || has_pending_changes() {
         let (ok, changed) = refresh_dirty_only(index, background);
-        if trusted || ok {
+        if trusted {
             return (ok, changed);
         }
-        // 脏路径失败（枚举系统性失败 / 预算打断）时继续尝试 USN / 全盘巡兜底。
+        if ok {
+            dirty_applied = Some(changed);
+        }
+        // ok=false（枚举系统性失败 / 预算打断）时继续往下走兜底，沿用旧行为。
     }
+    // 下面所有「本轮不做全盘巡」的早退，都必须把已应用的脏变更如实返回。
+    let early_return = |applied: Option<bool>| -> (bool, bool) {
+        match applied {
+            Some(changed) => (true, changed),
+            None => (false, false),
+        }
+    };
 
     // ---- 全盘巡之前先试 USN 增量 ----
     // 读 NTFS 变更日志就知道「上次快照之后哪些目录变过」，只重枚举那几个目录即可，
@@ -3699,29 +3726,30 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
                 bump_content_gen();
             }
             USN_TRUSTED.store(true, Ordering::Relaxed);
-            return (true, changed);
+            // T1.1y：USN 增量已把信任恢复；本轮的脏变更若已应用也要算进去。
+            return (true, changed || dirty_applied == Some(true));
         }
     }
     if !allow_full_sweep {
-        return (false, false);
+        return early_return(dirty_applied);
     }
     // T1.1j：**前台线程绝不跑全盘巡**。真实 base 副本实测一轮巡 20.0 s（61.9 万目录，
     // stat 段独占），挂在用户回车/零命中上就是 20 s 冻结；而巡本身是「补齐覆盖」的活，
     // 晚几秒完成对用户无害。这里直接返回「本轮没刷成」，由 refresh_now_mode 交给
     // spawn_refresh_async 的后台线程（带 300 s 退避闸 + 跨进程租约）。
     if !may_run_sync_sweep(allow_full_sweep, background) {
-        return (false, false);
+        return early_return(dirty_applied);
     }
     // 全盘巡退避（与 spawn_refresh_async 共用同一道闸）：监听持续溢出时不要每轮都巡。
     if now_unix().saturating_sub(LAST_FULL_SWEEP_UNIX.load(Ordering::Relaxed)) < full_sweep_min_interval()
     {
-        return (false, false);
+        return early_return(dirty_applied);
     }
     LAST_FULL_SWEEP_UNIX.store(now_unix(), Ordering::Relaxed);
     // 跨进程租约：别的进程正在全盘巡就跳过，别两个进程一起 stat 30 万目录。
     // 注意 refresh_with_mode 在持有索引锁时被调用，租约只在扫盘期间短暂持有。
     let _heavy = match crate::lease::try_acquire(crate::lease::HEAVY) {
-        crate::lease::Acquire::Busy => return (false, false),
+        crate::lease::Acquire::Busy => return early_return(dirty_applied),
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
@@ -3747,7 +3775,8 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
         stamp_snapshot(snap);
         return (true, true);
     }
-    (false, false)
+    // T1.1y：全盘巡失败也不丢已应用的脏变更（否则本轮不发布缓存）。
+    early_return(dirty_applied)
 }
 
 /// 只消费内存脏队列的增量刷新（[`refresh_with_mode`] 的「脏目录」分支）。
@@ -19620,6 +19649,50 @@ mod tests {
         assert_eq!(pending_backlog(), 0, "一轮后积压必须清空");
         assert!(index.items().len() >= 2, "新文件应已进索引");
         NEED_FULL_SCAN.store(prev, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T1.1y：`NEED_FULL_SCAN=true` 时，脏路径成功**不得终结本轮**。
+    ///
+    /// 现场（2026-12-14，部署版 v6.2.0 连续跑 67.9 小时）：`need_full_scan` 从启动时的
+    /// `false` 变成 `true` 后再没回去（`full_scans` 恒 0），而另起一个 `--stats` 进程
+    /// 从磁盘缓存载入却报 `false` ⇒ 持久化状态干净，是运行中标志卡死。
+    ///
+    /// 机制：旧代码 `if trusted || ok { return }`。`refresh_dirty_only` 从不把标志清回
+    /// false（只在失败时置 true），能清的只有 USN 增量与全盘巡；而 trusted=false +
+    /// 脏路径成功就早退 ⇒ 那两条路**永远走不到**。机器上持续有脏事件时，
+    /// 「完全空闲的一轮」可能几小时不出现，于是永久卡住。
+    ///
+    /// 证明力：断言本轮**继续走到 USN**（`USN_POLL_OUTCOME` 不再是 `IDLE`）。
+    /// 旧实现必然停在 `IDLE`（早退前刚被置回 IDLE），所以这条断言能钉住回归。
+    #[test]
+    fn untrusted_refresh_keeps_going_to_usn_instead_of_early_exit() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = t11x_tmp("untrusted-usn");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let mut index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let _ = take_dirty();
+
+        let prev_nfs = NEED_FULL_SCAN.load(Ordering::Relaxed);
+        let prev_poll = USN_POLL_OUTCOME.load(Ordering::Relaxed);
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        assert!(note_dirty_queued(&root_key), "脏目录应入队");
+        assert!(has_pending_changes(), "前置条件：本轮有脏变更可消费");
+
+        let (ok, _changed) = refresh_with_mode(&mut index, false);
+        assert!(ok, "脏变更必须被应用（不能因为不信任就丢掉）");
+        assert_eq!(pending_backlog(), 0, "一轮后积压必须清空");
+        assert_ne!(
+            USN_POLL_OUTCOME.load(Ordering::Relaxed),
+            USN_POLL_IDLE,
+            "不信任阶段脏路径成功后必须继续尝试 USN 以恢复信任，不得早退\
+             （否则 NEED_FULL_SCAN 在持续 churn 的机器上永久卡 true）"
+        );
+
+        NEED_FULL_SCAN.store(prev_nfs, Ordering::Relaxed);
+        USN_POLL_OUTCOME.store(prev_poll, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
     }
 
