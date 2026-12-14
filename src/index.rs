@@ -2164,6 +2164,16 @@ pub struct IndexStats {
     /// 建库期 pace 倍数下限（`RUST_SEEK_BUILD_PACE_FACTOR`，默认 2）：与 QoS 档位倍数
     /// 取 max 后真正用于 `qos::pace`（默认 30k → 15k dirs/s）。
     pub build_pace_factor: u32,
+    /// T1.1y：上一轮 USN 轮询的结论（0=Idle 1=Empty 2=Records 3=Unavailable）。
+    ///
+    /// 为什么必须暴露：`need_full_scan` 卡 true 时，第一个要回答的问题就是「USN 还能不能用」。
+    /// 没有这个字段只能靠 debug 输出猜，而 GUI 子系统的 stderr 拿不到（2026-12-14 实测）。
+    pub usn_poll_outcome: u8,
+    /// T1.1y：不信任阶段真正发起「恢复信任」尝试的次数（被节流放行）。
+    pub untrusted_recover_tries: u64,
+    /// T1.1y：不信任阶段因节流跳过恢复尝试的次数（与 `untrusted_recover_tries` 比值
+    /// 反映节流是否按预期工作：正常应远大于后者）。
+    pub untrusted_recover_throttled: u64,
 }
 
 impl IndexStats {
@@ -2188,7 +2198,8 @@ impl IndexStats {
                 "\"journal_bytes\":{},\"journal_cap\":{},\"journal_base\":{},",
                 "\"need_full_scan\":{},\"dirty_dropped_total\":{},\"dirty_overflowed_total\":{},",
                 "\"usn_poll_wakes\":{},\"usn_backoff_ms\":{},",
-                "\"build_paced\":{},\"build_threads\":{},\"build_pace_factor\":{}}}"
+                "\"build_paced\":{},\"build_threads\":{},\"build_pace_factor\":{},",
+                "\"usn_poll_outcome\":{},\"untrusted_recover_tries\":{},\"untrusted_recover_throttled\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2245,13 +2256,16 @@ impl IndexStats {
             self.build_paced,
             self.build_threads,
             self.build_pace_factor,
+            self.usn_poll_outcome,
+            self.untrusted_recover_tries,
+            self.untrusted_recover_throttled,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2307,6 +2321,9 @@ impl IndexStats {
             self.build_paced,
             self.build_threads,
             self.build_pace_factor,
+            self.usn_poll_outcome,
+            self.untrusted_recover_tries,
+            self.untrusted_recover_throttled,
         )
     }
 }
@@ -2397,6 +2414,10 @@ pub fn stats() -> IndexStats {
         build_paced: crate::qos::is_build_paced(),
         build_threads: crate::qos::build_threads_cap() as u32,
         build_pace_factor: crate::qos::build_pace_factor(),
+        // T1.1y：`need_full_scan` 卡住时的第一手证据（USN 还能不能用、恢复尝试有没有被节流）。
+        usn_poll_outcome: USN_POLL_OUTCOME.load(Ordering::Relaxed),
+        untrusted_recover_tries: UNTRUSTED_RECOVER_TRIES.load(Ordering::Relaxed),
+        untrusted_recover_throttled: UNTRUSTED_RECOVER_THROTTLED.load(Ordering::Relaxed),
     }
 }
 
@@ -3665,6 +3686,14 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // 下一轮就回到快路径；USN 不可用时按原有退避/租约闸决定要不要全盘巡，各早退点
     // 一律返回「脏变更已应用」而不是丢掉它（否则本轮不发布缓存）。
     let mut dirty_applied: Option<bool> = None;
+    // 「本轮不做全盘巡」的早退返回值：脏变更已应用就如实返回，绝不丢掉「变了」这个事实
+    // （丢了本轮就不会发布缓存）。
+    let early_return = |applied: Option<bool>| -> (bool, bool) {
+        match applied {
+            Some(changed) => (true, changed),
+            None => (false, false),
+        }
+    };
     if trusted || has_pending_changes() {
         let (ok, changed) = refresh_dirty_only(index, background);
         if trusted {
@@ -3672,16 +3701,21 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
         }
         if ok {
             dirty_applied = Some(changed);
+            // T1.1y：恢复信任的尝试必须**节流**。USN 检查要读 NTFS 变更日志，不是免费的；
+            // 每 6 s 的刷新节奏上每轮都试，实测把稳态 CPU 从 0.008 核推到 0.05 核
+            // （2026-12-14，v6.2.1 首次部署后 10 分钟窗口）。信任一旦丢了不急着抢回来
+            // ——索引仍然可用（脏目录照常消费），恢复只是让后续走更便宜的快路径。
+            let now = now_unix();
+            let last = LAST_UNTRUSTED_RECOVER_UNIX.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) < UNTRUSTED_RECOVER_INTERVAL_SECS {
+                UNTRUSTED_RECOVER_THROTTLED.fetch_add(1, Ordering::Relaxed);
+                return early_return(dirty_applied);
+            }
+            LAST_UNTRUSTED_RECOVER_UNIX.store(now.max(1), Ordering::Relaxed);
+            UNTRUSTED_RECOVER_TRIES.fetch_add(1, Ordering::Relaxed);
         }
         // ok=false（枚举系统性失败 / 预算打断）时继续往下走兜底，沿用旧行为。
     }
-    // 下面所有「本轮不做全盘巡」的早退，都必须把已应用的脏变更如实返回。
-    let early_return = |applied: Option<bool>| -> (bool, bool) {
-        match applied {
-            Some(changed) => (true, changed),
-            None => (false, false),
-        }
-    };
 
     // ---- 全盘巡之前先试 USN 增量 ----
     // 读 NTFS 变更日志就知道「上次快照之后哪些目录变过」，只重枚举那几个目录即可，
@@ -4258,6 +4292,22 @@ static SAVED_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_PUBLISH_UNIX: AtomicU64 = AtomicU64::new(0);
 /// 上一次全盘 stat 巡**开始**的时刻（unix 秒）：监听持续溢出时的退避闸。
 static LAST_FULL_SWEEP_UNIX: AtomicU64 = AtomicU64::new(0);
+
+// ---------- T1.1y：不信任阶段的恢复尝试（节流 + 可观测） ----------
+//
+// 背景：`NEED_FULL_SCAN=true` 时旧代码在脏路径成功后早退，永远走不到能清标志的
+// USN/全盘巡，于是标志在持续 churn 的机器上永久卡 true（现场 67.9 小时）。
+// 修好「早退」之后又暴露第二个问题：USN 检查要读 NTFS 变更日志，每轮都试会把
+// 稳态 CPU 从 0.008 核推到 0.05 核。所以恢复尝试必须节流——信任丢了不急抢，
+// 索引仍然可用（脏目录照常消费），恢复只是让后续走更便宜的快路径。
+/// 不信任阶段两次「尝试恢复信任」之间的最小间隔（秒）。
+const UNTRUSTED_RECOVER_INTERVAL_SECS: u64 = 60;
+/// 上次尝试恢复信任的时刻（unix 秒；0 = 本进程还没试过）。
+static LAST_UNTRUSTED_RECOVER_UNIX: AtomicU64 = AtomicU64::new(0);
+/// 不信任阶段真正发起恢复尝试的次数（被节流放行）。
+static UNTRUSTED_RECOVER_TRIES: AtomicU64 = AtomicU64::new(0);
+/// 不信任阶段因节流而跳过恢复尝试的次数。
+static UNTRUSTED_RECOVER_THROTTLED: AtomicU64 = AtomicU64::new(0);
 /// 缓存发布串行锁：并发发布会让旧快照最后落盘、覆盖新快照。
 static CACHE_PUBLISH: Mutex<()> = Mutex::new(());
 /// 进程内缓存写序号：临时文件名不能只用 pid——同进程两次发布并发时
@@ -19677,6 +19727,9 @@ mod tests {
 
         let prev_nfs = NEED_FULL_SCAN.load(Ordering::Relaxed);
         let prev_poll = USN_POLL_OUTCOME.load(Ordering::Relaxed);
+        // T1.1y：恢复尝试有节流（全局静态），本测试要观察「第一次是否放行」，
+        // 所以先把上次尝试时刻清零（0 = 本进程还没试过 ⇒ 一定放行）。
+        let prev_recover = LAST_UNTRUSTED_RECOVER_UNIX.swap(0, Ordering::Relaxed);
         NEED_FULL_SCAN.store(true, Ordering::Relaxed);
         assert!(note_dirty_queued(&root_key), "脏目录应入队");
         assert!(has_pending_changes(), "前置条件：本轮有脏变更可消费");
@@ -19693,6 +19746,7 @@ mod tests {
 
         NEED_FULL_SCAN.store(prev_nfs, Ordering::Relaxed);
         USN_POLL_OUTCOME.store(prev_poll, Ordering::Relaxed);
+        LAST_UNTRUSTED_RECOVER_UNIX.store(prev_recover, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -19799,6 +19853,37 @@ mod tests {
             pos("build_paced") < pos("build_threads") && pos("build_threads") < pos("build_pace_factor"),
             "新字段内部次序必须稳定：build_paced / build_threads / build_pace_factor"
         );
+        // T1.1y：三个新字段追加在 build_pace_factor 之后
+        assert!(pos("build_pace_factor") < pos("usn_poll_outcome"), "usn_poll_outcome 追加在末尾");
+        assert!(pos("usn_poll_outcome") < pos("untrusted_recover_tries"));
+        assert!(pos("untrusted_recover_tries") < pos("untrusted_recover_throttled"));
+    }
+
+    /// T1.1y：`need_full_scan` 卡住时的诊断字段必须真实可读。
+    ///
+    /// 为什么要有这三个字段：2026-12-14 排查「标志卡 true 67.9 小时」时，第一个要回答的
+    /// 问题就是「USN 还能不能用 / 恢复尝试有没有被节流」，而当时 stats 里什么都没有——
+    /// GUI 子系统的 stderr 拿不到，只能靠猜。这三个字段让下一个人不用再猜。
+    #[test]
+    fn stats_exposes_full_scan_diagnostics() {
+        let st = stats();
+        let json = st.to_json();
+        let v: serde_json::Value = serde_json::from_str(&json)
+            .unwrap_or_else(|e| panic!("stats JSON 必须合法：{e}: {json}"));
+        // 0..=3 是与 USN_POLL_* 常量一一对应的稳定取值
+        let outcome = v["usn_poll_outcome"].as_u64().expect("必须是数字");
+        assert!(outcome <= 3, "usn_poll_outcome 必须落在 0..=3：{outcome}");
+        assert!(v["untrusted_recover_tries"].is_u64(), "恢复尝试计数必须是数字");
+        assert!(v["untrusted_recover_throttled"].is_u64(), "节流计数必须是数字");
+        assert_eq!(st.usn_poll_outcome, outcome as u8);
+        // 逐行输出也必须带上（CLI 不带 --json 时靠它）
+        let lines = st.to_lines();
+        for key in ["usn_poll_outcome", "untrusted_recover_tries", "untrusted_recover_throttled"] {
+            assert!(
+                lines.contains(&format!("\n{key}: ")),
+                "逐行输出必须带 {key}：{lines}"
+            );
+        }
     }
 
     /// 建库期遍历线程封顶：两条入口（后台 build / 礼貌档 build_sync）都受限，
