@@ -287,6 +287,99 @@ debug 输出拿不到，只能靠猜。有了它们，下一个人一眼就能�
 2. 修一个**零用户影响**的标志位，不值得引入 CPU 回归。先量化影响，再决定要不要修。
 3. 回滚要彻底但**不要连观测手段一起回滚**——诊断字段是这次唯一的净收益。
 
+### 5.7 真正的根因与修复（v6.2.4，2026-12-15）
+
+§5.6 的结论「USN 不可用」是对的，但**为什么**不可用直到这一轮才查清。
+
+**根因（四环，全部有实测证据）**：
+
+1. **`can_resume` 用错下界**。`src/usn.rs` 原来判 `start_usn >= info.lowest_valid`，
+   而 NTFS 的 `LowestValidUsn` 在 C: 上**恒为 0**（`fsutil usn queryjournal C:` 实测）：
+
+   | 字段 | C: 实测值 | 含义 |
+   |---|---|---|
+   | `First Usn` | `0x0b0c800000` | 日志里**还留着的最早记录** ← 该用这个 |
+   | `Lowest Valid Usn` | `0x0000000000000000` | 恒 0，**不能**判「记录是否被回收」 |
+   | 缓存水位 | `0x0afc14c410` | 落后 FirstUsn 约 268 MB ≈ 8 个日志轮回 |
+
+   ⇒ 判据恒成立 ⇒ **谎报可续接**。
+
+2. **`read_from` 不区分错误码**：`DeviceIoControl` 返回 0 就 `None`，把
+   「水位过期（`ERROR_JOURNAL_ENTRY_DELETED`=1181，换个起点还有救）」与
+   「没权限 / 卷不可读」混为一谈。
+
+3. **没有任何路径推进水位**：`spawn_refresh_async` 只在 `!ok && needs_full_scan()` 时触发，
+   而 `pending_dirty` 恒 2–5（从不为 0）⇒ 脏目录消费成功 ⇒ `ok=true` ⇒ 后台巡**永不 spawn**。
+
+4. **即使巡了也不写水位**：后台巡的两处 `let _ = &sweep;` 故意不提交 `index.usn`。
+   而水位只在 base 整份重写时才落盘（`append_delta_to` 不带水位）⇒ 水位永久冻结。
+
+**v6.2.4 的修复**（提交 `0d4ffcb` / `57ffcd6`）：
+- `JournalInfo` 加 `first_usn`，`can_resume` 下界改用 `first_usn`；
+- 新增 `ReadOutcome{Ok, Stale, Unavailable}` + `classify_read_error`（1181 ⇒ Stale）；
+- `need_sweep = needs_full_scan()`（去掉 `!ok &&`），让恢复路径真的能跑到；
+- 后台巡成功后 `if !stat_failed { index.usn = sweep; }` —— **这是闭环的最后一环**。
+
+**仍未闭环（P3，已知且故意不改）**：重启后 `need_full_scan=false` 由
+`journal-v1.txt` 回放（另一套机制）清除，所以后台巡不会跑，**水位也就不会自愈**。
+部署后实测：`need_full_scan=false`、`untrusted_sweep_total=0`，而持久化水位
+`0x0afc14c410` 仍早于 `FirstUsn=0x0b10000000` ⇒ `can_resume` 仍为 false。
+
+影响评估：**trusted 状态下根本不调用 USN**（`refresh_with_mode` 里 `if trusted { return }`），
+所以这条不影响当前正确性；它只意味着「一旦变成 untrusted，廉价恢复（毫秒级 USN 增量）
+用不了，只能退回 20 s 全盘巡」——而那正是设计好的兜底。且第一次真正需要巡盘时
+（watcher 溢出 / 日龄超限），修复后的代码会**同时**把水位修好，属于自愈。
+要提前修，可在 `adopt_cache` 回放成功时补一次「回放前取快照 → 回放后提交」，
+成本低但要再动一次这条已经改过两轮的路径，**暂缓**。
+
+### 5.8 观测面向（v6.2.4）——这次真正的可复用产出
+
+排查花了三轮，根本原因是这些路径**零计数零日志**，而 `--hidden` 进程的 stderr
+重定向为空、debug 输出拿不到。现在 `--stats --json` 能直接回答下面每个问题：
+
+| 问题 | 字段 |
+|---|---|
+| 标志现在是什么 | `need_full_scan` |
+| 它被置过几次 / 清过几次 | `need_full_scan_set_total` / `need_full_scan_cleared_total` |
+| **谁置的** | `need_full_scan_set_{watch_overflow,watch_fail,watch_start_fail,watch_zero,usn_stale,other}` |
+| 监听有没有丢事件 | `watch_overflow_total` / `watch_fail_total` / `watch_zero_total` / `watch_buffer_kb` |
+| USN 这轮结论 | `usn_poll_outcome`（0=Idle 1=Empty 2=Records 3=Unavailable） |
+| 恢复巡盘试了几次 | `untrusted_sweep_total` / `sweeps_deferred` / `last_sweep_ms` |
+| 干了多少活 | `dirs_enumerated_total` / `entries_enumerated_total` / `refresh_cpu_us` |
+| 为什么 compaction | `delta_need_compaction_reason` + `dk_reason_{segments,bytes,identity,corrupt,iofail,nobase}` |
+
+`usn_stale` 桶按设计**恒为 0**——USN 过期只会让标志*保持*，从不*设置*它。恒 0 本身是信息。
+
+### 5.9 一个真实的结构性缺陷（已定位，未修）
+
+现场抓到一次 **815 MB 整份重写 + `last_compact_ms=13,621 ms`**。但事发时
+`delta_bytes=2.1 MB`（阈值 32 MB）、`delta_segments=41`（阈值 8192）——
+**两个体积阈值都不是原因**，走的是身份失配 / 瞬时 IO 失败出口。
+也就是说：**一次瞬时失败就直达 O(8M) compaction + 815 MB 重写，中间没有任何缓冲**
+（既没有「先自压缩 delta」，也没有「本次变更量小就跳过」）。
+
+v6.2.4 只加了 `dk_reason_*` 观测、**行为一行未改**。判读方式：
+- `dk_reason_identity` / `dk_reason_iofail` 在涨 ⇒ 该修结构（加缓冲级）；
+- 只有 `dk_reason_segments` / `dk_reason_bytes` 在涨 ⇒ 说明阈值偏紧，该调阈值。
+
+### 5.10 验收度量：不要再用「累计平均核数」
+
+同一台机器两个版本：v6.2.0 跑 67.9 h = **0.0075 核**；v6.2.3 跑 15.4 h = **0.0173 核**（2.3×）。
+但 `git diff v6.2.0..HEAD -- src` 当时只有 stats 字段与注释（+125/−2），热路径一致。
+2.3× 全部来自窗口的 churn / 维护工作量差异：
+- 单次 base compaction 就吃掉 89.8 s（0.32 核 × 281 s）；
+- 18 分钟内实测摆幅 **0.011 → 0.729 核（66×）**；
+- 18 分钟内「累计平均」自己就从 0.0176 漂到 0.0197（+12%）。
+
+`TotalProcessorTime` 是**真实 CPU 记账**，不是调度份额（2 s 粒度实测连续 38 s 稳定 0.90 核），
+所以那些尖峰是真的在干活——只是活是被外部 churn 诱发的。
+
+**正确指标**：`scripts/measure-steady.ps1` 的 `ms_per_round = Δrefresh_cpu_us / Δrefresh_rounds`。
+churn 涨会同时抬分子分母；启动最多污染 1–2 轮。它内置三道闸：
+`MinRounds`（分母太小）、`UptimeGuardMin`（启动相；降级路径抬到 90 min，
+因为本机实测启动相长达 **78.5 min**）、`CHURN_RATIO>2 ⇒ COMPARABLE=false`。
+**不要**用整机 CPU 当闸门——实测它与自身核数的 Pearson r 只有 **0.21**。
+
 ## 6. 已知陷阱（判读前先读这一节）
 
 - **mtime 不是构建时间**。`Copy-Item` 会把**源文件 mtime 带过来**，而 `CreationTime` 才是落地时间：
