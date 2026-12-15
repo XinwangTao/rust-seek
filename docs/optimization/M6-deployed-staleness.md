@@ -343,12 +343,66 @@ debug 输出拿不到，只能靠猜。有了它们，下一个人一眼就能�
 | 它被置过几次 / 清过几次 | `need_full_scan_set_total` / `need_full_scan_cleared_total` |
 | **谁置的** | `need_full_scan_set_{watch_overflow,watch_fail,watch_start_fail,watch_zero,usn_stale,other}` |
 | 监听有没有丢事件 | `watch_overflow_total` / `watch_fail_total` / `watch_zero_total` / `watch_buffer_kb` |
-| USN 这轮结论 | `usn_poll_outcome`（0=Idle 1=Empty 2=Records 3=Unavailable） |
 | 恢复巡盘试了几次 | `untrusted_sweep_total` / `sweeps_deferred` / `last_sweep_ms` |
 | 干了多少活 | `dirs_enumerated_total` / `entries_enumerated_total` / `refresh_cpu_us` |
 | 为什么 compaction | `delta_need_compaction_reason` + `dk_reason_{segments,bytes,identity,corrupt,iofail,nobase}` |
 
 `usn_stale` 桶按设计**恒为 0**——USN 过期只会让标志*保持*，从不*设置*它。恒 0 本身是信息。
+
+**⚠️ `usn_poll_outcome` 不能用来判断「有没有走到 USN」（此处曾写错，2026-12-15 实测纠正）**：
+快刷线程每 200–1000 ms 就调 `usn_poll_outcome_take()` 把它 `swap` 回 `IDLE`
+（`src/index.rs` 约 L6019 / L6132），而 `stats.json` 是 60 s 节流落盘——
+**两者撞不上**，所以生产上读到的几乎恒为 `0`。它反映的是「最后一次快刷线程取走时的值」，
+不是「这个进程有没有用过 USN」。
+
+正确的 USN 验收方式（已在隔离实例上实测验证）：
+| 信号 | 含义 |
+|---|---|
+| `need_full_scan` 转 `false` 并保持 | 信任恢复 |
+| `untrusted_sweep_total` **不涨** | 不是靠全盘巡恢复的（增量路径自己成功了） |
+| `dirs_enumerated_total` **远小于**全巡量 | 实测增量 17,518 vs 全巡 153,521（便宜 8.8 倍） |
+| 停机期间新增的文件能搜到 | 内容可见性（最硬） |
+
+### 5.11 `0d4ffcb` 修复的经验验证（2026-12-15，隔离实例）
+
+**A. 水位合法时，USN 增量真的能用**（这是修复前不可能出现的结果）：
+- `can_resume` 输入：`id=0x01dcbcd39692c909`（两侧一致）、
+  `start=47558428024 > first=47521464320`、`start <= next`；
+- 日志：`usn C: records=907 parents=56 dirs=56 failed=0` → `dirty=Some(66)→Some(72)`
+  → `refresh_in_place ok=true`；
+- 事后：`need_full_scan=false`、`untrusted_sweep_total=0`（**没走全盘巡**）、
+  `dirs_enumerated_total=17518`（对照全巡 153521）；
+- **内容可见性**：用 `--use-index` 找到了「进程停机那 5 秒」才存在的 5 个文件
+  （`count=5`、`source=index`、`journal_overlay=false`）；同法建的对照文件 `count=0`。
+
+**B. 水位过期时正确拒绝，不崩、不漏**：
+- `usn C: 不能续 id_saved=… id_now=… start=47178892304 first=47521464320 lowest=0`
+  —— `lowest=0` 正是旧判据恒真的地方；
+- 进程存活、`need_full_scan` 保持 true、`sweeps_deferred=16→untrusted_sweep_total=1`
+  （巡了一次，164 s）；**期间新增的文件事后仍可查到**（没静默漏变更）；
+- 只读复现：`fsutil usn readjournal C: startusn=47178892304` ⇒
+  `Error 1181: The journal entry has been deleted`。
+
+**`ReadOutcome::Stale` 目前逻辑上不可达**（`can_resume` 修好后会先拦住），
+只剩 `query→read` 之间的裁剪竞态。保留它是为了将来放宽判据时不丢语义。
+
+### 5.12 环境教训：给子任务指定 `CARGO_TARGET_DIR` 不要用会被索引的路径
+
+2026-12-15 派发并行 agent 时，我把 `CARGO_TARGET_DIR` 设成 `C:\tmp\*target`
+（本意是避免抢主 target 锁）。但 **`C:\tmp` 不在排除清单里**（排除规则是
+`<盘>/cache/{temp,tmp,.temp}` 与用户缓存路径），于是三个 target 目录
+（`usnverify-target` 1978 文件、`usnverify-head-target` 1957、`qosv-target` 2229）
+**全部进了生产索引**，制造了 8708 条 `C:/tmp` 条目（其中约 1100 条是已删残留）。
+
+正确做法：把构建目录放在**已被排除的路径**下，例如
+`$env:LOCALAPPDATA\Temp\rust-seek-agent-<name>`（`LOCAL_APP_DATA_CACHE_RULES` 覆盖它），
+或者显式确认该路径命中 `path_is_user_cache_noise`。
+
+**另一个教训（由子 agent 主动披露，值得记）**：隔离实例必须**同时**设
+`LOCALAPPDATA` 和 `RUST_SEEK_STATE_DIR`——`cache_path()` **不吃** `RUST_SEEK_STATE_DIR`
+（只认 `LOCALAPPDATA`）。只设后者会导致隔离实例写到生产状态目录。
+这次实测后果很轻（`cache_corrupt=false`、`delta_degraded=false`、`index-v1.bin` 未被重写、
+未 deletejournal、生产进程未受影响），但机制上必须两个都设。
 
 ### 5.9 一个真实的结构性缺陷（已定位，未修）
 
