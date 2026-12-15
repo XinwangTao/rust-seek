@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "rust-seek"
-version = "6.2.7"
+version = "6.2.8"
 dependencies = [
  "anyhow",
  "chrono",
