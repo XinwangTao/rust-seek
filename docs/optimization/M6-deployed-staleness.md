@@ -558,3 +558,87 @@ Get-Content "$env:LOCALAPPDATA\rust-seek\stats.json" -Raw   # pending_dirty 应 
 
 **关键**：换 exe 之后必须确认**在跑的进程**是新映像（看 `StartTime` 晚于替换时刻），
 否则旧映像会继续烧 CPU，而 `verify-deployed-build.ps1` 仍报 `VERDICT=OK`。
+
+### 5.15 `need_full_scan` 在稳态 churn 下翻转（v6.2.7 修，已实机验证）
+
+**现象**（v6.2.6 实测）：`need_full_scan` 不是卡住，而是**反复翻转**——
+每 60 s 被置位 2–7 次，而 `pending_dirty` 只有 1–20、`rate_limited` 恒 0：
+
+```
+时刻   nfs   Δset_other  pending  rounds  churn_cooling
+ 20s   True      0          2       0          2
+ 40s   False     7          8      12          7
+160s   True      3          4      12         15
+220s   False     5        141      12          2
+```
+
+作为健康信号它已经废了：分不清「真要巡」和「这轮没跑完」。
+
+**根因**：`refresh_in_place` 的**墙钟预算打断**被当成「索引不可信」置位。
+预算按 `1u64 << ROUND_ABORT_STREAK` 放大（后台基础 80 ms），而
+`ROUND_ABORT_STREAK` 在**任何未被打断的轮都清零** ⇒
+「打断（80 ms 不够）→ 成功（160 ms 够）→ 打断」循环，预算永远回基础档，
+于是某个巨大脏目录（`Temp` 类，数万子项）隔轮失败一次，标志跟着翻转。
+
+**修法**：`refresh_in_place` 改为返回 `Result<(), RefreshFail>`，区分
+| 变体 | 性质 | 处理 |
+|---|---|---|
+| `BudgetAbort` | 瞬时（脏目录已回队列，下轮预算更大） | 连续 `RUST_SEEK_NFS_STRIKES`（默认 3）次才置位 |
+| `NoDrives` / `MassiveDrop` / `DriveRootApply` | 确定性 | 立即置位 |
+
+并把 `NeedScanSrc::Other` 拆成 14 个具名桶（`BudgetInterrupt` /
+`DirtyRefreshFail` / `MassiveDrop` / `DriveRootApplyFail` / `DriveRootExpandFail` …）
++ `NEED_SCAN_SRC_ALL` 表驱动生成 stats，**加变体不会再漏某一处**。
+
+**正确性**：脏目录已 `note_dirty` 回队列、`built_unix` 不推进、
+预算打断还置 `incomplete_dirs` ⇒ 晚 N 轮置位只影响健康信号，不影响正确性。
+
+**实机验证**（v6.2.7 / v6.2.8 部署后）：
+```
+need_full_scan=False   set_total=0   cleared=1   分来源桶全 0
+```
+对比 v6.2.6 的「每 60 s 2–7 次」⇒ **翻转消失**。
+
+**已知残余（未治）**：被打断那一轮仍白跑（脏目录多等一轮 ≈5 s）。
+根治要让预算「成功后衰减而非清零」，但会牵动 80 ms 的查询延迟保护
+（1.2 s 持锁会让热查询 P95 从 22 ms 掉到 40–56 ms），属调参见长。
+
+### 5.16 delta v2：USN 水位随内容落盘（v6.2.7 / v6.2.8）
+
+**为什么必须与内容同文件**：若单独写水位文件，重启会「载入旧 base B + 从新水位 W
+读 USN」⇒ 跳过 `(B, W]` 的全部变更 ⇒ **永久假阴性**。
+
+**格式**：`DELTA_MAGIC` 的 `[6]` 是版本槽位（v1=`\x01`, v2=`\x02`）。
+```
+段头 40 B：magic[0..8] | seq u64[8..16] | base_unix u64[16..24]
+          | ops_count u32[24..28] | tag u32[28..32]
+          | usn_count u32[32..36] | _pad u32[36..40]
+水位区：usn_count × 24 B（复用 base 的 USN_BYTES 编码）
+ops 区：起点 = 40 + usn_count*24
+```
+`reserved u32[28..32]` 已被 `base_tag_of` 占用，无现成扩展位 ⇒ 必须升版本。
+2 块盘每段 +56 B；生产 8–62 段 ⇒ 合计 +0.5–3.5 KB。
+
+**关键设计：水位必须与 ops 配对，不能在 flush 时刻现取。**
+ops 在 `refresh_in_place`（持锁）里产生，flush 在锁外；两者之间若另一刷新轮
+推进了 `index.usn`，段头就会记下**超前**水位 ⇒ 重载后跳过中间区间。
+修法：线程本地 `DELTA_USN_TLS`，在 `refresh_in_place_verdict` 拿到 `&mut Index`
+的**那一刻**抓快照；抓不到 ⇒ `usn_count = 0`（宁可少记，绝不多记）。
+为此删掉了 `usn_watermark_snapshot()`（锁外 `lock()` 现取的捷径）。
+
+**v6.2.8 补的第二个顺序坑**：配对快照在 `refresh_in_place` **返回前**抓，
+而巡盘 / USN 是在**返回后**才 `index.usn = sweep / commits` ⇒ 新水位永远进不了
+下一段 delta。真机证据（v6.2.7）：追加 19 段、`C:next_usn` 恒为 47620239624 不动。
+修法：三处推进水位后补 `delta_usn_note(&index.usn)`。
+
+**读侧**：`scan_delta_segments` / `parse_delta_tail` 按 `DELTA_MAGIC[6]` **逐段**分派
+⇒ 混合文件（v1 段后接 v2 段）可解析。只有「每段身份匹配 + 每段解码成功 + seq 严格递增」
+才取**最后一段**水位；失配/损坏 ⇒ 水位作废 + `DeltaTrust::Incomplete` ⇒
+`need_full_scan` 保持 true。
+
+**实机验证**（v6.2.8）：生产 delta **46/54 段全部 v2**，每段带 2 条水位记录；
+`delta_degraded=False`、`delta_segments` 计数正常 ⇒ v1→v2 过渡成功。
+
+**未实机验证的一条**：`need_full_scan` 修好后扫盘极少发生（`untrusted_sweep_total=0`），
+所以「扫盘推进的新水位随 delta 落盘」这条链路目前只有单测证据
+（`paired_watermark_follows_advanced_index_usn`），真实场景要等下一次 untrusted 事件。
