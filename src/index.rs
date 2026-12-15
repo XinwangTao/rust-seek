@@ -527,6 +527,163 @@ static STATS_REFRESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// T1.1k：因全局速率上限而跳过的轮数。
 static STATS_RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 
+// ---------- R2：刷新自身的 CPU 与「干了多少活」的计数器 ----------
+//
+// 动机（2026-12-15 实测）：判断「常驻开销有没有回归」时，只有核数可以用，而核数
+// 同时被两种东西污染：
+//   1. **启动成本**被累计平均摊薄（15.4 h 与 67.9 h 的摊薄程度差 4 倍）；
+//   2. **外部 churn**（其它进程吐出的文件事件）会诱发刷新/compaction/publish，
+//      同一进程内 18 分钟就观测到 0.011 → 0.729 核（66× 摆幅）。
+// 于是「累计平均」与「短窗口瞬时」都不可比。唯一可比的是**每单位工作的成本**：
+//   刷新 CPU / 刷新轮数、刷新 CPU / 枚举目录数。
+// 下面三个计数器就是为了把这两个比值变成 stats.json 里可直接读的数。
+
+/// R2：刷新自身累计消耗的 CPU 微秒（进程生命周期累计）。
+///
+/// 为什么不用 wall time：`last_refresh_us` 是墙钟，含 condvar/锁等待、`qos::pace`
+/// 的主动睡眠、磁盘 I/O 等待——这些量正好随「整机忙不忙」变化，是要排除的污染项。
+/// 把分子换成真 CPU，分母用既有的 `refresh_rounds`/`dirs_enumerated_total`，
+/// 得到的就是「每单位工作」的成本。
+///
+/// 口径（不这样读会低估）：
+/// - 只统计**调用刷新的那个线程**的 CPU（`GetThreadTimes`）。刷新里 spawn 出来的
+///   辅助线程（全盘 stat 巡的 stat worker）不计入 ⇒ 全巡轮是**下界**，
+///   脏目录轮（单线程枚举）是准的；
+/// - 不含 watcher 回调、查询线程、GUI/剪贴板线程的 CPU：那些由外部 churn 驱动，
+///   计入就会把刚排除掉的污染重新引进来；
+/// - 选 `GetThreadTimes` 而不是 `QueryThreadCycleTime`：后者返回 TSC 周期数，
+///   换算成时间还要 QPC 频率，而周期数随核心降频/睿频变化，跨时间窗口不可比；
+///   `GetThreadTimes` 直接给 100 ns 单位的绝对时间，与当前频率无关。
+static STATS_REFRESH_CPU_US: AtomicU64 = AtomicU64::new(0);
+/// R2：实际**枚举**过的目录数（进程累计）。分母之一：`refresh_cpu_us / dirs_enumerated_total`
+/// 才是「枚举一个目录要多少 CPU」，与「这 15 小时里机器吵不吵」无关。
+static STATS_DIRS_ENUMERATED: AtomicU64 = AtomicU64::new(0);
+/// R2：实际枚举/stat 到的条目数（进程累计，含「目录自身也是条目」那一份）。
+static STATS_ENTRIES_ENUMERATED: AtomicU64 = AtomicU64::new(0);
+
+/// R2：当前线程已消耗的 CPU 微秒（user+kernel）。
+///
+/// 非 Windows 返回 0：刷新热路径本身只在 Windows 上编译（`usn`/`fastwalk` 都是 Win32），
+/// 这样单测在别的平台也不会因为 FFI 缺失而挂。
+#[cfg(windows)]
+fn thread_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY：`GetCurrentThread()` 返回伪句柄（不需要 CloseHandle）；四个 FILETIME
+    // 都是本栈上的有效可写内存。调用失败（返回 0）时一律按 0 计，绝不 panic。
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return 0;
+    }
+    let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    // FILETIME 是 100 ns 单位 → µs
+    (to_u64(kernel).saturating_add(to_u64(user))) / 10
+}
+
+#[cfg(not(windows))]
+fn thread_cpu_us() -> u64 {
+    0
+}
+
+/// R2：刷新 CPU 计时的 RAII 守卫。
+///
+/// 为什么用 RAII 而不是在每个 return 前手写：`refresh_in_place_impl` 有十几条返回
+/// 路径（预算打断、盘根展开失败、空脏目录、发布失败……），漏一条就让
+/// `refresh_cpu_us` 系统性偏低，而且以后新增返回路径还会再漏。守卫在 `Drop` 里记账，
+/// 所有既有与将来的返回路径自动覆盖。
+struct RefreshCpuGuard {
+    start_us: u64,
+}
+
+impl RefreshCpuGuard {
+    fn new() -> Self {
+        Self {
+            start_us: thread_cpu_us(),
+        }
+    }
+}
+
+impl Drop for RefreshCpuGuard {
+    fn drop(&mut self) {
+        let used = thread_cpu_us().saturating_sub(self.start_us);
+        if used > 0 {
+            STATS_REFRESH_CPU_US.fetch_add(used, Ordering::Relaxed);
+        }
+    }
+}
+
+// ---------- R2b：为什么必须走「整份 compaction + 815 MB 重写」 ----------
+//
+// 动机（2026-12-15 实测，部署版 v6.2.3）：一次 base compaction + 815 MB 整份重写发生时，
+// `delta_bytes=2,131,783`（**2.1 MB ≪ 32 MB 上限**）、`delta_segments=41`（**≪ 8192 上限**）。
+// 也就是**两个体积阈值都被排除**，触发它的是身份失配或一次瞬时 IO 失败 —— 而那意味着
+// 「一次瞬时失败 ⇒ 直接 O(800 万条) compaction + 815 MB 重写，中间没有任何缓冲级」。
+// 当时 stats 里一个能回答「到底哪个出口」的字段都没有，只能靠读代码猜。
+//
+// 本段只做**归因**，不动任何阈值/行为：每个 `DeltaAppend::NeedCompaction` / `Fail` 出口
+// 在返回前记一次 reason（最近一次 + 按 reason 的累计次数）。累计版是重点：
+// 「最近一次」会被覆盖，而我们要知道的是**频率**（哪个出口每天都在触发）。
+//
+// reason 取值 ↔ 判据 ↔ 代码位置（`append_delta_to`，行号会漂，按判据定位）：
+//   0 DK_NONE      —— 本进程还没发生过
+//   1 DK_SEGMENTS  —— `st.seq >= delta_max_segments()`（默认 8192 段）⇒ 段数上限
+//   2 DK_BYTES     —— `st.len + buf.len() > delta_max_bytes()`（默认 32 MB）⇒ 字节上限
+//   3 DK_IDENTITY  —— base 身份读不到 / 末段 `(base_unix,tag)` 与当前 base 不符 /
+//                     seq 溢出 u32（段状态与 base 对不上，只能重建）
+//   4 DK_CORRUPT   —— `scan_delta_segments()` 返回 None（delta 文件损坏）
+//   5 DK_IOFAIL    —— 读 / 打开 / write+flush+sync delta 文件失败
+//   6 DK_NOBASE    —— `append_delta_segment` 拿不到 base 路径，或抢不到跨进程租约（Busy）
+const DK_NONE: u8 = 0;
+const DK_SEGMENTS: u8 = 1;
+const DK_BYTES: u8 = 2;
+const DK_IDENTITY: u8 = 3;
+const DK_CORRUPT: u8 = 4;
+const DK_IOFAIL: u8 = 5;
+const DK_NOBASE: u8 = 6;
+
+/// R2b：最近一次触发整份重写的 reason（`DK_*`；0 = 本进程还没发生）。
+static DK_LAST_REASON: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(DK_NONE);
+/// R2b：按 reason 的累计次数（进程生命周期）。六个分开计数而不是数组：
+/// `to_json` 是手写格式化，数组要额外拼装，而具名计数器更好读、更好断言。
+static DK_REASON_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_BYTES: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_IDENTITY: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_CORRUPT: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_IOFAIL: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_NOBASE: AtomicU64 = AtomicU64::new(0);
+
+/// R2b：记一次「本轮必须做整份 compaction」的原因。
+///
+/// 传未知值时只更新 `DK_LAST_REASON`，不累加到任何一个具名计数器（宁可少记，
+/// 也不要把它偷偷算进某个已有的 bucket —— 那会让归因失真）。
+fn note_dk(reason: u8) {
+    DK_LAST_REASON.store(reason, Ordering::Relaxed);
+    let counter = match reason {
+        DK_SEGMENTS => &DK_REASON_SEGMENTS,
+        DK_BYTES => &DK_REASON_BYTES,
+        DK_IDENTITY => &DK_REASON_IDENTITY,
+        DK_CORRUPT => &DK_REASON_CORRUPT,
+        DK_IOFAIL => &DK_REASON_IOFAIL,
+        DK_NOBASE => &DK_REASON_NOBASE,
+        _ => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 /// T1.1k：**刷新轮的全局速率上限**（次/秒，默认 4）。
 ///
 /// 为什么必须有：预算打断让「本轮没成功」不再推进去抖戳，事件线程于是可能
@@ -913,7 +1070,7 @@ fn hint_dirty_dirs(
         // 盘根键已在函数开头展开成具体直接子项；万一还有漏网的（展开失败时
         // 已被丢弃），绝不能当工作根递归枚举整盘 —— 只标记全盘巡兜底。
         if is_drive_root_key(&key) {
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
             continue;
         }
         if is_pruned(Path::new(&key)) {
@@ -2174,6 +2331,87 @@ pub struct IndexStats {
     /// T1.1y：不信任阶段因节流跳过恢复尝试的次数（与 `untrusted_recover_tries` 比值
     /// 反映节流是否按预期工作：正常应远大于后者）。
     pub untrusted_recover_throttled: u64,
+    /// T1.1z：`ReadDirectoryChangesW` 因**缓冲区溢出丢事件**（`ERROR_NOTIFY_ENUM_DIR`
+    /// = 1022）返回失败的累计次数。
+    ///
+    /// 为什么必须暴露：2026-12-14 `need_full_scan` 卡 true 67.9 小时，而这条路径
+    /// 当时**零计数、零日志**——`WATCH_ACTIVE` 只是布尔，回答不了「到底溢出过没有」。
+    /// 这个数 >0 就直接证明「有东西在持续打穿监听缓冲」，那时该调的是
+    /// `RUST_SEEK_WATCH_BUFFER_KB`，而不是去猜索引逻辑。
+    pub watch_overflow_total: u64,
+    /// T1.1z：其它会让监听线程**退出**的 watcher 错误（句柄失效等）累计次数。
+    /// 正常应与 `WATCH_ACTIVE=false` 成对出现（本字段涨而 `WATCH_ACTIVE` 仍 true
+    /// ⇒ 分支判断有 bug）。
+    pub watch_fail_total: u64,
+    /// T1.1z：`ok != 0 && returned == 0`（API 成功却报 0 字节事件）的累计次数。
+    /// 同步模式下**按 API 语义不该发生**：非零说明我们对语义的理解有偏差，
+    /// 本身就是信号（与「溢出」分开计，见静态量的注释）。
+    pub watch_zero_total: u64,
+    /// T1.1z：进程生命周期内 `NEED_FULL_SCAN` 被置 true 的**累计**次数。
+    ///
+    /// 与布尔 `need_full_scan` 配合才可判断局面：布尔 true + 本字段 0 且
+    /// `need_full_scan_cleared_total` 0 ⇒ 这个 true 是**启动初值**，本进程从未重新置位
+    /// 也从未清掉（2026-12-14 卡 67.9 小时就是这种：真因是 USN 水位不可信，不是溢出）；
+    /// 本字段持续涨 ⇒ 每轮都被重新置位，巡盘永远追不上。
+    pub need_full_scan_set_total: u64,
+    /// T1.1z：按来源拆分的置位次数（各桶之和 == `need_full_scan_set_total`）。
+    /// 把「watcher 溢出 / 监听起不来 / 监听中途死 / 成功却零事件 / USN / 其它」分开，
+    /// 是为了让「为什么卡 true 该修哪条」能事后回答，而不是靠猜。
+    pub need_full_scan_set_watch_overflow: u64,
+    pub need_full_scan_set_watch_fail: u64,
+    pub need_full_scan_set_watch_start_fail: u64,
+    pub need_full_scan_set_watch_zero: u64,
+    /// 恒 0 也是信息：产品代码里没有任何「USN 失败 ⇒ 置 NEED_FULL_SCAN」的路径，
+    /// USN 失败只让标志**保持** true。本字段一旦非零，说明有人新增了置位路径。
+    pub need_full_scan_set_usn_stale: u64,
+    pub need_full_scan_set_other: u64,
+    /// T1.1z：`NEED_FULL_SCAN` 被置回 false 的累计次数。
+    /// 与 `need_full_scan_set_total` 一起看：`set - cleared` 就是「当前这个 true
+    /// 背了多少次没兑现的置位」；cleared 恒 0 ⇒ 从未成功清过（该去查谁在阻止巡盘）。
+    pub need_full_scan_cleared_total: u64,
+    /// T1.1z：当前生效的监听缓冲区大小（KB，`RUST_SEEK_WATCH_BUFFER_KB`，默认 256）。
+    /// 溢出计数 >0 时，第一个要确认的就是「实际用了多大的缓冲」。
+    pub watch_buffer_kb: u64,
+    /// R2：实际枚举过的目录数（进程累计）。与 `refresh_cpu_us` 配对得到
+    /// 「枚举一个目录要多少 CPU」，这是唯一不受「启动成本摊薄」和「外部 churn 时强时弱」
+    /// 污染的常驻开销口径；也提示了 `refresh_rounds` 之外的真实工作量。
+    pub dirs_enumerated_total: u64,
+    /// R2：实际枚举/stat 到的条目数（进程累计）。除以它可以看出「每条目成本」，
+    /// 用来区分「索引变大了」和「代码变慢了」。
+    pub entries_enumerated_total: u64,
+    /// R2：刷新自身累计消耗的 CPU 微秒（口径见静态量 `STATS_REFRESH_CPU_US` 的注释：
+    /// 只算调用刷新的那个线程，不含 wall time、不含辅助线程）。
+    ///
+    /// 验收用法：`ms_per_round = (Δrefresh_cpu_us / 1000) / Δrefresh_rounds`，
+    /// 必须取 uptime ≥ 30 min 之后的窗口（启动相最多污染 1–2 轮）。
+    pub refresh_cpu_us: u64,
+    /// R2b：最近一次触发「整份 compaction + 815 MB 重写」的 reason（`DK_*`；0 = 未发生）。
+    /// 判据与对应代码位置见静态量 `DK_LAST_REASON` 上方的注释表。
+    pub delta_need_compaction_reason: u8,
+    /// R2b：因**段数上限**（默认 8192 段）触发整份 compaction 的累计次数。
+    pub dk_reason_segments: u64,
+    /// R2b：因**字节上限**（默认 32 MB）触发整份 compaction 的累计次数。
+    pub dk_reason_bytes: u64,
+    /// R2b：因**身份失配**（base 读不到 / 末段 `(base_unix,tag)` 不符 / seq 溢出）触发的累计次数。
+    /// 2026-12-15 那次 2.1 MB 就触发 815 MB 重写的事件落在这个桶或 `dk_reason_iofail`。
+    pub dk_reason_identity: u64,
+    /// R2b：因 **delta 文件损坏**（段头解析不出来）触发的累计次数。
+    pub dk_reason_corrupt: u64,
+    /// R2b：因 **delta 读/打开/写失败**触发的累计次数。
+    pub dk_reason_iofail: u64,
+    /// R2b：因**拿不到 base 路径或跨进程租约**（Busy）而回退整份发布的累计次数。
+    /// 这条是纯粹的背压，与文件损坏无关，所以单独一个桶。
+    pub dk_reason_nobase: u64,
+    /// ③ 闭环验证：本进程**真正越过全部闸、把后台巡盘线程拉起来**的累计次数。
+    ///
+    /// 与 `sweeps_deferred` 配对才能回答「闭环有没有闭上」：
+    /// - `sweeps_deferred` 一直在涨、本字段不涨 ⇒ 巡盘一直被闸挡住（宽限期/积压/间隔）；
+    /// - 本字段每 ~30 min +1、而 `need_full_scan` 仍不转 false ⇒ 巡了却清不掉标志，
+    ///   说明「每 30 分钟一次全盘巡」会长期成立，那时才该加独立的长退避（约 6 h）；
+    /// - 本字段长时间不涨、`need_full_scan` 为 false ⇒ 闭环成立（USN 水位已重新种下）。
+    ///
+    /// 只在**线程真的被 spawn** 时自增：被退避闸/宽限期/积压退避挡掉的那些轮不算。
+    pub untrusted_sweep_total: u64,
 }
 
 impl IndexStats {
@@ -2199,7 +2437,31 @@ impl IndexStats {
                 "\"need_full_scan\":{},\"dirty_dropped_total\":{},\"dirty_overflowed_total\":{},",
                 "\"usn_poll_wakes\":{},\"usn_backoff_ms\":{},",
                 "\"build_paced\":{},\"build_threads\":{},\"build_pace_factor\":{},",
-                "\"usn_poll_outcome\":{},\"untrusted_recover_tries\":{},\"untrusted_recover_throttled\":{}}}"
+                "\"usn_poll_outcome\":{},\"untrusted_recover_tries\":{},\"untrusted_recover_throttled\":{},",
+                // T1.1z：watcher 可观测性。**只在末尾追加、不动既有字段**（见上方
+                // 结构体注释与 `IndexStats::to_json` 的约定）：mcp.rs 会把这个字符串
+                // 直接 `serde_json::from_str`，既有字段的顺序/含义一变，
+                // GUI 与 MCP 面板就会对不上。README 不在本任务的写范围内，故这条约定
+                // 只在此处与结构体字段注释里说明。
+                "\"watch_overflow_total\":{},\"watch_fail_total\":{},\"watch_zero_total\":{},",
+                "\"need_full_scan_set_total\":{},\"need_full_scan_cleared_total\":{},",
+                "\"need_full_scan_set_watch_overflow\":{},\"need_full_scan_set_watch_fail\":{},",
+                "\"need_full_scan_set_watch_start_fail\":{},\"need_full_scan_set_watch_zero\":{},",
+                "\"need_full_scan_set_usn_stale\":{},\"need_full_scan_set_other\":{},",
+                "\"watch_buffer_kb\":{},",
+                // R2：枚举/刷新工作量。与上面同一条约定——**只在末尾追加**，
+                // 既有字段的顺序与含义一律不动（mcp.rs 会直接反序列化这个字符串）。
+                "\"dirs_enumerated_total\":{},\"entries_enumerated_total\":{},",
+                "\"refresh_cpu_us\":{},",
+                // R2b：整份重写的归因。同一约定——只追加，既有字段顺序/含义不动。
+                "\"delta_need_compaction_reason\":{},",
+                "\"dk_reason_segments\":{},\"dk_reason_bytes\":{},\"dk_reason_identity\":{},",
+                "\"dk_reason_corrupt\":{},\"dk_reason_iofail\":{},\"dk_reason_nobase\":{},",
+                // ③ 闭环验证：真正拉起巡盘线程的累计次数（越过全部闸才算）。
+                // 与 `sweeps_deferred` 配对读：deferred 涨而本字段不涨 = 一直被闸挡住；
+                // 本字段每 ~30 min +1 而 `need_full_scan` 仍不转 false = 巡了却清不掉标志，
+                // 那时才该评估「独立更长退避」，而不是先加节流。
+                "\"untrusted_sweep_total\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2259,13 +2521,36 @@ impl IndexStats {
             self.usn_poll_outcome,
             self.untrusted_recover_tries,
             self.untrusted_recover_throttled,
+            self.watch_overflow_total,
+            self.watch_fail_total,
+            self.watch_zero_total,
+            self.need_full_scan_set_total,
+            self.need_full_scan_cleared_total,
+            self.need_full_scan_set_watch_overflow,
+            self.need_full_scan_set_watch_fail,
+            self.need_full_scan_set_watch_start_fail,
+            self.need_full_scan_set_watch_zero,
+            self.need_full_scan_set_usn_stale,
+            self.need_full_scan_set_other,
+            self.watch_buffer_kb,
+            self.dirs_enumerated_total,
+            self.entries_enumerated_total,
+            self.refresh_cpu_us,
+            self.delta_need_compaction_reason,
+            self.dk_reason_segments,
+            self.dk_reason_bytes,
+            self.dk_reason_identity,
+            self.dk_reason_corrupt,
+            self.dk_reason_iofail,
+            self.dk_reason_nobase,
+            self.untrusted_sweep_total,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}\nwatch_overflow_total: {}\nwatch_fail_total: {}\nwatch_zero_total: {}\nneed_full_scan_set_total: {}\nneed_full_scan_cleared_total: {}\nneed_full_scan_set_watch_overflow: {}\nneed_full_scan_set_watch_fail: {}\nneed_full_scan_set_watch_start_fail: {}\nneed_full_scan_set_watch_zero: {}\nneed_full_scan_set_usn_stale: {}\nneed_full_scan_set_other: {}\nwatch_buffer_kb: {}\ndirs_enumerated_total: {}\nentries_enumerated_total: {}\nrefresh_cpu_us: {}\ndelta_need_compaction_reason: {}\ndk_reason_segments: {}\ndk_reason_bytes: {}\ndk_reason_identity: {}\ndk_reason_corrupt: {}\ndk_reason_iofail: {}\ndk_reason_nobase: {}\nuntrusted_sweep_total: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2324,6 +2609,29 @@ impl IndexStats {
             self.usn_poll_outcome,
             self.untrusted_recover_tries,
             self.untrusted_recover_throttled,
+            self.watch_overflow_total,
+            self.watch_fail_total,
+            self.watch_zero_total,
+            self.need_full_scan_set_total,
+            self.need_full_scan_cleared_total,
+            self.need_full_scan_set_watch_overflow,
+            self.need_full_scan_set_watch_fail,
+            self.need_full_scan_set_watch_start_fail,
+            self.need_full_scan_set_watch_zero,
+            self.need_full_scan_set_usn_stale,
+            self.need_full_scan_set_other,
+            self.watch_buffer_kb,
+            self.dirs_enumerated_total,
+            self.entries_enumerated_total,
+            self.refresh_cpu_us,
+            self.delta_need_compaction_reason,
+            self.dk_reason_segments,
+            self.dk_reason_bytes,
+            self.dk_reason_identity,
+            self.dk_reason_corrupt,
+            self.dk_reason_iofail,
+            self.dk_reason_nobase,
+            self.untrusted_sweep_total,
         )
     }
 }
@@ -2418,6 +2726,37 @@ pub fn stats() -> IndexStats {
         usn_poll_outcome: USN_POLL_OUTCOME.load(Ordering::Relaxed),
         untrusted_recover_tries: UNTRUSTED_RECOVER_TRIES.load(Ordering::Relaxed),
         untrusted_recover_throttled: UNTRUSTED_RECOVER_THROTTLED.load(Ordering::Relaxed),
+        // T1.1z：watcher 与水位的可观测出口（2026-12-14 那次事故缺的就是这几个数）。
+        watch_overflow_total: WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed),
+        watch_fail_total: WATCH_FAIL_TOTAL.load(Ordering::Relaxed),
+        watch_zero_total: WATCH_RETURNED_ZERO_TOTAL.load(Ordering::Relaxed),
+        need_full_scan_set_total: NEED_FULL_SCAN_SET_TOTAL.load(Ordering::Relaxed),
+        need_full_scan_cleared_total: NEED_FULL_SCAN_CLEARED_TOTAL.load(Ordering::Relaxed),
+        need_full_scan_set_watch_overflow: NEED_FULL_SCAN_SET_BY[NeedScanSrc::WatchOverflow as usize]
+            .load(Ordering::Relaxed),
+        need_full_scan_set_watch_fail: NEED_FULL_SCAN_SET_BY[NeedScanSrc::WatchFail as usize]
+            .load(Ordering::Relaxed),
+        need_full_scan_set_watch_start_fail: NEED_FULL_SCAN_SET_BY
+            [NeedScanSrc::WatchStartFail as usize]
+            .load(Ordering::Relaxed),
+        need_full_scan_set_watch_zero: NEED_FULL_SCAN_SET_BY[NeedScanSrc::WatchZero as usize]
+            .load(Ordering::Relaxed),
+        need_full_scan_set_usn_stale: NEED_FULL_SCAN_SET_BY[NeedScanSrc::UsnStale as usize]
+            .load(Ordering::Relaxed),
+        need_full_scan_set_other: NEED_FULL_SCAN_SET_BY[NeedScanSrc::Other as usize]
+            .load(Ordering::Relaxed),
+        watch_buffer_kb: watch_buffer_kb() as u64,
+        dirs_enumerated_total: STATS_DIRS_ENUMERATED.load(Ordering::Relaxed),
+        entries_enumerated_total: STATS_ENTRIES_ENUMERATED.load(Ordering::Relaxed),
+        refresh_cpu_us: STATS_REFRESH_CPU_US.load(Ordering::Relaxed),
+        delta_need_compaction_reason: DK_LAST_REASON.load(Ordering::Relaxed),
+        dk_reason_segments: DK_REASON_SEGMENTS.load(Ordering::Relaxed),
+        dk_reason_bytes: DK_REASON_BYTES.load(Ordering::Relaxed),
+        dk_reason_identity: DK_REASON_IDENTITY.load(Ordering::Relaxed),
+        dk_reason_corrupt: DK_REASON_CORRUPT.load(Ordering::Relaxed),
+        dk_reason_iofail: DK_REASON_IOFAIL.load(Ordering::Relaxed),
+        dk_reason_nobase: DK_REASON_NOBASE.load(Ordering::Relaxed),
+        untrusted_sweep_total: STATS_UNTRUSTED_SWEEPS.load(Ordering::Relaxed),
     }
 }
 
@@ -2486,7 +2825,7 @@ fn adopt_cache(cache_unix: u64) {
         // T1.1h：journal 回放只能给出「哪个目录变过」，没有具体名字 ⇒ 一律整目录重枚举
         // （不能让它和监听给的名字混在同一个目录上，否则会漏掉回放那部分变更）。
         requeue_dirs_full(dirs);
-        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        clear_need_full_scan(Ordering::Relaxed);
     }
 }
 
@@ -3437,8 +3776,12 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
             }
         }
     }
-    // T1.1j：本轮没刷成且原因是「需要一次全盘巡」⇒ 甩给后台线程（前台已拒绝同步巡）。
-    let need_sweep = !ok && needs_full_scan();
+    // T1.1j/③：**只要 `needs_full_scan()` 为真就尝试**甩给后台线程，不再要求本轮刷新失败。
+    // 旧判据 `!ok && needs_full_scan()` 让「脏目录消费成功（ok=true）」永远不去巡盘，
+    // 而生产 `pending_dirty` 恒 2–5 ⇒ 后台巡永不触发 ⇒ USN 水位永不刷新（闭环）。
+    // 代价可忽略：spawn_refresh_async 开头的 1800 s 退避闸 + 启动宽限 + 积压退避
+    // 会把绝大多数轮次挡在一次原子读 + 比较就返回（真巡最多每 30 min 一次）。
+    let need_sweep = needs_full_scan();
     // 先放掉刷新权，否则 spawn_refresh_async 抢不到 RefreshSlot 会直接返回
     drop(_slot);
     if need_sweep {
@@ -3446,6 +3789,13 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
     }
     ok
 }
+
+/// 后台巡**真正拉起线程**的累计次数（`untrusted_sweep_total` 的来源）。
+///
+/// 语义刻意是「越过全部闸、线程真的 spawn 了」，而不是「有人调了 spawn_refresh_async」：
+/// 前者才能回答「闭环有没有闭上」——被间隔闸/宽限期/积压退避挡掉的轮次说明不了问题，
+/// 只有真跑起来的巡盘才可能清掉 `NEED_FULL_SCAN`、才可能推进 USN 水位。
+static STATS_UNTRUSTED_SWEEPS: AtomicU64 = AtomicU64::new(0);
 
 /// 后台刷新：不阻塞查询。
 ///
@@ -3497,6 +3847,11 @@ pub fn spawn_refresh_async() -> bool {
     let Some(slot) = RefreshSlot::acquire() else { return false };
     // 先占下「这一轮巡盘」的时间戳，让同进程后续调用也立刻被退避挡住
     LAST_FULL_SWEEP_UNIX.store(now_unix(), Ordering::Relaxed);
+    // 到这里为止所有闸都过了：这一轮真的会 spawn 巡盘线程（下面这一行）。
+    // 计数放在 spawn 之前而不是线程体里，是因为线程体开头会 `drop(slot)` 并可能被
+    // 跨进程租约挡掉（Busy）——那种情况仍然是「我们真的尝试过一整轮巡盘」，要被计入，
+    // 否则「贴着重启/别的进程在巡」会看起来像「闭环成立了」。
+    STATS_UNTRUSTED_SWEEPS.fetch_add(1, Ordering::Relaxed);
     std::thread::spawn(move || {
         // 后台刷新：stat 巡、枚举、合并全程降到后台 I/O 档
         crate::qos::set_background();
@@ -3563,10 +3918,20 @@ pub fn spawn_refresh_async() -> bool {
             index.built_unix = now_unix();
             index.incomplete_dirs =
             stat_failed || CHURN_COOLING.load(Ordering::Relaxed) > 0;
-            NEED_FULL_SCAN.store(false, Ordering::Relaxed);
-            // 这条路径不写缓存：水位不能单独推进（它会和旧缓存对不上），
-            // 保持旧水位，下次从旧位置重放这批变更即可（幂等）。
-            let _ = &sweep;
+            clear_need_full_scan(Ordering::Relaxed);
+            // ③ 闭环：**巡盘完成就该推进 USN 水位**（与同步巡路径 `index.usn = sweep` 同语义）。
+            // 为什么安全：`sweep` 是巡盘**开始前**从 `snapshot_before_sweep()` 取的
+            // `next_usn`；此后发生的任何变更都会落在 `usn > sweep` 的位置，下次增量照旧读得到。
+            // 为什么必须有 `!stat_failed`：有目录 stat 失败时这轮覆盖并不完整
+            // （`incomplete_dirs` 就是这么算的），此时推进水位等于谎报一致 ⇒ 永久假阴性。
+            //
+            // 落盘语义：这里只推进**内存**水位；`append_delta_to()` 的段头不带水位，
+            // 所以真正的落盘仍随下一次 base 整份重写（`publish_to` 写 usn 记录）。
+            // 进程若在此之前退出，重启会从更早的水位重放这批变更——幂等，
+            // 最坏退化成一次全盘巡，绝不会漏变更。
+            if !stat_failed {
+                index.usn = sweep.clone();
+            }
             // T1.1b：全盘巡本身已经是重活，记一次「刚刷新过」避免事件线程紧接着再刷
             mark_auto_refresh();
             return;
@@ -3574,10 +3939,14 @@ pub fn spawn_refresh_async() -> bool {
         let hint: Vec<String> = dirty.into_iter().map(|(k, _)| k).collect();
         let mut changed = false;
         if refresh_in_place(index, Some(RefreshHint::dirs_only(hint)), true) {
-            NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+            clear_need_full_scan(Ordering::Relaxed);
+            // 与上面 `dirty.is_empty()` 分支同一条修复：巡盘成功 ⇒ 推进内存水位。
+            // 守卫仍是 `!stat_failed`（见上方注释），`sweep` 在这里是最后一次使用，直接 move。
+            if !stat_failed {
+                index.usn = sweep;
+            }
             bump_content_gen();
             changed = true;
-            let _ = &sweep;
         }
         // 扫盘期间（约 10s）又攒下的变更，接着补上，最多 3 轮
         for _ in 0..3 {
@@ -3656,7 +4025,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // 就是 `Idle`，事件刷新线程据此按「空闲」退避；不要沿用上一轮的结论。
     USN_POLL_OUTCOME.store(USN_POLL_IDLE, Ordering::Relaxed);
     if integration::local_drives().len() as u64 != WATCHED_DRIVES.load(Ordering::Relaxed) {
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
     }
     // NEED_FULL_SCAN=false 表示「我们相信自己对变更的了解是完整的」——
     // 要么监听在跑，要么刚回放过变更日志。这时只应用脏目录，代价可忽略。
@@ -3723,7 +4092,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
             eprintln!("[debug] refresh_in_place {:?} ok={}", __t2.elapsed(), __ok);
         }
         if __ok {
-            NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+            clear_need_full_scan(Ordering::Relaxed);
             index.built_unix = now_unix();
             // 水位只在缓存真的写成功之后才推进，而且和缓存放在同一个文件里：
             // 内容与水位一起落盘，并发下也不会出现「旧内容 + 新水位」。
@@ -3769,7 +4138,7 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     // 全盘巡一律按后台档跑：Very Low I/O + 限速，绝不用前台优先级打盘
     let ok = refresh_in_place(index, None, true);
     if ok {
-        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        clear_need_full_scan(Ordering::Relaxed);
         // 新鲜度记「巡完的时刻」而不是「开始巡的时刻」：本机巡一次约 17s，
         // 记开始时间会让刚落盘的文件在别人眼里已经旧了 17 秒，起不到作用。
         index.built_unix = now_unix();
@@ -3826,14 +4195,14 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
                 for d in roots.iter().chain(rest.iter()) {
                     note_dirty(d);
                 }
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
                 return (false, false);
             };
             if !apply_drive_root_diff(index, &diff, background) {
                 for d in roots.iter().chain(rest.iter()) {
                     note_dirty(d);
                 }
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
                 return (false, false);
             }
             changed |= diff.is_changed();
@@ -3850,7 +4219,7 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
                 for d in rest {
                     note_dirty(&d);
                 }
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
                 return (false, false);
             }
             changed = true;
@@ -3873,7 +4242,7 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
         for d in dirty {
             note_dirty(&d);
         }
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
     }
     (ok, ok && had_changes)
 }
@@ -4130,7 +4499,7 @@ fn is_valid_event_name(name: &str) -> bool {
 /// （`SWEEP_DEFER_MAX_SECS`），不会永久推迟。
 fn dirty_queue_overflow() -> bool {
     DIRTY_OVERFLOWED.fetch_add(1, Ordering::Relaxed);
-    NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+    mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
     false
 }
 
@@ -4240,8 +4609,163 @@ static JOURNAL_READY: AtomicBool = AtomicBool::new(false);
 /// 至少有一个盘的监听在跑
 static WATCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WATCH_STARTED: AtomicBool = AtomicBool::new(false);
+
+// ---------- T1.1z：watcher / 性任状态的「为什么不可信」计数 ----------
+//
+// 背景（2026-12-14）：现场 `need_full_scan` 连续 67.9 小时为 true，排查花了两轮、
+// 发了三个版本才收敛——代价最大的一环不是逻辑，而是**这条路径一个数字都没有**：
+// `ReadDirectoryChangesW` 溢出（1022）时只 `NEED_FULL_SCAN.store(true)` 就 `continue`，
+// 外界永远不知道「溢出发生过没有」「发生过几次」「缓冲区有多大」。
+// `WATCH_ACTIVE` 只是布尔（活/死），回答不了这些。
+//
+// 后续取证（同一任务内，另一个 agent）把根因又推进了一步：卡 true 的主因并不是
+// watcher 溢出，而是「缓存里的 USN 水位早于卷的 FirstUsn ⇒ read_from 得 1181 ⇒
+// 永远无法恢复信任」。所以光有「溢出计数」还不够，必须能回答
+// **「这个 true 是谁置的」**——于是下面除了总数，还按来源分了桶。
+//
+// 为什么不靠日志：GUI 是 `--hidden` 子进程，stderr 被重定向成空，日志根本拿不到
+// （实测）。`--stats --json` 是唯一可远程采集的观测出口，追加字段成本最低。
+
+/// `ReadDirectoryChangesW` 因**缓冲区溢出丢事件**（`ERROR_NOTIFY_ENUM_DIR` = 1022）
+/// 返回失败的累计次数（macOS 侧对应的 `UserDropped/KernelDropped/MustScanSubDirs`
+/// 不算在这里：那边没有这个 API，其置位来源见 `NeedScanSrc::WatchOverflow` 的说明）。
+///
+/// 为什么重要：1022 只表示「这段事件丢了，句柄还活着」，监听会继续 arm，
+/// 于是**没有任何后续现象**——索引自认不完整（`NEED_FULL_SCAN=true`），
+/// 但清标志只能靠 USN 增量或全盘巡（后者被退避 / 跨进程租约按设计挡住）。
+/// 这个计数就是那个缺失的证据。
+///
+/// 关于「溢出到底常不常见」：本任务最初据「生产实测 churn 975 事件/秒」
+/// 推算 256 KB 只够 ~2.7 s，结论是「溢出是常态」。**那个推算已被推翻**：
+/// 专门的实测（121 s、256 KB、递归监听 C:）得到事件 3438（28/s）、溢出 0、
+/// 峰值填充 710 / 262144 = **0.3%**，而 975/s 是那次自己制造 churn 时的瞬时值，
+/// 不代表常态。因此默认缓冲**保持 256 KB 不变**（见 `WATCH_BUFFER_DEFAULT_KB`），
+/// 「要不要调大」交给这个计数事后判定，而不是靠估算拍一个更大的默认值。
+static WATCH_OVERFLOW_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// 让监听线程**退出**的 watcher 错误（句柄失效、卷被卸载等）累计次数。
+///
+/// 这一路同时会把 `WATCH_ACTIVE` 置 false 并 break。注意 **不能**简单地说
+/// 「它涨 ⇒ `WATCH_ACTIVE=false`」：`WATCH_ACTIVE` 是**所有卷共用**的一个布尔，
+/// 三卷里死一路、另两路仍在跑时它仍是 true。所以判断「监听是不是全死」要看
+/// `watch_fail_total` 与 `WATCH_ACTIVE` 两个数一起；只有 fail 涨、`WATCH_ACTIVE`
+/// 也 false，才是真的没有监听在跑。
+static WATCH_FAIL_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// `ok != 0 && returned == 0`（API 成功、却报告 0 字节事件）的累计次数。
+///
+/// 为什么要单独计数：`ReadDirectoryChangesW` 用**同步**方式调用（不传 OVERLAPPED）
+/// 时，返回 TRUE 意味着「至少有一条完整记录被写进缓冲区」——
+/// 成功且 0 字节在同步模式下**按 API 语义不该发生**。所以这个数在真实环境里
+/// 非零，就不是「又多了一种异常」，而是我们对 API 语义的理解有偏差
+/// （例如某类事件只置内部状态、或返回 TRUE 但 `lpBytesReturned` 未写）。
+/// 那时 debug 日志靠不住，必须有计数才敢下判断；把两种「丢事件」分开计，
+/// 也是为了让「溢出（缓冲太小）」和「语义误解（我们错了）」不混成一个数字。
+static WATCH_RETURNED_ZERO_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// 启动后 / 监听溢出 / 盘数量变化：必须做一次全量扫描才敢说索引是全的
 static NEED_FULL_SCAN: AtomicBool = AtomicBool::new(true);
+
+/// 「是谁把 `NEED_FULL_SCAN` 置 true」的来源分类。
+///
+/// 为什么需要分来源：2026-12-14 的结论反复改，就是因为只有一个布尔——
+/// 「watcher 溢出」「盘符变化」「某目录展开失败」「缓存损坏」四种完全不同的事
+/// 在 stats 里长得一模一样。分桶以后，「卡 true 该修哪条」可以事后回答。
+///
+/// 设计取舍：不为了这个功能去改 19 个调用点的控制流——只让每处多传一个枚举值，
+/// 内存序与置位时机**完全不变**（`mark_need_full_scan_src` 里顺序是
+/// 先计数、后 store）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NeedScanSrc {
+    /// Windows：1022 缓冲区溢出丢事件（macOS：FSEvents 的 dropped/must-scan 标志）。
+    WatchOverflow,
+    /// 监听线程中途因真错误退出（句柄失效等）。
+    WatchFail,
+    /// 监听根本起不来（`CreateFileW` 失败 / FSEvents stream 建不起来）。
+    WatchStartFail,
+    /// `ok != 0 && returned == 0`：成功却零事件（API 语义存疑，见上）。
+    WatchZero,
+    /// USN 增量不可用 / 水位不可信（如 1181 `ERROR_JOURNAL_ENTRY_DELETED`）。
+    ///
+    /// 说明：当前产品代码**没有**任何一处「USN 失败 ⇒ 置 NEED_FULL_SCAN」——
+    /// USN 失败只让标志**保持** true（不置位），所以本桶恒为 0。
+    /// 保留它是为了「USN 真的置了一次」这种情况一旦出现能被看见，
+    /// 而不必下次再动结构体；恒 0 本身也是信息：置位不是 USN 干的。
+    UsnStale,
+    /// 其余：盘符数量变化、目录展开失败、刷新失败、journal 重置、
+    /// 脏队列溢流、缓存损坏、角色切换丢覆盖层……
+    Other,
+}
+
+impl NeedScanSrc {
+    /// 稳定的短名（stats 字段后缀 / 调试输出共用；改名会动 JSON 契约）。
+    ///
+    /// 生产代码里没有调用点——它存在的意义是让**测试**能用同一个字符串同时钉住
+    /// `stats` 字段名与枚举（只改一边就会红）。所以非 test 构建下允许它 dead，
+    /// 而不是为了消警告去硬造一个生产调用点。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn stat_suffix(self) -> &'static str {
+        match self {
+            NeedScanSrc::WatchOverflow => "watch_overflow",
+            NeedScanSrc::WatchFail => "watch_fail",
+            NeedScanSrc::WatchStartFail => "watch_start_fail",
+            NeedScanSrc::WatchZero => "watch_zero",
+            NeedScanSrc::UsnStale => "usn_stale",
+            NeedScanSrc::Other => "other",
+        }
+    }
+}
+
+/// `NEED_FULL_SCAN` 在进程生命周期内被置 true 的**累计**次数。
+///
+/// 为什么需要它：单看布尔无法区分两种完全不同的局面——
+///   * 「启动时就是 true，之后没人动过、也没清过」⇒ 一次巡盘本该收敛，
+///     但更可能是**清不掉**（2026-12-14 卡 67.9 小时就是这种：置位次数 0、
+///     清除次数 0，USN 水位不可信导致永远恢复不了信任）；
+///   * 「每 2 秒被 watcher 溢出重新置一次」⇒ 有东西在持续打穿监听缓冲，
+///     巡盘永远追不上。
+/// 布尔 + 本字段 + `need_full_scan_cleared_total` 三者才能把这两者分开。
+///
+/// 口径：只统计**显式置位调用**。启动时的初始值 `true` 不计入——
+/// 所以「`need_full_scan=true` 且本字段为 0」精确地读作
+/// 「这个 true 是启动初值，本进程从未重新置位」。
+static NEED_FULL_SCAN_SET_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// 按来源拆分的置位次数。**各桶之和 == `NEED_FULL_SCAN_SET_TOTAL`**（单测钉住），
+/// 所以「谁置的」不需要再猜。见 [`NeedScanSrc`]。
+static NEED_FULL_SCAN_SET_BY: [AtomicU64; 6] = [
+    AtomicU64::new(0), // WatchOverflow
+    AtomicU64::new(0), // WatchFail
+    AtomicU64::new(0), // WatchStartFail
+    AtomicU64::new(0), // WatchZero
+    AtomicU64::new(0), // UsnStale
+    AtomicU64::new(0), // Other
+];
+/// `NEED_FULL_SCAN` 被置回 false 的累计次数。
+///
+/// 为什么需要：置位数回答不了「为什么它还 true」——可能是「刚置的」，
+/// 也可能是「置了以后再也没清过」。`set_total - cleared_total` 才是
+/// 「当前这个 true 已经背了多少次未兑现的置位」，而 cleared_total 恒 0
+/// 就直接说明「从没成功清过」，不需要再去猜巡盘有没有跑。
+static NEED_FULL_SCAN_CLEARED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 把「需要一次全量扫描」这件事记下来：**先计数、再置标志**，并记录来源。
+///
+/// 生产代码里所有 `NEED_FULL_SCAN.store(true, ..)` 都必须走这里（当前 19 处），
+/// 否则 `stats()` 里的计数会偏小，又退回「只能猜」。
+/// `ord` 保留各调用点**原有的**内存序（只有后台哈希校验失败那处是 `SeqCst`，
+/// 其余都是 `Relaxed`），语义与直接 `store(true)` 完全等价；
+/// 计数本身用 `Relaxed` 就够——它只做观测，不参与任何判定。
+fn mark_need_full_scan_src(ord: Ordering, src: NeedScanSrc) {
+    NEED_FULL_SCAN_SET_TOTAL.fetch_add(1, Ordering::Relaxed);
+    NEED_FULL_SCAN_SET_BY[src as usize].fetch_add(1, Ordering::Relaxed);
+    NEED_FULL_SCAN.store(true, ord);
+}
+
+/// 清掉「需要一次全量扫描」：计数 + 置 false（语义与直接 `store(false)` 等价）。
+///
+/// 与置位对称：只有计数才能让「清了又马上被置」和「一次都没清过」区分开。
+fn clear_need_full_scan(ord: Ordering) {
+    NEED_FULL_SCAN_CLEARED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    NEED_FULL_SCAN.store(false, ord);
+}
 /// 本进程已经成功用 USN 增量把「上次快照 → 现在」的变更全部应用过。
 /// 与「监听在跑」等价：可以拿它当零命中的判断依据。
 static USN_TRUSTED: AtomicBool = AtomicBool::new(false);
@@ -4863,7 +5387,7 @@ fn compact_journal_locked(
             let b = state.baseline(path);
             b.base_len = head.len() as u64;
             journal_mark_seen(state, path);
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
             if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
                 eprintln!(
                     "[debug] journal 去重集合超上限（{len}B）⇒ 截成头部，要求一次全盘巡"
@@ -5670,6 +6194,97 @@ fn take_dirty_with_names() -> (Vec<String>, HashMap<String, HashSet<String>>) {
     dirty_with(dirty_take_named)
 }
 
+// ---------- T1.1z：监听缓冲区大小可配 ----------
+//
+// 旧实现把 `256 * 1024` 写死在 `watch_volume` 里。问题不是「不够大」，而是
+// **不可调、也不可观测**：真溢出以后只能靠猜缓冲区是不是太小。
+//
+// 默认值**保持 256 KB 不变**，只把能力做成可配置。原任务初稿曾建议把默认调到 1 MB，
+// 理由是「生产实测 churn 975 事件/秒 ⇒ 256 KB 只够 ~2.7 s」。**那个推理已撤回**：
+//   * 专门的实测（121 s、256 KB、递归监听 C:）：事件 3438（28/s）、溢出 0、
+//     峰值填充 710 / 262144 = **0.3%** —— 7 分钟只用了不到千分之三的缓冲；
+//   * 那个 975/s 是在排查 agent 自己制造 churn 的窗口里测到的瞬时值，不代表常态。
+// 目前**没有证据**表明 256 KB 不够，所以不擅自抬高默认值；等
+// `watch_overflow_total` 在真实机器上非零了，再按证据调（那时改环境变量即可，无需换版本）。
+//
+// 代价与收益（相对 256 KB 的「可调」本身）：
+//   * 成本：缓冲每卷一块常驻内存。256 KB → 1 MB 只多 0.75 MB/卷，
+//     相对索引本身（几百 MB 的映射）可忽略；它是内核队列的落点，调大不增加
+//     syscall 次数、也不增加解析成本，只是「扛突发的时间窗更长」。
+//   * 收益：按每条记录 ≈100 B 估算，256 KB ≈ 2.6k 条、1 MB ≈ 10.5k 条。
+//     若某台机器确实在突发下溢出，调大能把覆盖时间从 ~2.7 s 提到 ~10.7 s。
+//     溢出不丢正确性（`NEED_FULL_SCAN` + 巡盘兜底），但会让索引长时间不可信、
+//     零命中变慢，所以「有证据时能调大」是有价值的。
+//   * 上限 16 MB 是防御：再大也不会更快（解析仍是单线程），只会多吃内存。
+//
+// **不改变**监听语义：仍递归整卷（`bWatchSubtree=1`）、仍只监听
+// `FILE_NOTIFY_CHANGE_FILE_NAME | DIR_NAME`。
+/// 监听缓冲区默认大小（KB）——**保持历史值 256 KB**，依据见上（常态峰值填充仅 0.3%）。
+const WATCH_BUFFER_DEFAULT_KB: usize = 256;
+/// 允许的最小值（KB）：低于 16 KB 会退化成「每条事件都可能溢出」。
+const WATCH_BUFFER_MIN_KB: usize = 16;
+/// 允许的最大值（KB，16 MB）：再大只吃内存，不提升吞吐。
+const WATCH_BUFFER_MAX_KB: usize = 16 * 1024;
+
+/// 解析 `RUST_SEEK_WATCH_BUFFER_KB`（纯函数，便于单测）：
+/// 未设置 / 非数字 / 越界（<16 或 >16384）一律回退默认 256，**不 panic**。
+///
+/// 为什么用「回退默认」而不是「夹到边界」：一个写错的环境变量应该表现成
+/// 「和没设一样」，而不是悄悄变成 16 KB（那样反而制造溢出）。这和本仓
+/// 其它环境变量（`RUST_SEEK_FAST_REFRESH_SECS` 等）的处理口径一致。
+fn watch_buffer_kb_from(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|kb| (WATCH_BUFFER_MIN_KB..=WATCH_BUFFER_MAX_KB).contains(kb))
+        .unwrap_or(WATCH_BUFFER_DEFAULT_KB)
+}
+
+/// 当前生效的监听缓冲区大小（KB）：`RUST_SEEK_WATCH_BUFFER_KB`（默认 256）。
+/// 每次都读环境变量（一次性开销可忽略），这样单测可以直接改 env 验证回退口径。
+fn watch_buffer_kb() -> usize {
+    watch_buffer_kb_from(std::env::var("RUST_SEEK_WATCH_BUFFER_KB").ok().as_deref())
+}
+
+/// 处理一次 `ReadDirectoryChangesW` 的返回结果：计数、置标志、决定继续还是退出。
+///
+/// 抽成独立函数**只为一个目的**：让这两条「平时几乎不可能在单测里制造出来」的分支
+/// （1022 溢出 / 句柄失效）可以被构造出来验证，而不必真的往盘上灌巨量文件事件
+/// （那会把 CPU 打满、污染并行的其它测量）。
+///
+/// 返回 `true` = 继续 arm；`false` = 监听已死，调用方必须 `break` 并 `CloseHandle`。
+///
+/// 语义与改造前**逐分支一致**：
+/// * `ok == 0 && err == 1022`：缓冲区溢出丢事件。句柄还活着 ⇒ 标脏 + 计数 + 继续；
+///   `WATCH_ACTIVE` **保持 true**（这一点必须成立：否则「溢出一次就永久不可信」）。
+/// * `ok == 0 && err != 1022`：真失败（句柄失效/权限变化）。标脏 + 计数 +
+///   `WATCH_ACTIVE=false` + 返回 false 退出——否则「监听已死」仍被当成可信，
+///   之后零命中会被当权威答案。
+/// * `ok != 0 && returned == 0`：API 成功但没有事件。标脏 + 单独计数 + 继续。
+/// * 其余（正常拿到事件）：什么都不做，返回 true。
+#[cfg(windows)]
+fn handle_watch_result(ok: i32, returned: u32, err: u32) -> bool {
+    if ok == 0 {
+        if err == 1022 {
+            // 1022 = ERROR_NOTIFY_ENUM_DIR：这段事件丢了，句柄还活着
+            WATCH_OVERFLOW_TOTAL.fetch_add(1, Ordering::Relaxed);
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchOverflow);
+            return true;
+        }
+        // 其它错误：监听线程到此为止，必须让外界看到「它死了」
+        WATCH_FAIL_TOTAL.fetch_add(1, Ordering::Relaxed);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchFail);
+        WATCH_ACTIVE.store(false, Ordering::Relaxed);
+        return false;
+    }
+    if returned == 0 {
+        // 同步模式下「成功 + 0 字节」按 API 语义不该发生（见 WATCH_RETURNED_ZERO_TOTAL
+        // 的注释）：仍然按「丢了事件」保守处理，但单独计数，绝不和溢出混在一起。
+        WATCH_RETURNED_ZERO_TOTAL.fetch_add(1, Ordering::Relaxed);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchZero);
+        return true;
+    }
+    true
+}
+
 #[cfg(windows)]
 fn watch_volume(root: &str) {
     use std::os::windows::ffi::OsStrExt;
@@ -5697,8 +6312,8 @@ fn watch_volume(root: &str) {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        // 监听起不来：只能靠全量扫描，标记必须扫
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        // 监听起不来：只能靠全量扫描，标记必须扫（走 mark_ 版本，让计数能看到这条路）
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchStartFail);
         return;
     }
     WATCH_ACTIVE.store(true, Ordering::Relaxed);
@@ -5706,7 +6321,10 @@ fn watch_volume(root: &str) {
     // 「进程启动前的空窗」由变更日志回放负责；置 true 会让日志白回放、每次启动都全扫。
     // 初始值本来就是 true，只有日志回放成功才清掉。
 
-    let mut buf = vec![0u8; 256 * 1024];
+    // T1.1z：缓冲大小可配（`RUST_SEEK_WATCH_BUFFER_KB`，默认 256 KB = 历史值）。
+    // 默认不抬高：实测常态峰值填充仅 0.3%（121 s / 3438 事件 / 710 of 262144 B），
+    // 没有证据表明 256 KB 不够；真溢出了由 `watch_overflow_total` 告诉我们再调。
+    let mut buf = vec![0u8; watch_buffer_kb() * 1024];
     loop {
         let mut returned: u32 = 0;
         let ok = unsafe {
@@ -5722,17 +6340,15 @@ fn watch_volume(root: &str) {
             )
         };
         if ok == 0 || returned == 0 {
-            // 句柄失效 / 缓冲区溢出丢事件：标脏，退回全量扫描保最终一致
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
-            if ok == 0 {
-                // ERROR_NOTIFY_ENUM_DIR(1022) 只是缓冲区溢出丢了事件，监听本身还活着，
-                // 继续 arm 即可；真正的句柄失效才退出，而且必须清掉 WATCH_ACTIVE——
-                // 否则「监听已死」仍被当成可信，之后零命中会被当权威答案。
-                let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-                if err != 1022 {
-                    WATCH_ACTIVE.store(false, Ordering::Relaxed);
-                    break;
-                }
+            // 句柄失效 / 缓冲区溢出丢事件：标脏 + 计数，再决定是继续 arm 还是退出。
+            // 只在 `ok == 0` 时读 GetLastError：成功路径读到的可能是上一轮的陈旧值。
+            let err = if ok == 0 {
+                unsafe { windows_sys::Win32::Foundation::GetLastError() }
+            } else {
+                0
+            };
+            if !handle_watch_result(ok, returned, err) {
+                break;
             }
             continue;
         }
@@ -5933,7 +6549,7 @@ mod mac_watch {
 
     /// 监听起不来：明确交回全量扫描，同时唤醒等待者，别让首次查询白等超时。
     fn fail() {
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchStartFail);
         WATCH_ACTIVE.store(false, Ordering::Relaxed);
         HISTORY_TRUSTED.store(false, Ordering::Relaxed);
         HISTORY_DONE.store(true, Ordering::Relaxed);
@@ -5964,7 +6580,7 @@ mod mac_watch {
             // 历史回放已经把停机期间的变化补进脏队列，此刻的索引就是可信快照
             SNAPSHOT_READY.store(true, Ordering::Relaxed);
             persist_id();
-            NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+            clear_need_full_scan(Ordering::Relaxed);
         }
     }
 
@@ -5992,7 +6608,7 @@ mod mac_watch {
                 | fs::kFSEventStreamEventFlagUnmount)
                 != 0
             {
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchOverflow);
                 if !HISTORY_DONE.load(Ordering::Relaxed) {
                     HISTORY_TRUSTED.store(false, Ordering::Relaxed);
                 }
@@ -7114,6 +7730,8 @@ fn plan_targeted_stat(
 /// T1.1a：包一层增量段捕获的「回滚点」——刷新失败时把这轮已经记下的
 /// SET/DEL 全部丢弃（绝不能把没应用成功的变更写给读者）。
 fn refresh_in_place(index: &mut Index, hint: Option<RefreshHint>, background: bool) -> bool {
+    // R2：本轮刷新**自身**的真 CPU（Drop 时记账，覆盖 impl 的全部返回路径）。
+    let _refresh_cpu = RefreshCpuGuard::new();
     let t_start = Instant::now();
     let mark = delta_mark();
     let ok = refresh_in_place_impl(index, hint, background);
@@ -7153,7 +7771,7 @@ fn refresh_in_place_impl(
     if !delta_mode && !index.overlay.is_empty() {
         index.overlay = DeltaOverlay::default();
         index.fresh_unix = index.built_unix;
-        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
         let _ = delta_take_local();
     }
     let t_start = Instant::now();
@@ -7201,7 +7819,7 @@ fn refresh_in_place_impl(
                 }
             }
             if expand_failed {
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
             }
             Some(keys)
         }
@@ -7345,7 +7963,7 @@ fn refresh_in_place_impl(
         // 盘根对账只发现「直接文件增删改」时没有脏目录要枚举，定点更新在这里做。
         for diff in &root_diffs {
             if !apply_direct_child_ops(index, diff) {
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
                 STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return false;
             }
@@ -7492,6 +8110,8 @@ fn refresh_in_place_impl(
         let mtime = dir_mtime_secs(key).unwrap_or(0);
         fresh_dirs.lock().unwrap().push((key.as_str().into(), mtime));
         enumerated.lock().unwrap().push(key.as_str().into());
+        // R2：worklist 里的根源目录同样算一次枚举。
+        STATS_DIRS_ENUMERATED.fetch_add(1, Ordering::Relaxed);
         // 目录自身也是可搜索条目（与 build 口径一致）。它的旧条目在「枚举子树」
         // 区间之外（子树前缀以 `/` 结尾，不含目录本身），下面会显式丢掉换新。
         if key.len() > 2 {
@@ -7573,10 +8193,14 @@ fn refresh_in_place_impl(
                             .lock()
                             .unwrap()
                             .push((key.as_str().into(), dir_item_size(), mtime));
+                        // R2：目录自身也是一条可搜索条目（与 build 口径一致），同样计数。
+                        STATS_ENTRIES_ENUMERATED.fetch_add(1, Ordering::Relaxed);
                     }
                     if is_dirty {
                         // 脏：枚举它，并且要往下走
                         enumerated.lock().unwrap().push(key.into_boxed_str());
+                        // R2：真正被枚举的脏目录 +1（工作量分母）。
+                        STATS_DIRS_ENUMERATED.fetch_add(1, Ordering::Relaxed);
                         return Step::Continue;
                     }
                     // 不脏：子树没变，整棵复用（记录已登记，挂在被枚举的父目录下）
@@ -7591,6 +8215,8 @@ fn refresh_in_place_impl(
                     info.size,
                     unix_secs(info.modified),
                 ));
+                // R2：枚举到的文件条目 +1。
+                STATS_ENTRIES_ENUMERATED.fetch_add(1, Ordering::Relaxed);
                 Step::Continue
             },
         );
@@ -7789,7 +8415,7 @@ fn refresh_in_place_impl(
             *index.items_mut() = old_items;
             *index.dirs_mut() = old_dirs;
             if !root_diffs.is_empty() {
-                NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
             }
             STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
             return false;
@@ -7864,7 +8490,7 @@ fn refresh_in_place_impl(
         *index.dirs_mut() = old_dirs;
         if !root_diffs.is_empty() {
             // 盘根对账结果这次没应用上：必须让退避的全盘巡兜底，不能静默丢。
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
         }
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         return false;
@@ -8043,7 +8669,7 @@ fn refresh_in_place_impl(
     // T1.3：盘根对账里的文件级增删改 / 被删子目录整棵丢弃（目录级已在上面枚举）。
     for diff in &root_diffs {
         if !apply_direct_child_ops(index, diff) {
-            NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
             STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
             return false;
         }
@@ -8179,6 +8805,9 @@ fn scan_dirty_dirs_capped(
                         crate::qos::pace(64);
                     }
                 }
+                // R2：全盘 stat 巡实际 stat 的目录数（这条路径的 CPU 分散在 worker 线程里，
+                // 所以这个计数是它唯一可用的工作量分母）。
+                STATS_DIRS_ENUMERATED.fetch_add(checked as u64, Ordering::Relaxed);
                 if !local.is_empty() {
                     out.lock().unwrap().extend(local);
                 }
@@ -9078,7 +9707,8 @@ fn schedule_background_verify(t: VerifyTarget) -> &'static str {
 fn mark_cache_corrupt(stamp: (u64, u64)) {
     CACHE_CORRUPT.store(true, Ordering::SeqCst);
     *POISONED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
-    NEED_FULL_SCAN.store(true, Ordering::SeqCst);
+    // 保留原有的 SeqCst（与 CACHE_CORRUPT 的发布顺序配对），计数照常走同一入口
+    mark_need_full_scan_src(Ordering::SeqCst, NeedScanSrc::Other);
     {
         let mut g = lock();
         *g = None;
@@ -11539,6 +12169,7 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
         return DeltaAppend::Ok;
     }
     let Some((base_unix, tag)) = read_base_identity(base) else {
+        note_dk(DK_IDENTITY);
         return DeltaAppend::NeedCompaction;
     };
     let dpath = delta_path_for(base);
@@ -11549,14 +12180,19 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
         *st = DeltaWriteState { inited: true, ..Default::default() };
     } else if !st.inited || st.base_unix != base_unix || st.tag != tag || st.len != file_len {
         // 进程刚启动 / 文件被别的写者动过：重新扫段头把状态对齐
-        let Ok(raw) = std::fs::read(&dpath) else { return DeltaAppend::Fail };
+        let Ok(raw) = std::fs::read(&dpath) else {
+            note_dk(DK_IOFAIL);
+            return DeltaAppend::Fail;
+        };
         let Some(segs) = scan_delta_segments(&raw) else {
             // 损坏文件：整份 publish 覆盖它，别让读者永远停在坏 delta 上
+            note_dk(DK_CORRUPT);
             return DeltaAppend::NeedCompaction;
         };
         match segs.last() {
             Some(last) if last.base_unix == base_unix && last.tag == tag => {
                 if last.seq > u32::MAX as u64 {
+                    note_dk(DK_IDENTITY);
                     return DeltaAppend::NeedCompaction;
                 }
                 st.inited = true;
@@ -11565,24 +12201,34 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
                 st.base_unix = base_unix;
                 st.tag = tag;
             }
-            Some(_) => return DeltaAppend::NeedCompaction,
+            Some(_) => {
+                // 末段的 (base_unix, tag) 与当前 base 不符：delta 属于上一代 base，
+                // 只能整份重建。2026-12-15 那次 2.1 MB 触发 815 MB 重写最可能是这里。
+                note_dk(DK_IDENTITY);
+                return DeltaAppend::NeedCompaction;
+            }
             None => *st = DeltaWriteState { inited: true, ..Default::default() },
         }
     }
 
     let seq = st.seq + 1;
     if st.seq >= delta_max_segments() {
+        note_dk(DK_SEGMENTS);
         return DeltaAppend::NeedCompaction;
     }
     let buf = encode_delta_segment(seq as u64, base_unix, tag, ops);
     if st.len + buf.len() as u64 > delta_max_bytes() {
+        note_dk(DK_BYTES);
         return DeltaAppend::NeedCompaction;
     }
     let opened = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(&dpath);
-    let Ok(mut file) = opened else { return DeltaAppend::Fail };
+    let Ok(mut file) = opened else {
+        note_dk(DK_IOFAIL);
+        return DeltaAppend::Fail;
+    };
     let ok = file
         .write_all(&buf)
         .and_then(|_| file.flush())
@@ -11592,6 +12238,7 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
         // 半截段会毒化整个 delta 文件：删掉，下一轮走 compaction 重建 base
         let _ = std::fs::remove_file(&dpath);
         st.inited = false;
+        note_dk(DK_IOFAIL);
         return DeltaAppend::NeedCompaction;
     }
     st.inited = true;
@@ -11778,9 +12425,12 @@ fn self_compact_delta_if_needed() -> bool {
 
 /// 生产写法：拿跨进程发布租约再 append，保证同一时刻只有一个进程写 delta。
 fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
-    let Some(base) = cache_path() else { return DeltaAppend::Fail };
+    let Some(base) = cache_path() else {
+        note_dk(DK_NOBASE);
+        return DeltaAppend::Fail;
+    };
     let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
-        crate::lease::Acquire::Busy => return DeltaAppend::Fail,
+        crate::lease::Acquire::Busy => { note_dk(DK_NOBASE); return DeltaAppend::Fail },
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
@@ -17973,6 +18623,275 @@ mod tests {
         STATS_LAST_SWEEP_MS.store(0, Ordering::Relaxed);
     }
 
+    // ---------- T1.1z：watcher 溢出可观测性（task-13） ----------
+    //
+    // 这组用例的**目的**不是「测函数返回值」那么空，而是钉住三件 2026-12-14 缺的事：
+    //   1) 溢出 / 句柄失效 / 成功却零事件 三种结局必须**分开计数**（混成一个数就没法判断该修哪条）；
+    //   2) 溢出**不得**清掉 `WATCH_ACTIVE`（历史误判之一就是以为溢出等于监听已死）；
+    //   3) `need_full_scan` 卡 true 时，能回答「是谁置的、清过没有」。
+    //
+    // 为什么不真的制造大量文件事件：那样会把 CPU 打满、污染同机其它 agent 的 CPU 测量
+    // （本仓当前有多个 agent 并行跑基准）。所以把「一次 ReadDirectoryChangesW 的结局」
+    // 抽成 `handle_watch_result(ok, returned, err)`，单测直接构造这三种入参。
+
+    /// `NEED_FULL_SCAN` / watcher 计数都是**进程级静态量**：用例之间会互相污染，
+    /// 而且断言失败 unwinding 时也必须恢复到原值（否则一个用例失败会把后面一串带崩）。
+    /// 所以用 Drop 守卫，而不是在用例末尾手写 restore。
+    struct WatchStatGuard {
+        active: bool,
+        nfs: bool,
+        overflow: u64,
+        fail: u64,
+        zero: u64,
+        set_total: u64,
+        cleared: u64,
+        set_by: [u64; NEED_FULL_SCAN_SET_BY.len()],
+    }
+
+    impl WatchStatGuard {
+        fn new() -> Self {
+            Self {
+                active: WATCH_ACTIVE.load(Ordering::Relaxed),
+                nfs: NEED_FULL_SCAN.load(Ordering::Relaxed),
+                overflow: WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed),
+                fail: WATCH_FAIL_TOTAL.load(Ordering::Relaxed),
+                zero: WATCH_RETURNED_ZERO_TOTAL.load(Ordering::Relaxed),
+                set_total: NEED_FULL_SCAN_SET_TOTAL.load(Ordering::Relaxed),
+                cleared: NEED_FULL_SCAN_CLEARED_TOTAL.load(Ordering::Relaxed),
+                set_by: std::array::from_fn(|i| NEED_FULL_SCAN_SET_BY[i].load(Ordering::Relaxed)),
+            }
+        }
+    }
+
+    impl Drop for WatchStatGuard {
+        fn drop(&mut self) {
+            WATCH_ACTIVE.store(self.active, Ordering::Relaxed);
+            NEED_FULL_SCAN.store(self.nfs, Ordering::Relaxed);
+            WATCH_OVERFLOW_TOTAL.store(self.overflow, Ordering::Relaxed);
+            WATCH_FAIL_TOTAL.store(self.fail, Ordering::Relaxed);
+            WATCH_RETURNED_ZERO_TOTAL.store(self.zero, Ordering::Relaxed);
+            NEED_FULL_SCAN_SET_TOTAL.store(self.set_total, Ordering::Relaxed);
+            NEED_FULL_SCAN_CLEARED_TOTAL.store(self.cleared, Ordering::Relaxed);
+            for (slot, v) in NEED_FULL_SCAN_SET_BY.iter().zip(self.set_by.iter()) {
+                slot.store(*v, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// ① 计数器**初值为 0**（这三个只由 `handle_watch_result` 递增，没有别的入口）；
+    /// ② 1022 溢出：`watch_overflow_total` +1 而 `WATCH_ACTIVE` **保持 true**；
+    /// ③ 其它错误：`watch_fail_total` +1 且 `WATCH_ACTIVE` 变 false（调用方必须 break）；
+    /// ④ `ok != 0 && returned == 0`：单独进 `watch_zero_total`，不混进溢出/失败；
+    /// ⑤ 正常拿到事件：一个计数都不动。
+    #[cfg(windows)]
+    #[test]
+    fn watch_result_branches_are_counted_separately() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = WatchStatGuard::new();
+
+        // ① 初值
+        assert_eq!(WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed), 0, "溢出计数初值必须是 0");
+        assert_eq!(WATCH_FAIL_TOTAL.load(Ordering::Relaxed), 0, "失败计数初值必须是 0");
+        assert_eq!(
+            WATCH_RETURNED_ZERO_TOTAL.load(Ordering::Relaxed),
+            0,
+            "零事件计数初值必须是 0"
+        );
+
+        // ② 1022 = ERROR_NOTIFY_ENUM_DIR：缓冲区溢出丢了事件，但句柄还活着
+        WATCH_ACTIVE.store(true, Ordering::Relaxed);
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        assert!(handle_watch_result(0, 0, 1022), "溢出后必须继续 arm（返回 true）");
+        assert_eq!(WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed), 1, "1022 必须记进溢出桶");
+        assert_eq!(WATCH_FAIL_TOTAL.load(Ordering::Relaxed), 0, "1022 不得记成失败");
+        assert!(
+            WATCH_ACTIVE.load(Ordering::Relaxed),
+            "1022 只是丢事件、句柄没死 ⇒ WATCH_ACTIVE 必须保持 true（历史误判点）"
+        );
+        assert!(NEED_FULL_SCAN.load(Ordering::Relaxed), "溢出后必须标脏，交给全盘巡兜底");
+
+        // ③ 其它错误（ERROR_INVALID_HANDLE = 6）：监听线程到此为止
+        assert!(!handle_watch_result(0, 0, 6), "真失败必须返回 false 让调用方 break");
+        assert_eq!(WATCH_FAIL_TOTAL.load(Ordering::Relaxed), 1, "其它错误记进失败桶");
+        assert_eq!(WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed), 1, "失败不得记成溢出");
+        assert!(
+            !WATCH_ACTIVE.load(Ordering::Relaxed),
+            "句柄失效必须清 WATCH_ACTIVE，否则零命中会被当权威答案"
+        );
+
+        // ④ 同步模式下「成功 + 0 字节」：按 API 语义不该发生，单独计数（语义存疑信号）
+        NEED_FULL_SCAN.store(false, Ordering::Relaxed);
+        assert!(handle_watch_result(1, 0, 0), "零事件按「丢了事件」保守处理，继续 arm");
+        assert_eq!(WATCH_RETURNED_ZERO_TOTAL.load(Ordering::Relaxed), 1, "进零事件桶");
+        assert_eq!(WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed), 1, "零事件不得算成溢出");
+        assert_eq!(WATCH_FAIL_TOTAL.load(Ordering::Relaxed), 1, "零事件不得算成失败");
+        assert!(NEED_FULL_SCAN.load(Ordering::Relaxed));
+
+        // ⑤ 正常路径：ok != 0 且 returned > 0 ⇒ 三个计数都不许动
+        assert!(handle_watch_result(1, 128, 0));
+        assert_eq!(
+            (WATCH_OVERFLOW_TOTAL.load(Ordering::Relaxed),
+             WATCH_FAIL_TOTAL.load(Ordering::Relaxed),
+             WATCH_RETURNED_ZERO_TOTAL.load(Ordering::Relaxed)),
+            (1, 1, 1),
+            "正常拿到事件时不得改动任何计数"
+        );
+    }
+
+    /// ⑥ `RUST_SEEK_WATCH_BUFFER_KB` 的回退口径：默认 256（保持历史值，**不拍大**）、
+    /// 边界 16/16384 可设、非法与越界一律回退默认且**不 panic**。
+    #[test]
+    fn watch_buffer_kb_env_falls_back_to_default() {
+        // 默认值就是历史值：没有证据（计数）表明需要更大，所以不擅自抬高。
+        assert_eq!(WATCH_BUFFER_DEFAULT_KB, 256, "默认缓冲必须保持 256 KB");
+        assert_eq!(watch_buffer_kb_from(None), 256);
+        assert_eq!(watch_buffer_kb_from(Some("16")), WATCH_BUFFER_MIN_KB, "下界含端点");
+        assert_eq!(watch_buffer_kb_from(Some("16384")), WATCH_BUFFER_MAX_KB, "上界含端点");
+        assert_eq!(watch_buffer_kb_from(Some(" 64 ")), 64, "允许首尾空白");
+        for bad in ["0", "15", "16385", "99999999", "-1", "", "   ", "abc", "1.5", "256kb"] {
+            assert_eq!(
+                watch_buffer_kb_from(Some(bad)),
+                WATCH_BUFFER_DEFAULT_KB,
+                "非法/越界值必须回退默认而不是夹到边界: {bad:?}"
+            );
+        }
+
+        // 环境变量入口与纯函数同口径（EnvGuard 结束后恢复；锁避免和别的用例抢 env）
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _e = EnvGuard::set("RUST_SEEK_WATCH_BUFFER_KB", "32");
+            assert_eq!(watch_buffer_kb(), 32, "合法值必须生效");
+        }
+        {
+            let _e = EnvGuard::set("RUST_SEEK_WATCH_BUFFER_KB", "junk");
+            assert_eq!(watch_buffer_kb(), 256, "非数字回退默认");
+        }
+        {
+            let _e = EnvGuard::set("RUST_SEEK_WATCH_BUFFER_KB", "20");
+            assert_eq!(watch_buffer_kb(), 20, "20 KB 在 16..=16384 内，必须生效（旧默认 256 也合法）");
+        }
+    }
+
+    /// ⑦ `need_full_scan_set_total` 随置位递增、**按来源分桶**且各桶之和 == 总数；
+    /// `clear_need_full_scan` 计入清除次数；这 5 类数都必须进 `--stats --json`。
+    ///
+    /// 这是「标志为什么是 true」的可执行答案：布尔 + 置位总数 + 分来源 + 清除数，
+    /// 才能区分「启动初值从没动过」/「被 watcher 每 2 秒重新置位」/「置了但从没清过」。
+    #[test]
+    fn need_full_scan_counters_are_per_source_and_exported() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = WatchStatGuard::new();
+
+        // 基线：其它用例可能已经通过产品路径置过标志（refresh 失败等），所以用增量断言。
+        let base_total = NEED_FULL_SCAN_SET_TOTAL.load(Ordering::Relaxed);
+        let base_by: Vec<u64> =
+            NEED_FULL_SCAN_SET_BY.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let base_cleared = NEED_FULL_SCAN_CLEARED_TOTAL.load(Ordering::Relaxed);
+
+        // 三个不同来源各置一次 + 清一次
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchOverflow);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::WatchFail);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+        clear_need_full_scan(Ordering::Relaxed);
+
+        assert_eq!(
+            NEED_FULL_SCAN_SET_TOTAL.load(Ordering::Relaxed),
+            base_total + 3,
+            "三次置位必须让总数 +3"
+        );
+        assert_eq!(
+            NEED_FULL_SCAN_SET_BY[NeedScanSrc::WatchOverflow as usize].load(Ordering::Relaxed),
+            base_by[NeedScanSrc::WatchOverflow as usize] + 1
+        );
+        assert_eq!(
+            NEED_FULL_SCAN_SET_BY[NeedScanSrc::WatchFail as usize].load(Ordering::Relaxed),
+            base_by[NeedScanSrc::WatchFail as usize] + 1
+        );
+        assert_eq!(
+            NEED_FULL_SCAN_SET_BY[NeedScanSrc::Other as usize].load(Ordering::Relaxed),
+            base_by[NeedScanSrc::Other as usize] + 1
+        );
+        assert_eq!(
+            NEED_FULL_SCAN_SET_BY[NeedScanSrc::UsnStale as usize].load(Ordering::Relaxed),
+            base_by[NeedScanSrc::UsnStale as usize],
+            "USN 桶不该被这次置位影响（产品代码里没有 USN 置位路径）"
+        );
+        assert_eq!(
+            NEED_FULL_SCAN_CLEARED_TOTAL.load(Ordering::Relaxed),
+            base_cleared + 1,
+            "清除也必须计数"
+        );
+        assert!(!NEED_FULL_SCAN.load(Ordering::Relaxed), "clear_need_full_scan 必须真的清标志");
+
+        let st = stats();
+        // 各桶之和 == 总数（这条不变量比任何单桶都重要：漏一个来源就会不等）
+        let sum = st.need_full_scan_set_watch_overflow
+            + st.need_full_scan_set_watch_fail
+            + st.need_full_scan_set_watch_start_fail
+            + st.need_full_scan_set_watch_zero
+            + st.need_full_scan_set_usn_stale
+            + st.need_full_scan_set_other;
+        assert_eq!(sum, st.need_full_scan_set_total, "分来源桶之和必须等于总数");
+        assert_eq!(st.need_full_scan_set_total, base_total + 3);
+        assert_eq!(st.need_full_scan_cleared_total, base_cleared + 1);
+        assert!(!st.need_full_scan, "stats 里的布尔必须跟着清除走");
+        assert_eq!(st.watch_buffer_kb, 256, "stats 必须报告实际生效的缓冲大小");
+
+        // JSON：字段必须齐、必须合法（mcp.rs 会直接 serde_json::from_str 这个字符串）
+        let json = st.to_json();
+        let keys = [
+            "watch_overflow_total",
+            "watch_fail_total",
+            "watch_zero_total",
+            "need_full_scan_set_total",
+            "need_full_scan_cleared_total",
+            "need_full_scan_set_watch_overflow",
+            "need_full_scan_set_watch_fail",
+            "need_full_scan_set_watch_start_fail",
+            "need_full_scan_set_watch_zero",
+            "need_full_scan_set_usn_stale",
+            "need_full_scan_set_other",
+            "watch_buffer_kb",
+        ];
+        for k in keys {
+            assert!(json.contains(&format!("\"{k}\":")), "stats JSON 缺字段 {k}: {json}");
+        }
+        // 分来源字段名与 NeedScanSrc::stat_suffix 必须一致（改名等于改 JSON 契约，
+        // 这里钉住它，避免有人只改一边）。
+        for src in [
+            NeedScanSrc::WatchOverflow,
+            NeedScanSrc::WatchFail,
+            NeedScanSrc::WatchStartFail,
+            NeedScanSrc::WatchZero,
+            NeedScanSrc::UsnStale,
+            NeedScanSrc::Other,
+        ] {
+            let key = format!("need_full_scan_set_{}", src.stat_suffix());
+            assert!(json.contains(&format!("\"{key}\":")), "来源桶字段名必须与 stat_suffix 对齐: {key}");
+            assert!(
+                key != "need_full_scan_set_watch_start_fail" || src == NeedScanSrc::WatchStartFail,
+                "stat_suffix 不得重复"
+            );
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).unwrap_or_else(|e| panic!("stats JSON 必须合法：{e}: {json}"));
+        assert_eq!(
+            parsed["need_full_scan_set_total"].as_u64(),
+            Some(base_total + 3),
+            "JSON 里的置位总数必须可读"
+        );
+        assert_eq!(parsed["watch_buffer_kb"].as_u64(), Some(256));
+        // 逐行输出（CLI 不带 --json 时）也得带上，否则排障照样看不见
+        let lines = st.to_lines();
+        assert!(lines.contains("\nwatch_overflow_total: "), "逐行输出必须带 watch_overflow_total");
+        assert!(
+            lines.contains("\nneed_full_scan_set_total: "),
+            "逐行输出必须带 need_full_scan_set_total"
+        );
+        assert!(lines.contains("\nneed_full_scan_cleared_total: "));
+        assert!(lines.contains("\nwatch_buffer_kb: "));
+    }
+
     /// T1.1n：极端 churn 背压（纯函数）：只有积压超阈值才降到涓流。
     #[test]
     fn backpressure_only_kicks_in_for_extreme_churn() {
@@ -19918,5 +20837,245 @@ mod tests {
         assert!(!build_sync(), "读者进程绝不能建库");
         assert!(!crate::qos::is_build_phase(), "读者早退路径不得置位 BUILD_PHASE");
         assert!(walk_threads(false) >= 1, "读者线程档位不受影响");
+    }
+
+    // ---------- ③ `need_sweep` 不再以「本轮刷新失败」为前提 ----------
+
+    /// `needs_full_scan()==true` 时，**即使脏目录刷新成功（`ok=true`）也必须尝试后台全盘巡**。
+    ///
+    /// 改动前是 `let need_sweep = !ok && needs_full_scan();`：脏目录消费成功 ⇒ `ok=true`
+    /// ⇒ 永不触发巡盘。生产 `pending_dirty` 恒 2–5（从不为 0）⇒ 后台巡永不跑 ⇒
+    /// USN 水位永不刷新 ⇒ 水位永久过期。这是那条闭环的最后一环。
+    ///
+    /// 断言点选在 `spawn_refresh_async` 的**启动宽限期**分支：它必然
+    /// `STATS_SWEEPS_DEFERRED + 1` 然后返回 false。于是「有没有去尝试 spawn」可观测，
+    /// 又不会真的让 20 s 的整盘 stat 跑起来（测试绝不制造巡盘）。
+    #[test]
+    fn needs_full_scan_attempts_background_sweep_after_successful_dirty_round() {
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 万一这一轮真的触发发布，也只写隔离目录，绝不碰真实的 %LOCALAPPDATA%\rust-seek。
+        let iso = t11x_tmp("sweep-attempt-iso");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let _env = EnvGuard::set("LOCALAPPDATA", &iso_str);
+        // 宽限期设到很大：保证一定停在「尝试 spawn → 被宽限」这个分支，而不是真去巡盘。
+        let _grace = EnvGuard::set("RUST_SEEK_SWEEP_GRACE_SECS", "1000000");
+
+        let root = t11x_tmp("sweep-attempt");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let index = tree_index(&root);
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let _ = take_dirty();
+        assert!(note_dirty_queued(&root_key), "脏目录应入队");
+
+        let prev_index = lock().take();
+        *lock() = Some(Box::new(index));
+        let prev_nfs = NEED_FULL_SCAN.load(Ordering::Relaxed);
+        let prev_last = LAST_FULL_SWEEP_UNIX.swap(0, Ordering::Relaxed);
+        let prev_saved = SAVED_GEN.swap(
+            CONTENT_GEN.load(Ordering::SeqCst).saturating_add(1),
+            Ordering::SeqCst,
+        );
+        // 速率闸（进程内每秒轮数上限）先清窗：本轮必须真的跑完，才能走到 need_sweep。
+        RATE_WINDOW_START_MS.store(0, Ordering::Relaxed);
+        RATE_WINDOW_COUNT.store(0, Ordering::Relaxed);
+        NEED_FULL_SCAN.store(true, Ordering::Relaxed);
+        let before = STATS_SWEEPS_DEFERRED.load(Ordering::Relaxed);
+        let sweeps_before = STATS_UNTRUSTED_SWEEPS.load(Ordering::Relaxed);
+
+        let ok = refresh_now_mode(false);
+        let after = STATS_SWEEPS_DEFERRED.load(Ordering::Relaxed);
+        let sweeps_after = STATS_UNTRUSTED_SWEEPS.load(Ordering::Relaxed);
+
+        *lock() = prev_index;
+        NEED_FULL_SCAN.store(prev_nfs, Ordering::Relaxed);
+        LAST_FULL_SWEEP_UNIX.store(prev_last, Ordering::Relaxed);
+        SAVED_GEN.store(prev_saved, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&iso);
+
+        assert!(ok, "脏目录刷新成功（前置条件：本轮 ok=true）");
+        assert_eq!(
+            after,
+            before + 1,
+            "needs_full_scan()==true 时，ok=true 也必须尝试后台巡（旧实现 !ok 才能触发）"
+        );
+        assert_eq!(
+            sweeps_after, sweeps_before,
+            "被启动宽限期挡住的轮次必须只进 sweeps_deferred，不能计入 untrusted_sweep_total"
+        );
+    }
+
+    /// ③ 的验证字段 `untrusted_sweep_total` 必须出现在 JSON 与逐行输出里，
+    /// 且位置在既有末尾字段之后（**只在末尾追加**的协议，见 `IndexStats` 的注释）。
+    #[test]
+    fn untrusted_sweep_total_is_appended_at_json_tail() {
+        let st = stats();
+        let json = st.to_json();
+        let lines = st.to_lines();
+        let tail_key = "\"untrusted_sweep_total\":";
+        assert!(json.contains(tail_key), "JSON 必须暴露 untrusted_sweep_total：{json}");
+        assert!(
+            lines.contains("\nuntrusted_sweep_total: "),
+            "逐行输出必须带 untrusted_sweep_total"
+        );
+        let at = json.find(tail_key).unwrap();
+        let prev = json.find("\"dk_reason_nobase\":").expect("既有末尾字段应在 JSON 里");
+        assert!(at > prev, "新字段必须追加在既有字段之后（不得插进中间）：{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("to_json 必须是合法 JSON");
+        assert_eq!(
+            v["untrusted_sweep_total"].as_u64(),
+            Some(STATS_UNTRUSTED_SWEEPS.load(Ordering::Relaxed)),
+            "JSON 必须反映真实计数器"
+        );
+    }
+
+    // ---------- R2：常驻开销的「每单位工作」计数器 ----------
+
+    /// R2：三个新字段必须出现在 JSON 与逐行输出里，且 `to_json` 仍是合法 JSON。
+    ///
+    /// 为什么这个测试重要：`mcp.rs` 直接对这个字符串做 `serde_json::from_str`，
+    /// 追加字段时少一个 `{}` 或多一个逗号，都只会在运行时才炸；这里用一次真解析兜住。
+    #[test]
+    fn r2_work_counters_are_exposed_and_parseable() {
+        let dirs_before = STATS_DIRS_ENUMERATED.load(Ordering::Relaxed);
+        let entries_before = STATS_ENTRIES_ENUMERATED.load(Ordering::Relaxed);
+        STATS_DIRS_ENUMERATED.fetch_add(7, Ordering::Relaxed);
+        STATS_ENTRIES_ENUMERATED.fetch_add(11, Ordering::Relaxed);
+
+        let st = stats();
+        assert!(st.dirs_enumerated_total >= dirs_before + 7, "目录计数必须累计");
+        assert!(
+            st.entries_enumerated_total >= entries_before + 11,
+            "条目计数必须累计"
+        );
+
+        let keys = [
+            "dirs_enumerated_total",
+            "entries_enumerated_total",
+            "refresh_cpu_us",
+        ];
+        let json = st.to_json();
+        let lines = st.to_lines();
+        for key in keys {
+            assert!(
+                json.contains(&format!("\"{key}\":")),
+                "JSON 必须暴露 {key}：{json}"
+            );
+            assert!(
+                lines.contains(&format!("\n{key}: ")),
+                "逐行输出必须带 {key}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&json).expect("to_json 必须是合法 JSON");
+        for key in keys {
+            assert!(
+                v.get(key).and_then(|x| x.as_u64()).is_some(),
+                "{key} 必须是数字：{json}"
+            );
+        }
+    }
+
+    /// R2：`RefreshCpuGuard` 必须真的记到**线程 CPU**，而不是恒 0、也不是墙钟。
+    ///
+    /// 上界不断言：`STATS_REFRESH_CPU_US` 是**进程级**累计量，`cargo test` 并行跑时
+    /// 别的测试线程也会往里记，卡上界会变成 flaky。所以这里只断言「忙等 30 ms 之后
+    /// 一定涨了」——恒 0（FFI 写错）和漏记账都会被这一条抓住。
+    ///
+    /// 为什么取 30 ms：Windows 的线程时间片记账粒度约 15.6 ms，再短的忙等可能记到 0。
+    #[cfg(windows)]
+    #[test]
+    fn r2_refresh_cpu_guard_counts_thread_cpu() {
+        let before = STATS_REFRESH_CPU_US.load(Ordering::Relaxed);
+        {
+            let _g = RefreshCpuGuard::new();
+            let t = Instant::now();
+            let mut acc = 0u64;
+            while t.elapsed() < Duration::from_millis(30) {
+                acc = acc.wrapping_add(std::hint::black_box(3));
+            }
+            std::hint::black_box(acc);
+        }
+        let after = STATS_REFRESH_CPU_US.load(Ordering::Relaxed);
+        assert!(after > before, "忙等 30 ms 必须记到 CPU：{before} -> {after}");
+    }
+
+    /// R2b：`note_dk` 的映射表 + 七个字段必须进 JSON/逐行输出。
+    ///
+    /// 映射表是本切片唯一的逻辑分支（其余都是直传），配错会让归因系统性失真。
+    /// 这里只断言「目标桶增加了」与 `DK_LAST_REASON` 跟上，**不断言其它桶不变**：
+    /// `cargo test` 并行跑，别的测试里的真实 delta 追加也会 bump 计数器，卡不变会 flaky。
+    /// 目标桶没涨就足以暴露「reason 映射到错桶」这类 bug。
+    #[test]
+    fn r2b_dk_reason_mapping_and_exposure() {
+        let buckets = [
+            (DK_SEGMENTS, 0usize),
+            (DK_BYTES, 1),
+            (DK_IDENTITY, 2),
+            (DK_CORRUPT, 3),
+            (DK_IOFAIL, 4),
+            (DK_NOBASE, 5),
+        ];
+        for (reason, idx) in buckets {
+            let load = || -> Vec<u64> {
+                // 静态量不能 move（AtomicU64 不是 Copy），这里取引用再 load。
+                let refs: [&AtomicU64; 6] = [
+                    &DK_REASON_SEGMENTS,
+                    &DK_REASON_BYTES,
+                    &DK_REASON_IDENTITY,
+                    &DK_REASON_CORRUPT,
+                    &DK_REASON_IOFAIL,
+                    &DK_REASON_NOBASE,
+                ];
+                refs.iter().map(|a| a.load(Ordering::Relaxed)).collect()
+            };
+            let before = load();
+            note_dk(reason);
+            let after = load();
+            assert!(
+                after[idx] > before[idx],
+                "reason {reason} 必须累加到第 {idx} 个桶：{before:?} -> {after:?}"
+            );
+            assert_eq!(
+                DK_LAST_REASON.load(Ordering::Relaxed),
+                reason,
+                "最近一次 reason 必须跟上"
+            );
+        }
+
+        let st = stats();
+        let json = st.to_json();
+        let lines = st.to_lines();
+        let keys = [
+            "delta_need_compaction_reason",
+            "dk_reason_segments",
+            "dk_reason_bytes",
+            "dk_reason_identity",
+            "dk_reason_corrupt",
+            "dk_reason_iofail",
+            "dk_reason_nobase",
+        ];
+        for key in keys {
+            assert!(
+                json.contains(&format!("\"{key}\":")),
+                "JSON 必须暴露 {key}：{json}"
+            );
+            assert!(
+                lines.contains(&format!("\n{key}: ")),
+                "逐行输出必须带 {key}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&json).expect("to_json 必须是合法 JSON");
+        assert!(
+            v.get("delta_need_compaction_reason")
+                .and_then(|x| x.as_u64())
+                .is_some(),
+            "reason 必须是数字：{json}"
+        );
+        for key in &keys[1..] {
+            assert!(
+                v.get(*key).and_then(|x| x.as_u64()).is_some(),
+                "{key} 必须是数字：{json}"
+            );
+        }
     }
 }
