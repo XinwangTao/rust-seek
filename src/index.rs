@@ -23918,4 +23918,42 @@ mod tests {
 
         *lock() = prev;
         delta_usn_note(&[]);
+    }
+    /// ⑨ 巡盘/增量推进水位后，**配对快照必须跟着更新**，否则刚算出的新水位
+    /// 永远进不了下一段 delta —— v2 就白改了。这条钉住「赋值后再 note」这个顺序。
+    #[test]
+    fn paired_watermark_follows_advanced_index_usn() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = lock().take();
+
+        let old = vec![crate::usn::Commit { drive: 'C', journal_id: 1, next_usn: 100 }];
+        let new = vec![crate::usn::Commit { drive: 'C', journal_id: 1, next_usn: 900 }];
+
+        {
+            let mut ix = tiny_index();
+            ix.usn = old.clone();
+            *lock() = Some(Box::new(ix));
+        }
+        delta_usn_note(&old);
+        assert_eq!(delta_usn_snapshot(), old, "前提：配对快照是旧水位");
+
+        // 模拟「巡盘成功 → 推进水位 → 补 note」这一串
+        if let Some(ix) = lock().as_mut() {
+            ix.usn = new.clone();
+        }
+        // 只推进索引、不补 note：快照仍是旧的（这正是修复前会漏掉的情况）
+        assert_eq!(delta_usn_snapshot(), old, "只改索引不该影响配对快照");
+        // 补 note 之后必须跟上
+        if let Some(ix) = lock().as_ref() {
+            delta_usn_note(&ix.usn);
+        }
+        assert_eq!(delta_usn_snapshot(), new, "补 note 后配对快照必须前进到新水位");
+
+        // 段头写出来的也是新水位
+        let raw = encode_delta_segment(1, 1, 1, &delta_usn_snapshot(), &delta_ops_sample());
+        let segs = scan_delta_segments(&raw).unwrap();
+        assert_eq!(decode_delta_usn(&raw, segs.last().unwrap()).unwrap(), new);
+
+        *lock() = prev;
+        delta_usn_note(&[]);
     }}
