@@ -2895,6 +2895,8 @@ impl IndexStats {
         // 用命名访问，再加字段也不必动既有参数的位置。
         out.pop(); // 去掉收尾的 '}'
         out.push_str(&self.usn_watermark_json());
+        // T1.1z2：拆开 `Other` 后新增的 11 个来源桶（同样只在末尾追加）。
+        out.push_str(&nfs_src_extra_json());
         out.push('}');
         out
     }
@@ -3064,8 +3066,71 @@ impl IndexStats {
         );
         // R3：USN 水位自诊断（同样只在末尾追加；键名与 JSON 完全一致）。
         out.push_str(&self.usn_watermark_lines());
+        // T1.1z2：拆开 `Other` 后新增的来源桶（逐行输出也必须带，否则排障照样看不见）。
+        out.push_str(&nfs_src_extra_lines());
         out
     }
+}
+
+/// 已经出现在 `to_json` / `to_lines` **固定段**里的 6 个历史来源。
+///
+/// 固定段的参数是**按位置**对应的（往里插一个就整段错位，历史上正是这么坏过），
+/// 所以这 6 个字段的位置与含义一律不动；新来源走末尾追加的 `nfs_src_extra_*`。
+const NFS_SRC_IN_FIXED_SEGMENT: [NeedScanSrc; 6] = [
+    NeedScanSrc::WatchOverflow,
+    NeedScanSrc::WatchFail,
+    NeedScanSrc::WatchStartFail,
+    NeedScanSrc::WatchZero,
+    NeedScanSrc::UsnStale,
+    NeedScanSrc::Other,
+];
+
+impl NeedScanSrc {
+    /// 本来源当前的累计置位数（直接读原子量：与 `stats()` 同源）。
+    fn count(self) -> u64 {
+        NEED_FULL_SCAN_SET_BY[self as usize].load(Ordering::Relaxed)
+    }
+
+    /// 是否需要走「末尾追加」那一段（固定段已覆盖的 6 个不用）。
+    fn is_appended(self) -> bool {
+        !NFS_SRC_IN_FIXED_SEGMENT.contains(&self)
+    }
+}
+
+/// 新增来源桶的 JSON 片段（以 `,` 开头，不含收尾 `}`）。
+///
+/// 单一真源：字段名 = `need_full_scan_set_` + [`NeedScanSrc::stat_suffix`]，
+/// 值 = 该槽位原子量。遍历 [`NEED_SCAN_SRC_ALL`]，所以「枚举加了变体、JSON 漏字段」
+/// 这种历史上最常见的漏改在结构上不可能发生。
+fn nfs_src_extra_json() -> String {
+    let mut out = String::new();
+    for src in NEED_SCAN_SRC_ALL {
+        if !src.is_appended() {
+            continue;
+        }
+        out.push_str(&format!(
+            ",\"need_full_scan_set_{}\":{}",
+            src.stat_suffix(),
+            src.count()
+        ));
+    }
+    out
+}
+
+/// 新增来源桶的逐行片段（以 `\n` 开头）。
+fn nfs_src_extra_lines() -> String {
+    let mut out = String::new();
+    for src in NEED_SCAN_SRC_ALL {
+        if !src.is_appended() {
+            continue;
+        }
+        out.push_str(&format!(
+            "\nneed_full_scan_set_{}: {}",
+            src.stat_suffix(),
+            src.count()
+        ));
+    }
+    out
 }
 
 // ---------- R3：USN 水位自诊断 ----------
@@ -4930,6 +4995,67 @@ fn refresh_with_mode(index: &mut Index, allow_full_sweep: bool) -> (bool, bool) 
     (false, false)
 }
 
+/// 连续多少次**瞬时**脏路径刷新失败才置 `NEED_FULL_SCAN`（默认 3）。
+///
+/// 为什么要这道闸：`NEED_FULL_SCAN` 是对外承诺「索引可能不全，需要一次全盘巡」。
+/// 预算打断（`RefreshFail::BudgetAbort`）**不是**「索引不全」，而是「这一轮没跑完」——
+/// 脏目录已经回队列、`built_unix` 没推进，下一轮预算还会按 `2^streak` 放大，
+/// 所以它必然自愈。旧实现把它和「系统盘没就绪」一样立刻置位，于是稳态 churn 下
+/// `need_full_scan` 在 True/False 之间反复跳（v6.2.6 现场：每 60 s 2–7 次），
+/// 健康信号彻底废掉——运维分不清「真要巡」和「这轮没跑完」。
+///
+/// 口径：连续失败达到 N 次才置位；任何一次成功、或一轮没活可干，都清零。
+/// `0` = 关掉这道闸，回到旧行为（每次都立刻置位），留作逃生口。
+fn dirty_refresh_nfs_strikes() -> u32 {
+    std::env::var("RUST_SEEK_NFS_STRIKES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(3)
+}
+
+/// 连续「瞬时打断」的轮数（成功一轮 / 一轮没活可干就清零）。
+///
+/// 只由 `refresh_dirty_only` 推进：它才是「这一批脏目录有没有被消化」的权威。
+static DIRTY_REFRESH_FAIL_STREAK: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// 脏路径刷新失败后的统一记账：脏目录已经回队列，这里只决定**要不要**置
+/// `NEED_FULL_SCAN`，以及置到哪个来源桶。
+///
+/// 正确性（延迟置位为什么不会造成假阴性）：
+/// - 脏目录已 `note_dirty` 回队列（journal 里也有一份），变更**不会丢**；
+/// - `refresh_in_place_impl` 在失败路径上原样恢复 `items`/`dirs`，并且
+///   `index.built_unix` 不推进 ⇒ 年龄还是旧的，零命中不会被当成「权威没有」；
+/// - 预算打断那条还额外把 `incomplete_dirs` 置真。
+/// 所以「晚 N 轮置位」只影响**外部可见的健康信号**，不影响索引推进或正确性。
+fn note_dirty_refresh_fail(reason: RefreshFail) {
+    if reason.already_marked_inside() {
+        // impl 内部已经在同一次失败里置过（MassiveDrop / DriveRootApply）：
+        // 那两条是确定性失败，本来就该立刻置位，这里只避免重复计数。
+        DIRTY_REFRESH_FAIL_STREAK.store(0, Ordering::Relaxed);
+        return;
+    }
+    if reason.is_transient() {
+        let strikes = dirty_refresh_nfs_strikes();
+        // 先自增再比较：第 1 次失败时 streak=1。
+        let streak = DIRTY_REFRESH_FAIL_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+        if strikes > 0 && streak < strikes {
+            if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
+                eprintln!(
+                    "[debug] nfs withheld: reason={:?} streak={}/{} (脏目录已回队列，未被当成索引不全)",
+                    reason, streak, strikes
+                );
+            }
+            return;
+        }
+        mark_need_full_scan_src(Ordering::Relaxed, reason.scan_src());
+        return;
+    }
+    // 确定性失败：立刻置位，并清掉瞬时失败计数（避免两串失败混成一条 streak）。
+    DIRTY_REFRESH_FAIL_STREAK.store(0, Ordering::Relaxed);
+    mark_need_full_scan_src(Ordering::Relaxed, reason.scan_src());
+}
+
 /// 只消费内存脏队列的增量刷新（[`refresh_with_mode`] 的「脏目录」分支）。
 ///
 /// 从 `refresh_with_mode` 抽出来，是为了让它在 `NEED_FULL_SCAN=true` 时也能跑：
@@ -4947,6 +5073,8 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
         if delta_refresh_mode(index) {
             index.fresh_unix = index.built_unix;
         }
+        // 没活可干也说明上一批失败已经翻篇：连续失败计数清零。
+        DIRTY_REFRESH_FAIL_STREAK.store(0, Ordering::Relaxed);
         return (true, false);
     }
     // 盘根直接增删（`D:/`）：递归枚举盘根 = 一次全盘巡，绝不能在增量路径上跑
@@ -4971,14 +5099,14 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
                 for d in roots.iter().chain(rest.iter()) {
                     note_dirty(d);
                 }
-                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::DriveRootExpandFail);
                 return (false, false);
             };
             if !apply_drive_root_diff(index, &diff, background) {
                 for d in roots.iter().chain(rest.iter()) {
                     note_dirty(d);
                 }
-                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::DriveRootApplyFail);
                 return (false, false);
             }
             changed |= diff.is_changed();
@@ -4991,11 +5119,12 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
                 .map(|(d, s)| (d.clone(), s.clone()))
                 .collect();
             let hint = RefreshHint { dirs: rest.clone(), names: rest_names, limits: None };
-            if !refresh_in_place(index, Some(hint), background) {
+            let verdict = refresh_in_place_verdict(index, Some(hint), background);
+            if let Err(reason) = verdict {
                 for d in rest {
                     note_dirty(&d);
                 }
-                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+                note_dirty_refresh_fail(reason);
                 return (false, false);
             }
             changed = true;
@@ -5003,22 +5132,27 @@ fn refresh_dirty_only(index: &mut Index, background: bool) -> (bool, bool) {
         if changed {
             bump_content_gen();
         }
+        DIRTY_REFRESH_FAIL_STREAK.store(0, Ordering::Relaxed);
         return (true, changed);
     }
     let had_changes = !dirty.is_empty();
     let hint = RefreshHint { dirs: dirty.clone(), names, limits: None };
-    let ok = refresh_in_place(index, Some(hint), background);
+    let verdict = refresh_in_place_verdict(index, Some(hint), background);
+    let ok = verdict.is_ok();
     if ok && had_changes {
         bump_content_gen();
     }
-    if !ok {
-        // 刷新失败不能当成成功：把脏目录放回队列，并强制下一轮全量扫描。
+    if let Err(reason) = verdict {
+        // 刷新失败不能当成成功：把脏目录放回队列，并**按原因**决定要不要强制全量扫描。
         // 否则这批变更永久缺失，而 built_unix 还会被推进到当前时间，
         // 「看起来更新鲜」的假象会让零命中直接返回「没有」。
         for d in dirty {
             note_dirty(&d);
         }
-        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+        note_dirty_refresh_fail(reason);
+    } else {
+        // 成功一轮说明这批脏目录已经消化掉：连续失败计数清零。
+        DIRTY_REFRESH_FAIL_STREAK.store(0, Ordering::Relaxed);
     }
     (ok, ok && had_changes)
 }
@@ -5450,7 +5584,7 @@ static NEED_FULL_SCAN: AtomicBool = AtomicBool::new(true);
 /// 内存序与置位时机**完全不变**（`mark_need_full_scan_src` 里顺序是
 /// 先计数、后 store）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NeedScanSrc {
+pub(crate) enum NeedScanSrc {
     /// Windows：1022 缓冲区溢出丢事件（macOS：FSEvents 的 dropped/must-scan 标志）。
     WatchOverflow,
     /// 监听线程中途因真错误退出（句柄失效等）。
@@ -5466,18 +5600,80 @@ enum NeedScanSrc {
     /// 保留它是为了「USN 真的置了一次」这种情况一旦出现能被看见，
     /// 而不必下次再动结构体；恒 0 本身也是信息：置位不是 USN 干的。
     UsnStale,
-    /// 其余：盘符数量变化、目录展开失败、刷新失败、journal 重置、
-    /// 脏队列溢流、缓存损坏、角色切换丢覆盖层……
+    // ---------- 2026-12-15：把原来混成一个 `Other` 的调用点按语义拆开 ----------
+    //
+    // 背景：v6.2.6 上线后 `need_full_scan` 在**稳态 churn** 下反复 True/False 跳变
+    // （`pending_dirty` 只有 1–20、`rate_limited` 恒 0，但每 60 s 有 2–7 次置位），
+    // 而所有置位都落进 `need_full_scan_set_other` —— 15 个调用点共用一个桶，
+    // 等于「知道有人按了铃，不知道是谁」。下面按**调用点语义**拆开；
+    // `Other` 只留作真兜底（当前产品代码里没有调用点，恒 0 也是信息）。
+    /// `refresh_dirty_only` 里 `refresh_in_place` 失败，且失败原因没能归到更细的桶。
+    ///
+    /// 现在唯一来源是「一个本地盘都枚举不到」（`roots.is_empty()`）：
+    /// 那是确定性失败，不是瞬时抖动。
+    DirtyRefreshFail,
+    /// **墙钟预算打断**：这一轮枚举没跑完（`budget_aborted`），整轮作废、脏目录回队列。
+    ///
+    /// 这是**瞬时**失败（下一轮预算按 2^streak 放大，同一批能做完），也是本任务
+    /// 定位到的翻转来源：`pending_dirty` 只有个位数并不代表「一轮很便宜」——
+    /// 预算量的是**这一轮枚举的墙钟时间**，一个热目录/新子树就足以吃掉 80 ms。
+    BudgetInterrupt,
+    /// 「这一轮会丢掉 >20% 条目」自保护（`would drop N of M`）：盘没就绪 / 权限 / 拔盘。
+    ///
+    /// 确定性（或至少持续性）失败：必须立刻置位，不能用重试掩盖。
+    MassiveDrop,
+    /// 盘根键（`C:/`）展开失败（`expand_drive_root_change` 返回 None）。
+    DriveRootExpandFail,
+    /// 盘根对账结果应用失败（`apply_drive_root_diff` / `apply_direct_child_ops`）。
+    DriveRootApplyFail,
+    /// 盘根键漏进 hint（`hint_dirty_dirs` 里本该在入口被摘掉）：只标记、不递归整盘。
+    DriveRootLeak,
+    /// 本地盘数量 != 监听登记的盘数（盘插拔 / 挂载变化）。
+    DriveCountChange,
+    /// 脏队列满（`dirty_queue_overflow`）：新事件折叠成一次「最终要全盘巡」的承诺。
+    DirtyQueueOverflow,
+    /// journal 去重集合本身超过硬上限，只能截成头部（`JOURNAL_MAX_BYTES`）。
+    JournalOverCap,
+    /// 读者→写者身份切换：内存里挂着的覆盖层只能丢掉。
+    OverlayDropped,
+    /// 缓存哈希校验失败（内容损坏，整份快照作废）。
+    CacheCorrupt,
+    /// 其余：真兜底。产品代码里当前**没有**调用点（恒 0 本身是可读的信息）。
     Other,
 }
+
+/// 全部来源（`NEED_FULL_SCAN_SET_BY` 的槽位顺序 + `stats` 字段名的唯一真源）。
+///
+/// 为什么要有这张表：分来源桶散落在 `stats()` / `to_json` / `to_lines` 三处，
+/// 历史上最容易出的事是「枚举加了一个变体，某一处漏了」（specifier 与参数错位、
+/// 或 JSON 少字段而逐行输出有）。改成「遍历这张表」以后，加变体只需改枚举 +
+/// 表 + `NEED_FULL_SCAN_SET_BY` 的长度，其余全是循环。
+pub(crate) const NEED_SCAN_SRC_ALL: [NeedScanSrc; 17] = [
+    NeedScanSrc::WatchOverflow,
+    NeedScanSrc::WatchFail,
+    NeedScanSrc::WatchStartFail,
+    NeedScanSrc::WatchZero,
+    NeedScanSrc::UsnStale,
+    NeedScanSrc::DirtyRefreshFail,
+    NeedScanSrc::BudgetInterrupt,
+    NeedScanSrc::MassiveDrop,
+    NeedScanSrc::DriveRootExpandFail,
+    NeedScanSrc::DriveRootApplyFail,
+    NeedScanSrc::DriveRootLeak,
+    NeedScanSrc::DriveCountChange,
+    NeedScanSrc::DirtyQueueOverflow,
+    NeedScanSrc::JournalOverCap,
+    NeedScanSrc::OverlayDropped,
+    NeedScanSrc::CacheCorrupt,
+    NeedScanSrc::Other,
+];
 
 impl NeedScanSrc {
     /// 稳定的短名（stats 字段后缀 / 调试输出共用；改名会动 JSON 契约）。
     ///
-    /// 生产代码里没有调用点——它存在的意义是让**测试**能用同一个字符串同时钉住
-    /// `stats` 字段名与枚举（只改一边就会红）。所以非 test 构建下允许它 dead，
-    /// 而不是为了消警告去硬造一个生产调用点。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 生产代码里由 `nfs_src_extra_json` / `nfs_src_extra_lines` 的循环使用
+    /// （所以要覆盖**全部**变体），测试再用同一份字符串钉住 `stats` 字段名——
+    /// 只改一边就会红。
     fn stat_suffix(self) -> &'static str {
         match self {
             NeedScanSrc::WatchOverflow => "watch_overflow",
@@ -5485,6 +5681,17 @@ impl NeedScanSrc {
             NeedScanSrc::WatchStartFail => "watch_start_fail",
             NeedScanSrc::WatchZero => "watch_zero",
             NeedScanSrc::UsnStale => "usn_stale",
+            NeedScanSrc::DirtyRefreshFail => "dirty_refresh_fail",
+            NeedScanSrc::BudgetInterrupt => "budget_interrupt",
+            NeedScanSrc::MassiveDrop => "massive_drop",
+            NeedScanSrc::DriveRootExpandFail => "drive_root_expand_fail",
+            NeedScanSrc::DriveRootApplyFail => "drive_root_apply_fail",
+            NeedScanSrc::DriveRootLeak => "drive_root_leak",
+            NeedScanSrc::DriveCountChange => "drive_count_change",
+            NeedScanSrc::DirtyQueueOverflow => "dirty_queue_overflow",
+            NeedScanSrc::JournalOverCap => "journal_over_cap",
+            NeedScanSrc::OverlayDropped => "overlay_dropped",
+            NeedScanSrc::CacheCorrupt => "cache_corrupt",
             NeedScanSrc::Other => "other",
         }
     }
@@ -5505,15 +5712,12 @@ impl NeedScanSrc {
 /// 「这个 true 是启动初值，本进程从未重新置位」。
 static NEED_FULL_SCAN_SET_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// 按来源拆分的置位次数。**各桶之和 == `NEED_FULL_SCAN_SET_TOTAL`**（单测钉住），
-/// 所以「谁置的」不需要再猜。见 [`NeedScanSrc`]。
-static NEED_FULL_SCAN_SET_BY: [AtomicU64; 6] = [
-    AtomicU64::new(0), // WatchOverflow
-    AtomicU64::new(0), // WatchFail
-    AtomicU64::new(0), // WatchStartFail
-    AtomicU64::new(0), // WatchZero
-    AtomicU64::new(0), // UsnStale
-    AtomicU64::new(0), // Other
-];
+/// 所以「谁置的」不需要再猜。见 [`NeedScanSrc`] 与 [`NEED_SCAN_SRC_ALL`]。
+///
+/// 长度必须 == `NEED_SCAN_SRC_ALL.len()`（单测钉住）：槽位靠 `src as usize` 定位，
+/// 少一个槽位就是越界 panic，多一个就是恒 0 的幽灵桶。
+static NEED_FULL_SCAN_SET_BY: [AtomicU64; NEED_SCAN_SRC_ALL.len()] =
+    [const { AtomicU64::new(0) }; NEED_SCAN_SRC_ALL.len()];
 /// `NEED_FULL_SCAN` 被置回 false 的累计次数。
 ///
 /// 为什么需要：置位数回答不了「为什么它还 true」——可能是「刚置的」，
@@ -8505,7 +8709,69 @@ fn plan_targeted_stat(
 ///
 /// T1.1a：包一层增量段捕获的「回滚点」——刷新失败时把这轮已经记下的
 /// SET/DEL 全部丢弃（绝不能把没应用成功的变更写给读者）。
+///
+/// 需要知道**为什么**失败时用 [`refresh_in_place_verdict`]（`need_full_scan`
+/// 的归因就靠它）；本函数为了既有调用点保持 `bool` 签名不变。
 fn refresh_in_place(index: &mut Index, hint: Option<RefreshHint>, background: bool) -> bool {
+    refresh_in_place_verdict(index, hint, background).is_ok()
+}
+
+/// 「这一轮原地刷新为什么不可信」。
+///
+/// 为什么要把原因**带出来**而不是只返回 `false`：`refresh_dirty_only` 之前对
+/// 所有失败一视同仁地置 `NEED_FULL_SCAN`（来源 = `Other`），于是「预算打断（瞬时，
+/// 下一轮自己会好）」和「系统盘没就绪（确定性）」在 stats 里长得一模一样，
+/// 运维看到 `need_full_scan=true` 无法判断该不该管 —— v6.2.6 稳态 churn 下
+/// 反复翻转正是这么来的（详见 `NeedScanSrc::BudgetInterrupt`）。
+///
+/// 口径：只有**整轮作废**（索引内容一点没动）才算失败；`expand_drive_root_change`
+/// 部分失败但本轮其余目录刷新成功的情况仍是 `Ok`（它在内部单独置位并计数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshFail {
+    /// 一个本地盘都没枚举到（`local_drives()` 为空）。确定性失败。
+    NoDrives,
+    /// **墙钟预算打断**：本轮枚举没跑完，整轮作废、脏目录回队列。**瞬时**失败。
+    BudgetAbort,
+    /// 「这一轮会丢掉 >20% 条目」自保护（盘没就绪 / 权限 / 拔盘）。确定性失败。
+    MassiveDrop,
+    /// 盘根对账结果应用失败（`apply_direct_child_ops`）。确定性失败。
+    DriveRootApply,
+}
+
+impl RefreshFail {
+    /// 是否是**瞬时**失败：同一批脏目录下一轮就能做完（脏目录已回队列，不丢变更）。
+    ///
+    /// 只有预算打断属于这一类 —— 它量的是「这一轮枚举花了多久」，
+    /// 而下一轮预算会按 `2^streak` 放大（见 `round_budget_us`），所以必然收敛。
+    fn is_transient(self) -> bool {
+        matches!(self, RefreshFail::BudgetAbort)
+    }
+
+    /// 该失败对应的 `NEED_FULL_SCAN` 来源桶。
+    fn scan_src(self) -> NeedScanSrc {
+        match self {
+            RefreshFail::NoDrives => NeedScanSrc::DirtyRefreshFail,
+            RefreshFail::BudgetAbort => NeedScanSrc::BudgetInterrupt,
+            RefreshFail::MassiveDrop => NeedScanSrc::MassiveDrop,
+            RefreshFail::DriveRootApply => NeedScanSrc::DriveRootApplyFail,
+        }
+    }
+
+    /// impl 内部是否已经在同一次失败里置过 `NEED_FULL_SCAN`（调用方别再置一次）。
+    ///
+    /// `MassiveDrop` / `DriveRootApply` 在 `refresh_in_place_impl` 里就置了
+    /// （那里同时是「全盘巡路径」的唯一守卫，挪出去会让巡路径静默丢覆盖），
+    /// 调用方只负责把**没置过的**补上，避免同一个失败计两次。
+    fn already_marked_inside(self) -> bool {
+        matches!(self, RefreshFail::MassiveDrop | RefreshFail::DriveRootApply)
+    }
+}
+
+fn refresh_in_place_verdict(
+    index: &mut Index,
+    hint: Option<RefreshHint>,
+    background: bool,
+) -> Result<(), RefreshFail> {
     // R2：本轮刷新**自身**的真 CPU（Drop 时记账，覆盖 impl 的全部返回路径）。
     // R2d：`Drop` 里按线程局部 `IN_REFRESH_ROUND` 分流——轮内调用只记
     // `refresh_cpu_us`（轮级那笔已由 `RoundCpuGuard` 记过），轮外调用
@@ -8516,7 +8782,8 @@ fn refresh_in_place(index: &mut Index, hint: Option<RefreshHint>, background: bo
     STATS_REFRESH_INPLACE_CALLS.fetch_add(1, Ordering::Relaxed);
     let t_start = Instant::now();
     let mark = delta_mark();
-    let ok = refresh_in_place_impl(index, hint, background);
+    let verdict = refresh_in_place_impl(index, hint, background);
+    let ok = verdict.is_ok();
     if !ok {
         delta_rollback(mark);
     }
@@ -8535,15 +8802,25 @@ fn refresh_in_place(index: &mut Index, hint: Option<RefreshHint>, background: bo
             current_refresh_interval_ms(),
             ok
         );
+        // 失败原因单独一行（不动上面那行的字段顺序：别的任务/脚本按它 grep）。
+        if let Err(reason) = verdict {
+            eprintln!(
+                "[debug] refresh fail: reason={:?} transient={} dirty={} background={}",
+                reason,
+                reason.is_transient(),
+                dirty,
+                background
+            );
+        }
     }
-    ok
+    verdict
 }
 
 fn refresh_in_place_impl(
     index: &mut Index,
     hint: Option<RefreshHint>,
     background: bool,
-) -> bool {
+) -> Result<(), RefreshFail> {
     // T1.1b：大表走「只写 delta、不动 base」；小表仍整表重建（O(N) 在 10 万条以下更便宜，
     // 也让既有单测的合成小索引行为不变）。模式必须在动任何表之前确定。
     let delta_mode = delta_refresh_mode(index);
@@ -8553,7 +8830,7 @@ fn refresh_in_place_impl(
     if !delta_mode && !index.overlay.is_empty() {
         index.overlay = DeltaOverlay::default();
         index.fresh_unix = index.built_unix;
-        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::OverlayDropped);
         let _ = delta_take_local();
     }
     let t_start = Instant::now();
@@ -8574,7 +8851,7 @@ fn refresh_in_place_impl(
         .collect();
     if roots.is_empty() {
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-        return false;
+        return Err(RefreshFail::NoDrives);
     }
 
     // T1.3：盘根键（D:/）先展开成「具体直接子项」。盘根下直接建/删一个文件时，
@@ -8601,7 +8878,7 @@ fn refresh_in_place_impl(
                 }
             }
             if expand_failed {
-                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::DriveRootExpandFail);
             }
             Some(keys)
         }
@@ -8745,13 +9022,13 @@ fn refresh_in_place_impl(
         // 盘根对账只发现「直接文件增删改」时没有脏目录要枚举，定点更新在这里做。
         for diff in &root_diffs {
             if !apply_direct_child_ops(index, diff) {
-                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::DriveRootApplyFail);
                 STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-                return false;
+                return Err(RefreshFail::DriveRootApply);
             }
         }
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-        return true;
+        return Ok(());
     }
 
     let dirty_all: HashSet<&str> = dirty.iter().map(|(k, _)| k.as_str()).collect();
@@ -9032,7 +9309,11 @@ fn refresh_in_place_impl(
                 ROUND_ABORT_STREAK.load(Ordering::Relaxed)
             );
         }
-        return false;
+        // 注意：这里**不置** NEED_FULL_SCAN（旧实现由调用方一视同仁地置位，
+        // 于是瞬时打断被当成「索引不可信」，v6.2.6 的翻转就是这么来的）。
+        // 调用方按 `RefreshFail::BudgetAbort` 决定：连续 N 次才置位（见
+        // `dirty_refresh_nfs_strikes`），脏目录已回队列、built_unix 未推进 ⇒ 不丢变更。
+        return Err(RefreshFail::BudgetAbort);
     }
     if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
         eprintln!(
@@ -9196,11 +9477,12 @@ fn refresh_in_place_impl(
             );
             *index.items_mut() = old_items;
             *index.dirs_mut() = old_dirs;
-            if !root_diffs.is_empty() {
-                mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
-            }
+            // 一律置位（旧实现只在 `!root_diffs.is_empty()` 时置）：条目表丢掉 >20%
+            // 就是「索引不再可信」，与盘根对账有没有结果无关；不置的话巡路径会静默
+            // 保持「可信」而实际少了五分之一条目 ⇒ 零命中直接回「没有」（假阴性）。
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::MassiveDrop);
             STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-            return false;
+            return Err(RefreshFail::MassiveDrop);
         }
         // base 原样放回（delta 模式绝不重建条目表），变化只叠到内存覆盖层
         *index.items_mut() = old_items;
@@ -9250,7 +9532,7 @@ fn refresh_in_place_impl(
             // T1.1i：按本轮实际耗时调下一轮批大小（单轮目标 50 ms）。
             adapt_catchup_batch(elapsed_us);
         }
-        return true;
+        return Ok(());
     }
 
     // T1.1a（小表整表重建路径）：捕获本轮相对 base 的净变化（发布增量段用）。
@@ -9270,12 +9552,11 @@ fn refresh_in_place_impl(
         );
         *index.items_mut() = old_items;
         *index.dirs_mut() = old_dirs;
-        if !root_diffs.is_empty() {
-            // 盘根对账结果这次没应用上：必须让退避的全盘巡兜底，不能静默丢。
-            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
-        }
+        // 与 delta 路径同口径：丢 >20% 就一律置位（盘根对账有没有结果都一样）。
+        // 盘根对账结果这次也没应用上，全盘巡兜底，不能静默丢。
+        mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::MassiveDrop);
         STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-        return false;
+        return Err(RefreshFail::MassiveDrop);
     }
 
     let t_drop = t_start.elapsed().as_millis();
@@ -9451,9 +9732,9 @@ fn refresh_in_place_impl(
     // T1.3：盘根对账里的文件级增删改 / 被删子目录整棵丢弃（目录级已在上面枚举）。
     for diff in &root_diffs {
         if !apply_direct_child_ops(index, diff) {
-            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::Other);
+            mark_need_full_scan_src(Ordering::Relaxed, NeedScanSrc::DriveRootApplyFail);
             STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-            return false;
+            return Err(RefreshFail::DriveRootApply);
         }
     }
     index.built_unix = started;
@@ -9467,7 +9748,7 @@ fn refresh_in_place_impl(
         REPACK_PENDING.store(true, Ordering::Relaxed);
     }
     STATS_REFRESH_US.store(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
-    true
+    Ok(())
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -20078,12 +20359,16 @@ mod tests {
 
         let st = stats();
         // 各桶之和 == 总数（这条不变量比任何单桶都重要：漏一个来源就会不等）
-        let sum = st.need_full_scan_set_watch_overflow
-            + st.need_full_scan_set_watch_fail
-            + st.need_full_scan_set_watch_start_fail
-            + st.need_full_scan_set_watch_zero
-            + st.need_full_scan_set_usn_stale
-            + st.need_full_scan_set_other;
+        //
+        // 注意：**必须遍历 `NEED_SCAN_SRC_ALL`**，不能手写那几个桶相加。
+        // 这条断言曾经写成手加 6 个（WatchOverflow/WatchFail/WatchStartFail/WatchZero/
+        // UsnStale/Other），枚举扩到 17 个变体后它就必然失败——而这正是这条不变量
+        // 应该抓住的问题（「加变体时漏了一处」），修法是把加法也做成表驱动，
+        // 而不是把新桶再手工补进加法里（那样下次扩枚举还会漏）。
+        let sum: u64 = NEED_SCAN_SRC_ALL
+            .iter()
+            .map(|s| NEED_FULL_SCAN_SET_BY[*s as usize].load(Ordering::Relaxed))
+            .sum();
         assert_eq!(sum, st.need_full_scan_set_total, "分来源桶之和必须等于总数");
         assert_eq!(st.need_full_scan_set_total, base_total + 3);
         assert_eq!(st.need_full_scan_cleared_total, base_cleared + 1);
