@@ -560,6 +560,29 @@ static STATS_REFRESH_CPU_US: AtomicU64 = AtomicU64::new(0);
 static STATS_DIRS_ENUMERATED: AtomicU64 = AtomicU64::new(0);
 /// R2：实际枚举/stat 到的条目数（进程累计，含「目录自身也是条目」那一份）。
 static STATS_ENTRIES_ENUMERATED: AtomicU64 = AtomicU64::new(0);
+/// R2c：**轮级**刷新 CPU 微秒（进程累计，与 `refresh_rounds` 严格配对）。
+///
+/// 与 `STATS_REFRESH_CPU_US` 的分工（两个守卫取时方式必须完全一致，否则不能相减）：
+/// - `STATS_REFRESH_CPU_US`：在 `refresh_in_place` **入口**开守卫 ⇒ 覆盖**所有**调用点
+///   （`refresh_now_mode` 的整轮、`spawn_refresh_async` 的后台补轮、
+///   `live_drive_root_reconcile` 的盘根对账），是刷新的**总**成本；
+/// - 本字段：只在 `refresh_now_mode` 里开一个 `RoundCpuGuard` ⇒ 与 `refresh_rounds`
+///   的分子/分母**同口径**，得到的才是真正的「每轮成本」。
+///
+/// 验收用法（这正是必须补这两个计数器的原因）：
+/// - `ms_per_round     = (Δrefresh_round_cpu_us / 1000) / Δrefresh_rounds`；
+/// - `外注入 CPU       = Δrefresh_cpu_us − Δrefresh_round_cpu_us`
+///   （>0 ⇒ 分母之外还有别的 `refresh_in_place` 调用点，差值就是它们的成本）；
+/// - `平均每次 inplace = Δrefresh_cpu_us / Δrefresh_inplace_calls`。
+/// 只加本字段、不加 `STATS_REFRESH_INPLACE_CALLS`，「同一轮被调了几次」与
+/// 「每次多贵」这两种解释就分不开，所以两个必须成对加。
+static STATS_REFRESH_ROUND_CPU_US: AtomicU64 = AtomicU64::new(0);
+/// R2c：**所有** `refresh_in_place` 调用的累计次数（含后台补轮、盘根对账）。
+///
+/// 它把上面那个差值再拆一层：`Δrefresh_cpu_us / Δrefresh_inplace_calls` 是
+/// 「一次原地刷新平均多少 CPU」（与轮数无关）；`Δcalls / Δrounds` 是「一轮里平均
+/// 进了几次 `refresh_in_place`」。两者相乘即该窗口的刷新总成本。
+static STATS_REFRESH_INPLACE_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// R2：当前线程已消耗的 CPU 微秒（user+kernel）。
 ///
@@ -621,6 +644,39 @@ impl Drop for RefreshCpuGuard {
         let used = thread_cpu_us().saturating_sub(self.start_us);
         if used > 0 {
             STATS_REFRESH_CPU_US.fetch_add(used, Ordering::Relaxed);
+        }
+    }
+}
+
+/// R2c：**轮级**刷新 CPU 计时的 RAII 守卫。
+///
+/// 取时方式与 `RefreshCpuGuard` **完全相同**（同一个 `thread_cpu_us()` ⇒ 同一套
+/// `GetThreadTimes` 读法、同样的 100 ns→µs 换算、同样只算当前线程）。这是硬要求：
+/// 两个量要能相减（`外注入 CPU = Δrefresh_cpu_us − Δrefresh_round_cpu_us`），
+/// 取时口径差一点，差值就没有意义。
+///
+/// 与 `RefreshCpuGuard` 的关系：**写的是两个不同的原子，各记各的，不构成重复计数**。
+/// 内层 `refresh_in_place` 的 `RefreshCpuGuard` 照旧记 `refresh_cpu_us`（刷新总成本，
+/// 含后台补轮/盘根对账）；本守卫只包住 `refresh_now_mode` 的一整轮，记
+/// `refresh_round_cpu_us`（与 `refresh_rounds` 严格配对）。嵌套时两层都在跑，
+/// 但写的不是同一个计数器，所以「内层也计了」不等于「内层被计了两次」。
+struct RoundCpuGuard {
+    start_us: u64,
+}
+
+impl RoundCpuGuard {
+    fn new() -> Self {
+        Self {
+            start_us: thread_cpu_us(),
+        }
+    }
+}
+
+impl Drop for RoundCpuGuard {
+    fn drop(&mut self) {
+        let used = thread_cpu_us().saturating_sub(self.start_us);
+        if used > 0 {
+            STATS_REFRESH_ROUND_CPU_US.fetch_add(used, Ordering::Relaxed);
         }
     }
 }
@@ -2529,6 +2585,21 @@ pub struct IndexStats {
     pub dk_retry_iofail_attempts: u64,
     /// 阶段 A：`RUST_SEEK_DK_RETRY` 的生效值（false = 已回到「一律整份重写」的旧行为）。
     pub dk_retry_enabled: bool,
+    /// R2c：**轮级**刷新 CPU 微秒（进程累计，与 `refresh_rounds` 严格配对的分子）。
+    ///
+    /// 与 `refresh_cpu_us` 的差就是「口径缺陷」本身：
+    /// `外注入 CPU = Δrefresh_cpu_us − Δrefresh_round_cpu_us` —— 分母之外
+    /// （后台补轮 `spawn_refresh_async` / 盘根对账 `live_drive_root_reconcile`）
+    /// 的那部分成本，以前被混进 `refresh_cpu_us / refresh_rounds` 里，
+    /// 这正是 `ms_per_round` 在 300 s 窗口能抖到 ±248% 的第一条死因。
+    /// 验收用法：`ms_per_round = (Δrefresh_round_cpu_us / 1000) / Δrefresh_rounds`。
+    pub refresh_round_cpu_us: u64,
+    /// R2c：**所有** `refresh_in_place` 调用的累计次数（含后台补轮、盘根对账）。
+    ///
+    /// 用来把上一条的差值再拆一层：`Δrefresh_cpu_us / Δrefresh_inplace_calls`
+    /// = 「一次原地刷新平均多少 CPU」；`Δcalls / Δrounds` = 「一轮里平均调几次」。
+    /// 少了它就无法区分「轮数一样但每轮被调 3 次」与「每轮只调 1 次但单次更贵」。
+    pub refresh_inplace_calls: u64,
 }
 
 impl IndexStats {
@@ -2585,7 +2656,12 @@ impl IndexStats {
                 "\"dk_reason_overlay_limit\":{},\"dk_reason_escalate_base\":{},",
                 "\"dk_reason_unattributed\":{},",
                 "\"dk_retry_rebuild_total\":{},\"dk_retry_iofail_attempts\":{},",
-                "\"dk_retry_enabled\":{}}}"
+                "\"dk_retry_enabled\":{},",
+                // R2c：轮级 CPU 与 inplace 调用数。同一条约定——**只在末尾追加**，
+                // 既有字段的顺序/含义一律不动（mcp.rs 直接反序列化这个字符串）。
+                // 有了这两个数才能把 `refresh_cpu_us` 拆成
+                // 「每轮 CPU」+「外注入 CPU」，并算出「一次 inplace 平均多贵」。
+                "\"refresh_round_cpu_us\":{},\"refresh_inplace_calls\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2677,13 +2753,16 @@ impl IndexStats {
             self.dk_retry_rebuild_total,
             self.dk_retry_iofail_attempts,
             self.dk_retry_enabled,
+            // R2c：轮级 CPU / inplace 调用数（与上面 specifier 一一对应）。
+            self.refresh_round_cpu_us,
+            self.refresh_inplace_calls,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}\nwatch_overflow_total: {}\nwatch_fail_total: {}\nwatch_zero_total: {}\nneed_full_scan_set_total: {}\nneed_full_scan_cleared_total: {}\nneed_full_scan_set_watch_overflow: {}\nneed_full_scan_set_watch_fail: {}\nneed_full_scan_set_watch_start_fail: {}\nneed_full_scan_set_watch_zero: {}\nneed_full_scan_set_usn_stale: {}\nneed_full_scan_set_other: {}\nwatch_buffer_kb: {}\ndirs_enumerated_total: {}\nentries_enumerated_total: {}\nrefresh_cpu_us: {}\ndelta_need_compaction_reason: {}\ndk_reason_segments: {}\ndk_reason_bytes: {}\ndk_reason_identity: {}\ndk_reason_corrupt: {}\ndk_reason_iofail: {}\ndk_reason_nobase: {}\nuntrusted_sweep_total: {}\ncompact_entries_total: {}\ndk_reason_qos_retry: {}\ndk_reason_persist_fallback: {}\ndk_reason_overlay_limit: {}\ndk_reason_escalate_base: {}\ndk_reason_unattributed: {}\ndk_retry_rebuild_total: {}\ndk_retry_iofail_attempts: {}\ndk_retry_enabled: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}\nwatch_overflow_total: {}\nwatch_fail_total: {}\nwatch_zero_total: {}\nneed_full_scan_set_total: {}\nneed_full_scan_cleared_total: {}\nneed_full_scan_set_watch_overflow: {}\nneed_full_scan_set_watch_fail: {}\nneed_full_scan_set_watch_start_fail: {}\nneed_full_scan_set_watch_zero: {}\nneed_full_scan_set_usn_stale: {}\nneed_full_scan_set_other: {}\nwatch_buffer_kb: {}\ndirs_enumerated_total: {}\nentries_enumerated_total: {}\nrefresh_cpu_us: {}\ndelta_need_compaction_reason: {}\ndk_reason_segments: {}\ndk_reason_bytes: {}\ndk_reason_identity: {}\ndk_reason_corrupt: {}\ndk_reason_iofail: {}\ndk_reason_nobase: {}\nuntrusted_sweep_total: {}\ncompact_entries_total: {}\ndk_reason_qos_retry: {}\ndk_reason_persist_fallback: {}\ndk_reason_overlay_limit: {}\ndk_reason_escalate_base: {}\ndk_reason_unattributed: {}\ndk_retry_rebuild_total: {}\ndk_retry_iofail_attempts: {}\ndk_retry_enabled: {}\nrefresh_round_cpu_us: {}\nrefresh_inplace_calls: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2774,6 +2853,8 @@ impl IndexStats {
             self.dk_retry_rebuild_total,
             self.dk_retry_iofail_attempts,
             self.dk_retry_enabled,
+            self.refresh_round_cpu_us,
+            self.refresh_inplace_calls,
         )
     }
 }
@@ -2917,6 +2998,9 @@ pub fn stats() -> IndexStats {
         dk_retry_rebuild_total: STATS_DK_REBUILD.load(Ordering::Relaxed),
         dk_retry_iofail_attempts: STATS_DK_IOFAIL_ATTEMPTS.load(Ordering::Relaxed),
         dk_retry_enabled: dk_retry_enabled(),
+        // R2c：轮级 CPU 与 inplace 调用数（追加在末尾，不改既有字段语义）。
+        refresh_round_cpu_us: STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed),
+        refresh_inplace_calls: STATS_REFRESH_INPLACE_CALLS.load(Ordering::Relaxed),
     }
 }
 
@@ -3904,6 +3988,15 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
     }
     // T1.1k：可观测性 —— 这一轮真的跑了，记下它是不是消化轮（积压 > 一批）。
     STATS_REFRESH_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    // R2c：本轮的**轮级** CPU（与上面那次 +1 严格配对）。放在 `fetch_add` 之后、
+    // 真正干活之前：从这行到函数返回（含后台补轮/全盘巡的派发）都算进这一轮。
+    //
+    // 为什么另开一个守卫、而不是把 `refresh_in_place` 入口处（L7910 附近）的
+    // `RefreshCpuGuard` 上移到这里：上移会把 `spawn_refresh_async` 的后台补轮和
+    // `live_drive_root_reconcile` 的盘根对账的真实成本**从分子里删掉**——那恰恰是
+    // 要量化出来的「外注入 CPU」，删了指标会假性变好。
+    // 两个守卫写不同的原子（`refresh_cpu_us` / `refresh_round_cpu_us`），互不覆盖。
+    let _round_cpu = RoundCpuGuard::new();
     let backlog_at_entry = pending_backlog();
     if backlog_at_entry > catchup_batch_limit_for(backlog_at_entry) {
         STATS_DRAIN_ROUNDS.fetch_add(1, Ordering::Relaxed);
@@ -7908,6 +8001,9 @@ fn plan_targeted_stat(
 fn refresh_in_place(index: &mut Index, hint: Option<RefreshHint>, background: bool) -> bool {
     // R2：本轮刷新**自身**的真 CPU（Drop 时记账，覆盖 impl 的全部返回路径）。
     let _refresh_cpu = RefreshCpuGuard::new();
+    // R2c：调用计数。与 `refresh_cpu_us` 同口径（同一个入口、同样覆盖全部调用点：
+    // 整轮刷新 / 后台补轮 / 盘根对账），相除即「一次原地刷新平均多少 CPU」。
+    STATS_REFRESH_INPLACE_CALLS.fetch_add(1, Ordering::Relaxed);
     let t_start = Instant::now();
     let mark = delta_mark();
     let ok = refresh_in_place_impl(index, hint, background);
@@ -21401,6 +21497,165 @@ mod tests {
         }
         let after = STATS_REFRESH_CPU_US.load(Ordering::Relaxed);
         assert!(after > before, "忙等 30 ms 必须记到 CPU：{before} -> {after}");
+    }
+
+    // ---------- R2c：轮级 CPU 与 inplace 调用数（修正 ms_per_round 的口径） ----------
+
+    /// R2c：两个新字段必须出现在 JSON 与逐行输出里、都是数字，且**追加在既有末尾字段之后**。
+    ///
+    /// 为什么必须断言「位置」：`mcp.rs` 直接 `serde_json::from_str` 这个字符串，
+    /// 追加字段时少一个 `{}` / 多一个逗号只会在运行时才炸；新字段插进中间还会让
+    /// GUI/MCP 面板对既有字段的假设失效。这里一次真解析兜住这两类错。
+    #[test]
+    fn r2c_round_cpu_and_inplace_calls_are_exposed() {
+        let st = stats();
+        let json = st.to_json();
+        let lines = st.to_lines();
+        let keys = ["refresh_round_cpu_us", "refresh_inplace_calls"];
+        for key in keys {
+            assert!(
+                json.contains(&format!("\"{key}\":")),
+                "JSON 必须暴露 {key}：{json}"
+            );
+            assert!(
+                lines.contains(&format!("\n{key}: ")),
+                "逐行输出必须带 {key}"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&json).expect("to_json 必须是合法 JSON");
+        for key in keys {
+            assert!(
+                v.get(key).and_then(|x| x.as_u64()).is_some(),
+                "{key} 必须是数字：{json}"
+            );
+        }
+        let old_tail = json
+            .find("\"dk_retry_enabled\":")
+            .expect("既有末尾字段应在 JSON 里");
+        for key in keys {
+            let at = json
+                .find(&format!("\"{key}\":"))
+                .expect("新字段应在 JSON 里");
+            assert!(
+                at > old_tail,
+                "新字段必须追加在既有末尾字段之后（不得插进中间）：{json}"
+            );
+        }
+        // 与静态量同源：只允许「快照取完之后又涨了」，不允许快照比静态量还大。
+        assert!(st.refresh_round_cpu_us <= STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed));
+        assert!(st.refresh_inplace_calls <= STATS_REFRESH_INPLACE_CALLS.load(Ordering::Relaxed));
+    }
+
+    /// R2c：`RoundCpuGuard` 必须记**线程 CPU** —— 忙等要进账，`sleep` 不许进账（那是墙钟）。
+    ///
+    /// 与 R2 的 `RefreshCpuGuard` 测试同一写法、同一粒度假设（Windows 线程时间片记账
+    /// 约 15.6 ms，故忙等取 30 ms）。两个方向都断言才说明它记的不是 `Instant` 墙钟：
+    /// 只断言「忙等会涨」的话，一个墙钟实现也能过。
+    #[cfg(windows)]
+    #[test]
+    fn r2c_round_cpu_guard_counts_thread_cpu_not_wall_clock() {
+        // 与唯一另一条会推进 `STATS_REFRESH_ROUND_CPU_US` 的用例（走 `refresh_now_mode`
+        // 的巡盘用例）串行：它持同一把锁，否则并行测试线程会把「不许涨」的断言搅成偶发失败。
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed);
+        {
+            let _guard = RoundCpuGuard::new();
+            let t = Instant::now();
+            let mut acc = 0u64;
+            while t.elapsed() < Duration::from_millis(30) {
+                acc = acc.wrapping_add(std::hint::black_box(3));
+            }
+            std::hint::black_box(acc);
+        }
+        let after = STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed);
+        assert!(
+            after > before,
+            "忙等 30 ms 必须记到轮级 CPU：{before} -> {after}"
+        );
+
+        // 反向：睡 30 ms 墙钟几乎不耗线程 CPU ⇒ 最多记到记账粒度内的零头，
+        // 绝不能像墙钟口径那样记满 30_000 µs。
+        let before_sleep = after;
+        {
+            let _guard = RoundCpuGuard::new();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let after_sleep = STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed);
+        let slept = after_sleep.saturating_sub(before_sleep);
+        assert!(
+            slept < 5_000,
+            "守卫必须记线程 CPU 而不是墙钟：只睡了 30 ms 却记了 {slept} µs"
+        );
+    }
+
+    /// R2c：③ 互不干扰 + ④ 调用计数。直接调一次 `refresh_in_place`：
+    /// `refresh_inplace_calls` 必须 +1，而 `refresh_round_cpu_us` **一次都不许动**
+    /// （它只在 `refresh_now_mode` 里记账）。
+    ///
+    /// 关于「`refresh_cpu_us` 涨了」的证据：这条用例里的真实 `refresh_in_place` 只花
+    /// 几十 µs，**低于 Windows 约 15.6 ms 的线程时间片记账粒度**，所以「单次微小刷新
+    /// 一定让计数器 +1」物理上做不到（既有 `RefreshCpuGuard` 测试取 30 ms 忙等是同一原因）。
+    /// 因此拆成两段：真实刷新证明「调用计数涨、轮级不涨」，紧接一个**同一守卫、同一
+    /// `thread_cpu_us` 口径**的忙等证明「`refresh_cpu_us` 这条链真的会涨」。
+    #[test]
+    fn r2c_inplace_call_counted_but_round_cpu_untouched() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 隔离 LOCALAPPDATA：刷新可能落盘 delta，绝不能写真实的 %LOCALAPPDATA%\rust-seek。
+        let iso = t11x_tmp("r2c-inplace-iso");
+        let iso_str = iso.to_str().unwrap().to_string();
+        let _env = EnvGuard::set("LOCALAPPDATA", &iso_str);
+
+        let root = t13_temp_root("r2c-inplace");
+        std::fs::write(root.join("keep.txt"), "k").unwrap();
+        let root_key = normalize_dir_key(&key_of_path(&root));
+        let mut index = big_index(&root, DELTA_REFRESH_MIN_ITEMS);
+        assert!(delta_refresh_mode(&index), "沿用既有集成夹具：delta 模式");
+        let _ = delta_take_local();
+        std::fs::write(root.join("fresh.txt"), "f").unwrap();
+
+        let calls_before = STATS_REFRESH_INPLACE_CALLS.load(Ordering::Relaxed);
+        let round_before = STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed);
+        let cpu_before = STATS_REFRESH_CPU_US.load(Ordering::Relaxed);
+        assert!(
+            refresh_in_place(
+                &mut index,
+                Some(RefreshHint::dirs_only(vec![root_key.clone()])),
+                false
+            ),
+            "前置条件：这一次原地刷新必须成功"
+        );
+        let calls_after = STATS_REFRESH_INPLACE_CALLS.load(Ordering::Relaxed);
+        assert!(
+            calls_after > calls_before,
+            "每次 refresh_in_place 必须 +1：{calls_before} -> {calls_after}"
+        );
+
+        // 「refresh_cpu_us 会涨」的证据段：与产品路径同一个守卫、同一个取时函数。
+        {
+            let _cpu = RefreshCpuGuard::new();
+            let t = Instant::now();
+            let mut acc = 0u64;
+            while t.elapsed() < Duration::from_millis(30) {
+                acc = acc.wrapping_add(std::hint::black_box(3));
+            }
+            std::hint::black_box(acc);
+        }
+        let cpu_after = STATS_REFRESH_CPU_US.load(Ordering::Relaxed);
+        assert!(
+            cpu_after > cpu_before,
+            "刷新总 CPU 必须记到线程 CPU：{cpu_before} -> {cpu_after}"
+        );
+
+        // ③ 互不干扰：上面整段（一次真实 inplace + 一次 RefreshCpuGuard 忙等）跑完，
+        // 轮级计数器必须一次都没动 —— 两个守卫写的是不同原子，各记各的。
+        let round_after = STATS_REFRESH_ROUND_CPU_US.load(Ordering::Relaxed);
+        assert_eq!(
+            round_after, round_before,
+            "轮级 CPU 只能由 refresh_now_mode 推进；直接调 refresh_in_place 不许进账"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&iso);
     }
 
     /// R2b：`note_dk` 的映射表 + 字段必须进 JSON/逐行输出。
