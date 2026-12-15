@@ -1,6 +1,6 @@
 [package]
 name = "rust-seek"
-version = "6.2.4"
+version = "6.2.5"
 edition = "2021"
 description = "A high-performance file and text search tool"
 
