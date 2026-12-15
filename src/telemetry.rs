@@ -63,6 +63,70 @@ pub fn cpu_pct_delta(prev: &CpuTimes, cur: &CpuTimes) -> f32 {
     pct.clamp(0.0, 100.0) as f32
 }
 
+/// 两次 `GetSystemTimes` 采样之间的**总时间增量**（kernel+user，100 ns tick）。
+///
+/// 这个量就是「墙钟 × 逻辑核数」的机器口径：`GetSystemTimes` 的 `kernel` 已含 idle，
+/// 且是**所有处理器累加**的，所以它既是整机 CPU 的分母，也是「自身占整机」的分母。
+/// 用同一个分母，`cpu_pct - self_cpu_pct` 才是自洽的减法（两套不同分母相减会失真）。
+pub fn cpu_total_delta(prev: &CpuTimes, cur: &CpuTimes) -> u64 {
+    cur.kernel
+        .saturating_sub(prev.kernel)
+        .saturating_add(cur.user.saturating_sub(prev.user))
+}
+
+/// 进程**自身** CPU 累计时间（Windows `GetProcessTimes` 的 100 ns tick）。
+///
+/// 与 [`CpuTimes`] 的口径差异：这里的 `kernel` **不含** idle（没有「进程空闲时间」
+/// 这种量），所以自身忙时间就是 `kernel + user`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcCpuTimes {
+    /// 内核态累计（不含 idle）
+    pub kernel: u64,
+    /// 用户态累计
+    pub user: u64,
+    /// 采样时刻（进程内单调毫秒），只用于诊断/差分追溯，不参与占比计算
+    pub mono_ms: u64,
+}
+
+impl ProcCpuTimes {
+    /// 自身累计 CPU 时间（kernel + user，100 ns tick）。
+    pub fn busy_ticks(&self) -> u64 {
+        self.kernel.saturating_add(self.user)
+    }
+}
+
+/// 纯函数：自身 CPU 时间增量 ÷ 整机总时间增量 → 自身占整机百分比（0–100）。
+///
+/// 等价于「进程 user+kernel 差分 ÷ 墙钟 ÷ 核数 × 100」：`GetSystemTimes` 的总增量
+/// 就是墙钟 × 逻辑核数（见 [`cpu_total_delta`]），解析解相同，但直接复用整机 CPU
+/// 的**同一个分母**，不会因为两套独立计时口径引入系统偏差。
+///
+/// 边界：分母为 0（同一时刻两次采样 / 首次采样）或增量倒退（API 异常）一律返回 0.0
+/// —— **0 表示「不扣减」**，恰好退化成没有自身 CPU 这个概念时的旧行为，绝不 panic、
+/// 也绝不因为测不到就误判成「外部很忙」或「外部很闲」。
+pub fn self_cpu_pct_from_ticks(prev: &ProcCpuTimes, cur: &ProcCpuTimes, total_ticks: u64) -> f32 {
+    if total_ticks == 0 {
+        return 0.0;
+    }
+    let busy = cur.busy_ticks().saturating_sub(prev.busy_ticks());
+    if busy == 0 {
+        return 0.0;
+    }
+    let pct = (busy as f64 * 100.0) / total_ticks as f64;
+    pct.clamp(0.0, 100.0) as f32
+}
+
+/// 逻辑核数（首次调用缓存；取不到按 1 处理——只用于纯文档/诊断口径，不参与判定）。
+pub fn cpu_cores() -> u32 {
+    static CORES: OnceLock<u32> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
 // ---------- 分类阈值（集中在这里，T2.2 调参只改常量） ----------
 
 /// Freeze：CPU 利用率达到这个百分比（`>=`）。
@@ -192,6 +256,16 @@ impl std::fmt::Display for Level {
 pub struct SystemSample {
     /// 全系统 CPU 利用率 0–100（首次采样无基准时为 0）
     pub cpu_pct: f32,
+    /// **本进程自身** CPU 占整机的百分比 0–100（与 [`cpu_pct`](Self::cpu_pct) 同一口径、
+    /// 同一分母，因此 `cpu_pct - self_cpu_pct` 就是「外部进程占用」）。
+    ///
+    /// 为什么要这个字段（2026-12-15 生产 `qos.json` 实测）：Turbo 档 `pace_factor = 0`
+    /// 意味着后台巡盘/维护**完全不限速**，于是「进 Turbo → 自身把整机抬到 18~30% →
+    /// 按整机 CPU 判「忙起来了」→ 退出 Turbo → 自身降速 → 整机回落 → 冷却到期再进」
+    /// 构成自激极限环。把自家贡献从判据里扣掉，才能让「外部是否真的忙」成为唯一依据。
+    ///
+    /// 取不到时恒为 **0.0**（保守：0 表示「不扣减」，行为退化成没有这个字段的旧实现）。
+    pub self_cpu_pct: f32,
     /// 可用物理内存占比 0–100（取不到时 100，避免误判成内存紧张）
     pub mem_avail_pct: f32,
     /// 是否接交流电（取不到时按 true，避免误判成电池供电而降档）
@@ -212,11 +286,12 @@ impl SystemSample {
     pub fn to_json(&self) -> String {
         format!(
             concat!(
-                "{{\"cpu_pct\":{:.1},\"mem_avail_pct\":{:.1},\"on_ac_power\":{},",
-                "\"battery_pct\":{},\"idle_secs\":{},\"fullscreen\":{},",
+                "{{\"cpu_pct\":{:.1},\"self_cpu_pct\":{:.1},\"mem_avail_pct\":{:.1},",
+                "\"on_ac_power\":{},\"battery_pct\":{},\"idle_secs\":{},\"fullscreen\":{},",
                 "\"sampled_mono_ms\":{},\"level\":\"{}\"}}"
             ),
             self.cpu_pct,
+            self.self_cpu_pct,
             self.mem_avail_pct,
             self.on_ac_power,
             match self.battery_pct {
@@ -234,11 +309,12 @@ impl SystemSample {
     pub fn to_lines(&self) -> String {
         format!(
             concat!(
-                "cpu_pct: {:.1}\nmem_avail_pct: {:.1}\non_ac_power: {}\n",
+                "cpu_pct: {:.1}\nself_cpu_pct: {:.1}\nmem_avail_pct: {:.1}\non_ac_power: {}\n",
                 "battery_pct: {}\nidle_secs: {}\nfullscreen: {}\n",
                 "sampled_mono_ms: {}\nlevel: {}"
             ),
             self.cpu_pct,
+            self.self_cpu_pct,
             self.mem_avail_pct,
             self.on_ac_power,
             match self.battery_pct {
@@ -312,16 +388,20 @@ pub fn level_for(s: &SystemSample) -> Level {
 /// 上一次 CPU 累计时间（进程内全局）。首次采样没有基准，返回 CPU 0。
 static LAST_CPU: Mutex<Option<CpuTimes>> = Mutex::new(None);
 
+/// 上一次「自身 CPU 累计时间」（进程内全局）。首次采样没有基准，返回 0。
+static LAST_PROC_CPU: Mutex<Option<ProcCpuTimes>> = Mutex::new(None);
+
 /// 采样一次。任何系统调用失败都会降级成默认值，绝不 panic。
 ///
-/// 采样成本：约 6 次系统调用，无分配、无睡眠、无锁竞争（除 CPU 差分的一把
-/// 短锁）；目标 < 50 µs/次。CPU 字段依赖上一次采样，同一进程里**第二次起**
-/// 才有意义（`idle`/`kernel`/`user` 累计时间的差分）。
+/// 采样成本：约 7 次系统调用，无分配、无睡眠、无锁竞争（除 CPU 差分的两把短锁）；
+/// 目标 < 50 µs/次。CPU 字段依赖上一次采样，同一进程里**第二次起**才有意义
+/// （`idle`/`kernel`/`user` 累计时间的差分），`self_cpu_pct` 同理。
 pub fn sample() -> SystemSample {
     let sampled_mono_ms = monotonic_ms();
-    let cpu_pct = match win::cpu_times() {
+    // (整机 CPU, 整机总时间增量): 后者是 self_cpu_pct 的分母，必须与 cpu_pct 同源。
+    let (cpu_pct, system_total_ticks) = match win::cpu_times() {
         Some(cur) => update_cpu(cur),
-        None => 0.0,
+        None => (0.0, 0),
     };
     // 取不到内存信息时按 100% 可用处理：宁可少降档，也不误判成内存紧张
     let mem_avail_pct = win::mem_avail_pct().unwrap_or(100.0);
@@ -329,8 +409,20 @@ pub fn sample() -> SystemSample {
     let (on_ac_power, battery_pct) = win::power().unwrap_or((true, None));
     let idle_secs = win::idle_secs().unwrap_or(0);
     let fullscreen = win::fullscreen();
+    let self_cpu_pct = match win::process_cpu_times() {
+        // 整机分母不可用（首次采样 / GetSystemTimes 失败）时**不扣减**：此时 cpu_pct
+        // 本身也必然是 0，若还给出非零 self 就会算出「外部 = 0」而把 Turbo 卡住。
+        Some(cur) if system_total_ticks > 0 => update_self_cpu(cur, system_total_ticks),
+        Some(cur) => {
+            // 只更新基准（避免下一轮用太旧的差分），本轮按「不扣减」上报
+            *LAST_PROC_CPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(cur);
+            0.0
+        }
+        None => 0.0,
+    };
     SystemSample {
         cpu_pct,
+        self_cpu_pct,
         mem_avail_pct,
         on_ac_power,
         battery_pct,
@@ -444,12 +536,26 @@ pub fn state_persist_due(now_ms: u64) -> bool {
         .due(now_ms)
 }
 
-/// 更新进程内 CPU 基准并返回本次利用率。锁中毒不 panic：取回内部值继续用
-/// （遥测不该因为别的线程 panic 一次就永久失效）。
-fn update_cpu(cur: CpuTimes) -> f32 {
+/// 更新进程内 CPU 基准并返回 `(本次利用率, 本次整机总时间增量)`。锁中毒不 panic：
+/// 取回内部值继续用（遥测不该因为别的线程 panic 一次就永久失效）。
+fn update_cpu(cur: CpuTimes) -> (f32, u64) {
     let mut slot = LAST_CPU.lock().unwrap_or_else(|e| e.into_inner());
+    let (pct, total) = match slot.as_ref() {
+        Some(prev) => (cpu_pct_delta(prev, &cur), cpu_total_delta(prev, &cur)),
+        None => (0.0, 0),
+    };
+    *slot = Some(cur);
+    (pct, total)
+}
+
+/// 更新「自身 CPU」基准并返回本次自身占整机百分比（0–100）。
+///
+/// `total_ticks` 必须是与 `cpu_pct` 同源的整机总时间增量（见 [`cpu_total_delta`]）；
+/// 调用方保证它 > 0。锁中毒同样不 panic。
+fn update_self_cpu(cur: ProcCpuTimes, total_ticks: u64) -> f32 {
+    let mut slot = LAST_PROC_CPU.lock().unwrap_or_else(|e| e.into_inner());
     let pct = match slot.as_ref() {
-        Some(prev) => cpu_pct_delta(prev, &cur),
+        Some(prev) => self_cpu_pct_from_ticks(prev, &cur, total_ticks),
         None => 0.0,
     };
     *slot = Some(cur);
@@ -470,7 +576,8 @@ pub fn monotonic_ms() -> u64 {
 #[cfg(windows)]
 mod win {
     use super::{
-        is_real_fullscreen, CpuTimes, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        is_real_fullscreen, monotonic_ms, CpuTimes, ProcCpuTimes, QUNS_BUSY,
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, RECT};
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -478,7 +585,7 @@ mod win {
         GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessIoCounters, GetSystemTimes, IO_COUNTERS,
+        GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, GetSystemTimes, IO_COUNTERS,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE};
@@ -622,6 +729,41 @@ mod win {
         }
     }
 
+    /// 进程自身累计 CPU 时间（`GetProcessTimes` 的 kernel+user）；失败返回 None。
+    ///
+    /// 给「自家维护把自己踢出 Turbo」这个自激极限环用（见 `SystemSample::self_cpu_pct`）。
+    /// `GetProcessTimes` 给的是**绝对 CPU 时间**（100 ns tick），与睿频/降频无关——
+    /// 这正是它适合做占比、而不适合用墙钟反推的原因。返回的是累计值，调用方必须差分。
+    pub(super) fn process_cpu_times() -> Option<ProcCpuTimes> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut creation = zero;
+        let mut exit = zero;
+        let mut kernel = zero;
+        let mut user = zero;
+        // SAFETY: 四个出参都是本地栈上、长度正确的 FILETIME；
+        // GetCurrentProcess() 返回的伪句柄恒有效，无需关闭。
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(ProcCpuTimes {
+            kernel: filetime_to_u64(kernel),
+            user: filetime_to_u64(user),
+            mono_ms: monotonic_ms(),
+        })
+    }
+
     /// 前台窗口的几何事实：`(是否铺满所在监视器, 是否 shell/桌面窗口)`。
     ///
     /// 返回 `None` = 取不到可信信息（无前台窗口 / 窗口不可见 / 任一 API 失败）。
@@ -724,7 +866,7 @@ mod win {
 #[cfg(not(windows))]
 #[allow(dead_code)] // 非 Windows 上这些实现只用于保证可编译，没有调用者
 mod win {
-    use super::CpuTimes;
+    use super::{CpuTimes, ProcCpuTimes};
 
     pub(super) fn cpu_times() -> Option<CpuTimes> {
         None
@@ -751,6 +893,11 @@ mod win {
     pub(super) fn process_write_bytes() -> Option<u64> {
         None
     }
+    /// 非 Windows 没有 `GetProcessTimes`：返回 None ⇒ `self_cpu_pct` 恒 0.0
+    /// ⇒ 退出判据退化成「只看整机 CPU」的旧行为（保守，不 panic）。
+    pub(super) fn process_cpu_times() -> Option<ProcCpuTimes> {
+        None
+    }
 }
 
 // ---------- 单测 ----------
@@ -763,6 +910,7 @@ mod tests {
     fn neutral() -> SystemSample {
         SystemSample {
             cpu_pct: 0.0,
+            self_cpu_pct: 0.0,
             mem_avail_pct: 50.0,
             on_ac_power: true,
             battery_pct: Some(100),
@@ -773,7 +921,6 @@ mod tests {
     }
 
     // --- cpu_pct_delta：3 组边界 ---
-
     #[test]
     fn cpu_delta_half_busy() {
         // 已知增量：idle 100 / 总时间 200 → 忙 100 → 50%
@@ -822,6 +969,138 @@ mod tests {
             user: 50,
         };
         assert_eq!(cpu_pct_delta(&t, &older), 0.0);
+    }
+
+    // --- 自身 CPU 占比（自激极限环的前提测量） ---
+
+    /// `cpu_total_delta` 必须等于「kernel 增量 + user 增量」，且**不**重复加 idle。
+    #[test]
+    fn cpu_total_delta_excludes_idle_double_count() {
+        let prev = CpuTimes {
+            idle: 1_000,
+            kernel: 2_000, // 含 idle
+            user: 500,
+        };
+        let cur = CpuTimes {
+            idle: 1_500,
+            kernel: 2_800, // 增量 800（其中 idle 增量 500）
+            user: 900,     // 增量 400
+        };
+        // 总时间增量 = kernel 800 + user 400 = 1200（**不能**再 + idle 的 500）
+        assert_eq!(cpu_total_delta(&prev, &cur), 1_200);
+        // 与 cpu_pct_delta 的分母一致：忙 700 / 总 1200
+        let pct = cpu_pct_delta(&prev, &cur);
+        assert!((pct - 58.333).abs() < 0.01, "got {pct}");
+    }
+
+    /// 纯函数真值表：自身占比 = 自身增量 ÷ 整机总增量，等价于「÷ 墙钟 ÷ 核数」。
+    #[test]
+    fn self_cpu_pct_truth_table() {
+        let prev = ProcCpuTimes {
+            kernel: 0,
+            user: 0,
+            mono_ms: 1_000,
+        };
+        // 10 个核、1 s 墙钟 ⇒ 整机总增量 = 1 s × 10 核 = 10^7 × 10 tick…
+        // 用「1 s 墙钟 × 4 核」这个口径直接算：10e6 tick × 4 = 4e7。
+        let total_1s_4c: u64 = 10_000_000 * 4;
+        // 自身用了 1 s CPU（= 整机的 1/4）→ 25%
+        let cur = ProcCpuTimes {
+            kernel: 7_000_000,
+            user: 3_000_000,
+            mono_ms: 2_000,
+        };
+        let pct = self_cpu_pct_from_ticks(&prev, &cur, total_1s_4c);
+        assert!((pct - 25.0).abs() < 0.01, "got {pct}");
+        // 同一组数按「墙钟 ÷ 核数」解析解：1e7 / (1e6 tick/100ms?) 等价性交叉验证
+        let wall_ticks = 10_000_000u64; // 1 s
+        let cores = 4u64;
+        let by_wall = (10_000_000f64 * 100.0) / (wall_ticks * cores) as f64;
+        assert!((pct as f64 - by_wall).abs() < 1e-6, "{pct} vs {by_wall}");
+
+        // 自身用满 4 核 1 s = 整机 100%
+        let full = ProcCpuTimes {
+            kernel: 30_000_000,
+            user: 10_000_000,
+            mono_ms: 2_000,
+        };
+        assert!((self_cpu_pct_from_ticks(&prev, &full, total_1s_4c) - 100.0).abs() < 0.01);
+
+        // 边界：分母 0（首次采样/同一时刻）、自身增量为 0、计数器倒退 → 一律 0.0
+        assert_eq!(self_cpu_pct_from_ticks(&prev, &cur, 0), 0.0);
+        assert_eq!(self_cpu_pct_from_ticks(&prev, &prev, total_1s_4c), 0.0);
+        assert_eq!(self_cpu_pct_from_ticks(&cur, &prev, total_1s_4c), 0.0);
+
+        // 自身增量 > 分母（异常输入，例如分母按错误的核数算）：截断到 100，不出界
+        let huge = ProcCpuTimes {
+            kernel: 100_000_000,
+            user: 0,
+            mono_ms: 2_000,
+        };
+        let pct = self_cpu_pct_from_ticks(&prev, &huge, total_1s_4c);
+        assert_eq!(pct, 100.0);
+        assert!((0.0..=100.0).contains(&pct));
+    }
+
+    /// 真实采样冒烟：`self_cpu_pct` 在 0–100，且不会超过整机 CPU（同一分母的必然结果）。
+    #[test]
+    fn sample_self_cpu_is_bounded_and_below_machine() {
+        let _ = sample(); // 建基准
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let s = sample();
+        println!(
+            "self_cpu smoke: cpu_pct={:.1} self_cpu_pct={:.1} cores={}",
+            s.cpu_pct,
+            s.self_cpu_pct,
+            cpu_cores()
+        );
+        assert!(
+            (0.0..=100.0).contains(&s.self_cpu_pct),
+            "self_cpu_pct 越界: {}",
+            s.self_cpu_pct
+        );
+        // 同一分母 ⇒ 自身占比不可能超过整机忙占比（并行测试下留 5 个点的抖动余量：
+        // 两次采样之间 CPU 可能刚好掉下去，属于测量噪声，不是语义错误）
+        assert!(
+            s.self_cpu_pct <= s.cpu_pct + 5.0,
+            "自身 {:?} 不可能远超整机 {:?}",
+            s.self_cpu_pct,
+            s.cpu_pct
+        );
+    }
+
+    /// 实测「自身 CPU」确实能测出来：本进程烧 300 ms CPU（单线程，32 核机器上约 1/32
+    /// ≈ 3%），两次采样之间必须出现**非零**自身占比。
+    ///
+    /// 这条测的是「测量链路真的通」——如果 `GetProcessTimes` 拿错字段（例如把 creation
+    /// time 当 CPU 时间）或者差分算错，占比会恒为 0，那整个修复就会静默失效。
+    /// 断言取下限 0.2%（远低于 3%，留足并行测试的噪声余量），只证明「非零且有量级」。
+    #[test]
+    fn sample_self_cpu_detects_own_cpu_burn() {
+        // 先建基准：首次采样没有差分可用（也顺便证明「首次为 0」这条不变量）
+        let _ = sample();
+        // 烧 300 ms：单线程空转，只消耗本进程 user 时间
+        let t0 = std::time::Instant::now();
+        let mut acc: u64 = 0;
+        while t0.elapsed() < std::time::Duration::from_millis(300) {
+            for i in 0..10_000u64 {
+                acc = acc.wrapping_add(i ^ acc.rotate_left(7));
+            }
+        }
+        let s = sample();
+        println!(
+            "self_cpu burn: cpu_pct={:.1} self_cpu_pct={:.1} cores={} (acc={})",
+            s.cpu_pct,
+            s.self_cpu_pct,
+            cpu_cores(),
+            acc & 1
+        );
+        assert!(
+            s.self_cpu_pct > 0.2,
+            "本进程烧了 300 ms CPU，自身占比却是 {}（测量链路失效）",
+            s.self_cpu_pct
+        );
+        assert!((0.0..=100.0).contains(&s.self_cpu_pct));
     }
 
     // --- level_for：四档各 2 个边界 ---
@@ -962,6 +1241,7 @@ mod tests {
     fn json_exposes_all_fields_and_level() {
         let s = SystemSample {
             cpu_pct: 12.34,
+            self_cpu_pct: 3.21,
             mem_avail_pct: 42.0,
             on_ac_power: true,
             battery_pct: Some(88),
@@ -972,6 +1252,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s.to_json()).expect("valid json");
         for key in [
             "cpu_pct",
+            "self_cpu_pct",
             "mem_avail_pct",
             "on_ac_power",
             "battery_pct",
@@ -984,6 +1265,8 @@ mod tests {
         }
         assert_eq!(v["on_ac_power"], true);
         assert_eq!(v["battery_pct"], 88);
+        // 自身 CPU 必须真的出现在 qos.json 里（事后判定自激极限环的唯一依据）
+        assert_eq!(v["self_cpu_pct"], 3.2); // 序列化保留 1 位小数
         assert_eq!(v["level"], level_for(&s).as_str());
         assert_eq!(v["level"], "balanced");
 
@@ -998,8 +1281,9 @@ mod tests {
     fn lines_have_key_value_pairs() {
         let s = neutral();
         let lines = s.to_lines();
-        assert_eq!(lines.lines().count(), 8, "{lines}");
+        assert_eq!(lines.lines().count(), 9, "{lines}");
         assert!(lines.starts_with("cpu_pct: "), "{lines}");
+        assert!(lines.contains("\nself_cpu_pct: 0.0\n"), "{lines}");
         assert!(lines.contains("\nlevel: balanced"), "{lines}");
     }
 

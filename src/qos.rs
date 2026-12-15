@@ -38,6 +38,19 @@
 //! [`TURBO_MIN_DWELL_SECS`] 内不因 CPU 上升而退出（挡尖峰），离开 Turbo 后
 //! [`TURBO_EXIT_COOLDOWN_SECS`] 内不因 CPU 变闲而晋升（挡「短尖峰刚走就回去」）。
 //! 两者都只作用于「因 CPU 变化」这一条来源，Freeze 的安全让路永远立即生效。
+//!
+//! ## 已知陷阱：Turbo 档会把自己踢出去（自激极限环，2026-12-15）
+//!
+//! Turbo 的 `pace_factor = 0`（后台巡盘完全不限速，设计决定，不改），所以进 Turbo
+//! 之后**自家的维护**会把整机 CPU 从 6% 抬到 18~30%。旧判据用**整机** CPU 判「是否
+//! 忙起来了」，于是形成闭环：进 Turbo → 自家抬高整机到 ≥18% → 退出 → 自家降速 →
+//! 整机回落 → 冷却到期再进。实测 v6.2.4 在 8.4 分钟里切换 8 次（比上一版更快），
+//! 出→回间隔 65/71/90 s 恰好压在「60 s 冷却 + 5 s 滞回」地板上——周期由门限节拍
+//! 决定而不是由负载决定，这是极限环的标志。
+//!
+//! 修法：判据改用**外部 CPU**（整机读数 − [`SystemSample::self_cpu_pct`]）。自家把
+//! CPU 抬高是 Turbo 档的预期行为，不该成为退出理由；外部进程真忙时两者同步上升，
+//! 判定不受影响。`self_cpu_pct` 取不到时为 0.0 ⇒ 判据严格等于改动前（保守退化）。
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -255,11 +268,15 @@ pub struct SwitchRecord {
 
 impl SwitchRecord {
     /// 单行 JSON 对象（qos.json 的 switches 数组元素）。字段全是短串/数字，无需转义。
+    ///
+    /// `self_cpu_pct` 是 2026-12-15 加的自激极限环诊断字段：`cpu_pct - self_cpu_pct`
+    /// 就是切换那一刻的**外部** CPU，事后据此判定这次退出 Turbo 是外部忙还是自家忙。
     pub fn to_json(&self) -> String {
         format!(
             concat!(
                 "{{\"unix\":{},\"mono_ms\":{},\"from\":\"{}\",\"to\":\"{}\",",
-                "\"reason\":\"{}\",\"cpu_pct\":{:.1},\"mem_avail_pct\":{:.1},",
+                "\"reason\":\"{}\",\"cpu_pct\":{:.1},\"self_cpu_pct\":{:.1},",
+                "\"mem_avail_pct\":{:.1},",
                 "\"idle_secs\":{},\"fullscreen\":{},\"quns_state\":{}}}"
             ),
             self.unix,
@@ -268,6 +285,7 @@ impl SwitchRecord {
             self.to.as_str(),
             self.reason,
             self.sample.cpu_pct,
+            self.sample.self_cpu_pct,
             self.sample.mem_avail_pct,
             self.sample.idle_secs,
             self.sample.fullscreen,
@@ -281,8 +299,10 @@ impl SwitchRecord {
 
 /// 还没采过样时的占位样本（JSON 里 cpu=0 / mem=100 / 无电池 / 非全屏；
 /// sampled_unix == 0 就是「没采过样」的标记，不用再造一个 Option）。
+/// `self_cpu_pct = 0.0` 与「取不到自身 CPU」同义（不扣减 ⇒ 旧行为）。
 const NO_SAMPLE: SystemSample = SystemSample {
     cpu_pct: 0.0,
+    self_cpu_pct: 0.0,
     mem_avail_pct: 100.0,
     on_ac_power: true,
     battery_pct: None,
@@ -317,20 +337,38 @@ pub fn effective_level(sample: &SystemSample, quns_state: Option<i32>) -> Level 
     }
 }
 
+/// 「外部」CPU：整机读数扣掉本进程自身的贡献（下限 0）。
+///
+/// `self_cpu_pct` 取不到时恒为 0.0 ⇒ 这里 **恒等于** `sample.cpu_pct`，于是所有判据
+/// 严格退化成加入自身测量之前的旧行为（保守退化，绝不因为「测不到」而多留 Turbo）。
+#[inline]
+fn external_cpu_pct(sample: &SystemSample) -> f32 {
+    (sample.cpu_pct - sample.self_cpu_pct).max(0.0)
+}
+
 /// Turbo 退出的**纯判定**（表驱动单测用）：返回 `true` 表示「本轮继续留在 Turbo」。
 ///
 /// 规则（双阈值迟滞 + 最短驻留，方向与 Freeze 的入口/驻留防护相反）：
 /// - 目标为 Freeze（真全屏 / CPU≥90）：安全让路优先，永不 hold；
-/// - 仅因 CPU 回到迟滞带内（`enter <= cpu < exit`，且接电 + 空闲仍达标）得到的
-///   Balanced：留在 Turbo——带内「既不进也不出」；
-/// - 因 CPU 上升（`cpu >= exit`，或 CPU 直接顶到 Eco 的 `>= 70%`）得到的
-///   Balanced/Eco：进入 Turbo 未满 [`TURBO_MIN_DWELL_SECS`] 时留在 Turbo；
+/// - 目标为 Balanced 且「晋升条件其余全部仍满足」、**外部** CPU 低于退出阈值：
+///   留在 Turbo。「其余全部满足」= 接电 + 空闲 ≥ 60 s，所以「用户回来了（idle=0）」
+///   不会被这一条误留（那条路径必须当轮退出）；
+/// - 外部 CPU 确实上升（`external >= exit`，或整机 CPU 直接顶到 Eco 的 `>= 70%`）：
+///   进入 Turbo 未满 [`TURBO_MIN_DWELL_SECS`] 时留在 Turbo（挡尖峰）；
 /// - 其它原因（用户结束空闲、电池、内存、QUNS 假全屏、自身写 I/O 过载）：
 ///   立即降档，不受驻留限制。
+///
+/// **为什么用「外部」而不是整机 CPU（2026-12-15 现场自激极限环）**：Turbo 档
+/// `pace_factor = 0` 表示后台巡盘完全不限速，于是自家的维护会把自己这台机器的整机
+/// CPU 从 6% 抬到 18~30%——恰好越过退出阈值 18%。旧判据把这当成「外部忙起来了」而
+/// 退出 Turbo，退出后自身降速、整机回落、冷却到期再进，构成一个周期由门限节拍
+/// （60 s 冷却 + 5 s 滞回）而非负载决定的极限环（实测 8 次切换 / 8.4 min，比上一版
+/// 0.25 次/分钟更快）。自身抬高 CPU 是 Turbo 档的**预期行为**，不该是退出理由；
+/// 只有外部进程真的忙起来才该让路。外部忙时 `external` 与整机读数同步上升，
+/// 判定完全不受影响（见单测 `external_busy_still_exits_turbo`）。
 fn turbo_should_hold(
     sample: &SystemSample,
     target: Level,
-    enter_pct: f32,
     exit_pct: f32,
     turbo_since_ms: Option<u64>,
     now_ms: u64,
@@ -340,17 +378,23 @@ fn turbo_should_hold(
         return false;
     }
     // 「晋升条件全部满足，只差 CPU 不够闲」——只有这种样本才能把降档归因到 CPU。
+    // idle/ac 同时是「用户还在离场」的守卫：idle=0（用户回来）永远走不进下面两条。
     let idle_and_ac = sample.on_ac_power && sample.idle_secs >= telemetry::IDLE_TURBO_MIN_SECS;
-    // 1) 迟滞带：CPU 只是回到 enter..exit 之间，并没有真的忙起来 → 不退出。
-    if target == Level::Balanced
-        && idle_and_ac
-        && sample.cpu_pct >= enter_pct
-        && sample.cpu_pct < exit_pct
-    {
+    let external_pct = external_cpu_pct(sample);
+    // 1) 外部 CPU 没真的忙起来（< 退出阈值）：继续留在 Turbo。
+    //
+    //    这一条同时覆盖旧的「迟滞带 enter..exit」与新增的「自家把整机抬过 enter」：
+    //    两种情形都只说明「我们自己的维护在跑」，不说明外部负载上来了。可达状态下
+    //    这一段与旧式 `enter <= cpu < exit` 恒等——因为 target 为 Balanced 且
+    //    idle_and_ac 时必有 `cpu >= enter`（否则 level_for 早就判 Turbo 了），
+    //    所以在 self_cpu_pct == 0 时行为逐位相同。
+    if target == Level::Balanced && idle_and_ac && external_pct < exit_pct {
         return true;
     }
-    // 2) CPU 确实上升：未满最短驻留 → 先留在 Turbo（拒绝这一次尖峰）。
-    let cpu_rise_exit = (target == Level::Balanced && idle_and_ac && sample.cpu_pct >= exit_pct)
+    // 2) 外部 CPU 确实上升：未满最短驻留 → 先留在 Turbo（拒绝这一次尖峰）。
+    //    Eco 分支仍按**整机** CPU 判：Eco 是资源让路的兜底档，不能因为「主要是自己在忙」
+    //    就赖在 Turbo 上，宁可让 30 s 驻留把真实高负载的让路延迟限制住。
+    let cpu_rise_exit = (target == Level::Balanced && idle_and_ac && external_pct >= exit_pct)
         || (target == Level::Eco && sample.cpu_pct >= telemetry::CPU_ECO_PCT);
     if cpu_rise_exit {
         return match turbo_since_ms {
@@ -529,15 +573,8 @@ impl Machine {
         //      判定：迟滞带内不出、刚进 30 s 内不因 CPU 上升而退。目标为 Freeze
         //      （真全屏 / CPU≥90）与非 CPU 原因不受影响（见 turbo_should_hold）。
         if self.level == Level::Turbo && rank(target) > rank(Level::Turbo) {
-            let (enter_pct, exit_pct) = telemetry::turbo_thresholds();
-            if turbo_should_hold(
-                sample,
-                target,
-                enter_pct,
-                exit_pct,
-                self.turbo_since_ms,
-                now_ms,
-            ) {
+            let (_, exit_pct) = telemetry::turbo_thresholds();
+            if turbo_should_hold(sample, target, exit_pct, self.turbo_since_ms, now_ms) {
                 target = Level::Turbo;
             }
         }
@@ -925,8 +962,9 @@ fn factor_for(level: Level) -> u32 {
 
 /// 写者侧状态快照（单行 JSON，由 GUI 写进 %LOCALAPPDATA%\rust-seek\qos.json）。
 ///
-/// 字段：level, cpu_pct, mem_avail_pct, on_ac_power, battery_pct, idle_secs,
-/// fullscreen, quns_state, sampled_unix, switches（最近 SNAPSHOT_SWITCHES 条，旧 → 新）。
+/// 字段：level, cpu_pct, self_cpu_pct, mem_avail_pct, on_ac_power, battery_pct,
+/// idle_secs, fullscreen, quns_state, sampled_unix,
+/// switches（最近 SNAPSHOT_SWITCHES 条，旧 → 新）。
 /// sampled_unix == 0 表示本进程还没采样过，其余字段是占位值。
 pub fn snapshot_json() -> String {
     // 先取自身 I/O 诊断值，再取状态机锁（避免两把锁嵌套）。
@@ -943,13 +981,15 @@ pub fn snapshot_json() -> String {
         .collect();
     format!(
         concat!(
-            "{{\"level\":\"{}\",\"cpu_pct\":{:.1},\"mem_avail_pct\":{:.1},",
+            "{{\"level\":\"{}\",\"cpu_pct\":{:.1},\"self_cpu_pct\":{:.1},",
+            "\"mem_avail_pct\":{:.1},",
             "\"on_ac_power\":{},\"battery_pct\":{},\"idle_secs\":{},\"fullscreen\":{},",
             "\"quns_state\":{},\"sampled_unix\":{},\"switches\":[{}],",
             "\"self_io_bps\":{:.0},\"self_io_overloaded\":{}}}"
         ),
         st.level.as_str(),
         s.cpu_pct,
+        s.self_cpu_pct,
         s.mem_avail_pct,
         s.on_ac_power,
         match s.battery_pct {
@@ -1342,9 +1382,11 @@ mod tests {
     use super::*;
 
     /// 三档条件都不触发的中性样本：接电、无电池、CPU 0、内存 50%、空闲 0、非全屏。
+    /// `self_cpu_pct = 0.0` ⇒ **旧行为**（不扣减自身贡献），既有用例因此保持原语义。
     fn neutral() -> SystemSample {
         SystemSample {
             cpu_pct: 0.0,
+            self_cpu_pct: 0.0,
             mem_avail_pct: 50.0,
             on_ac_power: true,
             battery_pct: Some(100),
@@ -1512,6 +1554,105 @@ mod tests {
         HYSTERESIS_MS
     }
 
+    /// **等价性证明**（任务验收第 5 条）：`self_cpu_pct == 0.0`（取不到自身 CPU）时，
+    /// 新判据与改动前的判据在**所有可达状态**上逐点相同。
+    ///
+    /// 做法：把改动前的 `turbo_should_hold` 原样抄一份 `legacy`，在
+    /// `cpu × idle × target × 驻留` 的网格上逐点对比。唯一允许出现的分歧点是
+    /// `target == Balanced && idle_and_ac && cpu < enter`（旧式返回 false、新式返回 true），
+    /// 而这一点**不可达**：`level_for` 在同样条件下早就判 Turbo 了——测试顺便用
+    /// `telemetry::level_for` 把这个不可达性钉死，而不是只靠注释声明。
+    #[test]
+    fn self_zero_is_bit_identical_to_legacy_judgement() {
+        let exit = telemetry::CPU_TURBO_EXIT_ABOVE_PCT;
+        let enter = telemetry::CPU_TURBO_ENTER_BELOW_PCT;
+        let dwell = TURBO_MIN_DWELL_MS;
+
+        // 改动前的判据（原样抄录；只在单测里存在，用于差分对比）
+        fn legacy(
+            s: &SystemSample,
+            target: Level,
+            enter: f32,
+            exit: f32,
+            since: Option<u64>,
+            now: u64,
+        ) -> bool {
+            if target == Level::Freeze {
+                return false;
+            }
+            let idle_and_ac = s.on_ac_power && s.idle_secs >= telemetry::IDLE_TURBO_MIN_SECS;
+            if target == Level::Balanced
+                && idle_and_ac
+                && s.cpu_pct >= enter
+                && s.cpu_pct < exit
+            {
+                return true;
+            }
+            let rise = (target == Level::Balanced && idle_and_ac && s.cpu_pct >= exit)
+                || (target == Level::Eco && s.cpu_pct >= telemetry::CPU_ECO_PCT);
+            if rise {
+                return match since {
+                    Some(t0) => now.saturating_sub(t0) < TURBO_MIN_DWELL_MS,
+                    None => false,
+                };
+            }
+            false
+        }
+
+        let cpus = [
+            0.0, 5.0, 9.9, 10.0, 12.0, 17.9, 18.0, 18.1, 19.0, 40.0, 69.9, 70.0, 72.0, 90.0,
+        ];
+        let idles = [0u64, 59, 60, 120];
+        let targets = [Level::Balanced, Level::Eco, Level::Freeze];
+        let clocks = [
+            (Some(0u64), 1_000u64),
+            (Some(0), dwell - 1),
+            (Some(0), dwell),
+            (None, 1_000),
+        ];
+        let mut diverged = 0usize;
+        let mut compared = 0usize;
+        for cpu in cpus {
+            for idle in idles {
+                for target in targets {
+                    for (since, now) in clocks {
+                        let mut s = neutral();
+                        s.cpu_pct = cpu;
+                        s.self_cpu_pct = 0.0; // 取不到自身 CPU
+                        s.idle_secs = idle;
+                        let got = turbo_should_hold(&s, target, exit, since, now);
+                        let want = legacy(&s, target, enter, exit, since, now);
+                        compared += 1;
+                        if got != want {
+                            diverged += 1;
+                            // 唯一允许的分歧：旧式说「走」、新式说「留」，且这个 target
+                            // 根本不可能由分类器给出（否则 level_for 会判 Turbo）
+                            assert!(got && !want, "方向反了: cpu={cpu} idle={idle} {target:?}");
+                            assert!(
+                                target == Level::Balanced && idle >= 60 && cpu < enter,
+                                "出现未预期的分歧: cpu={cpu} idle={idle} {target:?}"
+                            );
+                            assert_ne!(
+                                telemetry::level_for(&s),
+                                Level::Balanced,
+                                "这个分歧点其实可达（level_for 就是 Balanced），等价性不成立: \
+                                 cpu={cpu} idle={idle}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!("等价性网格：比较 {compared} 点，分歧 {diverged} 点（全部为不可达态）");
+        assert!(compared > 500, "网格太小: {compared}");
+        // 分歧点确实存在（否则这条测试没在证明什么），但都必须是不可达的：
+        // 3 个低于 enter 的 cpu（0 / 5 / 9.9）× 2 个满足 idle 的取值（60 / 120）× 4 个时钟
+        assert_eq!(
+            diverged, 24,
+            "分歧点数变了（应恒为 24 个不可达点：cpu<enter × idle≥60 × 4 组时钟）"
+        );
+    }
+
     /// ① 迟滞带 (enter, exit) 内：Balanced 侧不晋升、Turbo 侧不退出。
     #[test]
     fn turbo_hysteresis_band_holds_both_ways() {
@@ -1569,42 +1710,80 @@ mod tests {
     }
 
     /// ⑤（阈值校验在 telemetry 的单测里）与本模块的纯判定表驱动。
+    ///
+    /// `self` 一列是**自身 CPU 占比**：`self = 0.0` 的行就是加入自身测量之前的旧判据，
+    /// 必须逐行保持原有的期望值（这就是「测不到自身 CPU 时行为等于改动前」的证据）；
+    /// `self > 0` 的行则是本次修复新增的语义。
     #[test]
     fn turbo_should_hold_table() {
-        let enter = telemetry::CPU_TURBO_ENTER_BELOW_PCT;
         let exit = telemetry::CPU_TURBO_EXIT_ABOVE_PCT;
-        // (cpu_pct, idle_secs, target, turbo_since_ms, now_ms, 期望 hold)
-        let cases: [(f32, u64, Level, Option<u64>, u64, bool); 8] = [
-            (12.0, 120, Level::Balanced, Some(0), 60_000, true), // 带内：留
-            (19.0, 120, Level::Balanced, Some(0), 1_000, true),  // CPU 升 + 驻留未满
+        // (cpu_pct, self_cpu_pct, idle_secs, target, turbo_since_ms, now_ms, 期望 hold)
+        let cases: [(f32, f32, u64, Level, Option<u64>, u64, bool); 15] = [
+            // ---- 旧行为（self == 0）：与修复前逐行一致 ----
+            // 带内：留
+            (12.0, 0.0, 120, Level::Balanced, Some(0), 60_000, true),
+            // CPU 升 + 驻留未满
+            (19.0, 0.0, 120, Level::Balanced, Some(0), 1_000, true),
+            // 满驻留：走
             (
                 19.0,
+                0.0,
                 120,
                 Level::Balanced,
                 Some(0),
                 TURBO_MIN_DWELL_MS,
-                false, // 满驻留：走
+                false,
             ),
-            (19.0, 0, Level::Balanced, Some(0), 1_000, false), // 用户活动：立即走
-            (19.0, 120, Level::Freeze, Some(0), 1_000, false), // 安全让路：不走留
-            (72.0, 120, Level::Eco, Some(0), 1_000, true),    // CPU 顶到 Eco：驻留内留
-            (72.0, 120, Level::Eco, Some(0), TURBO_MIN_DWELL_MS, false),
-            (5.0, 120, Level::Eco, Some(0), 1_000, false), // 内存/电池等非 CPU 原因：立即走
+            // 用户活动：立即走
+            (19.0, 0.0, 0, Level::Balanced, Some(0), 1_000, false),
+            // 安全让路：不留
+            (19.0, 0.0, 120, Level::Freeze, Some(0), 1_000, false),
+            // CPU 顶到 Eco：驻留内留
+            (72.0, 0.0, 120, Level::Eco, Some(0), 1_000, true),
+            // CPU 顶到 Eco：满驻留后走
+            (
+                72.0,
+                0.0,
+                120,
+                Level::Eco,
+                Some(0),
+                TURBO_MIN_DWELL_MS,
+                false,
+            ),
+            // 内存/电池等非 CPU 原因：立即走
+            (5.0, 0.0, 120, Level::Eco, Some(0), 1_000, false),
+            // ---- 自激极限环：整机越过 exit，但都是自己抬上去的 → 必须留 ----
+            // 外部 3%
+            (23.0, 20.0, 336, Level::Balanced, Some(0), 60_000, true),
+            // 外部 5.4%
+            (18.4, 13.0, 480, Level::Balanced, Some(0), 60_000, true),
+            // 外部 4%
+            (30.0, 26.0, 654, Level::Balanced, Some(0), 120_000, true),
+            // 自身占比 ≥ 整机（异常输入，例如刚切换档位时自家测量滞后）→ 外部按 0 算，留
+            (20.0, 25.0, 300, Level::Balanced, Some(0), 120_000, true),
+            // ---- 外部真的忙：必须走（不许退化成「永不退出」） ----
+            // 外部 38%
+            (40.0, 2.0, 600, Level::Balanced, Some(0), 120_000, false),
+            // 外部恰好 18% = 退出阈值
+            (26.0, 8.0, 600, Level::Balanced, Some(0), 120_000, false),
+            // 外部忙但刚进 Turbo（未满驻留）：仍按尖峰拒绝一次
+            (40.0, 2.0, 600, Level::Balanced, Some(0), 1_000, true),
         ];
-        for (cpu, idle, target, since, now, expected) in cases {
+        for (cpu, self_pct, idle, target, since, now, expected) in cases {
             let mut s = turbo_sample();
             s.cpu_pct = cpu;
+            s.self_cpu_pct = self_pct;
             s.idle_secs = idle;
             assert_eq!(
-                turbo_should_hold(&s, target, enter, exit, since, now),
+                turbo_should_hold(&s, target, exit, since, now),
                 expected,
-                "cpu={cpu} idle={idle} target={target:?} now={now}"
+                "cpu={cpu} self={self_pct} idle={idle} target={target:?} now={now}"
             );
         }
         // 没有驻留起点（强制档残留）：宁可退出，不把 Turbo 卡死
         let mut s = turbo_sample();
         s.cpu_pct = 19.0;
-        assert!(!turbo_should_hold(&s, Level::Balanced, enter, exit, None, 1_000));
+        assert!(!turbo_should_hold(&s, Level::Balanced, exit, None, 1_000));
     }
 
     /// ⑥ 真全屏 / CPU≥90 的 Freeze 路径不受驻留限制（安全让路优先）。
@@ -1768,6 +1947,289 @@ mod tests {
         }
         // 真实 env 读取路径：只验证「不 panic 且落在合法区间」，不动 env（并行会污染）
         assert!(turbo_exit_cooldown_secs() <= TURBO_EXIT_COOLDOWN_SECS_MAX);
+    }
+
+    // --- 自激极限环（v6.2.4 生产时间线：8 次 / 504 s，用户全程离场） ---
+
+    /// v6.2.4 生产 `qos.json` 的 switches，**本次要修的那条**时间线。
+    ///
+    /// `(相对时刻 ms, 该次切换时的整机 cpu_pct, idle_secs)`。原样抄录自现场 8 条记录
+    /// （`gap` 62/65/79/71/103/90/34 s 换算成相对时刻）。判读：
+    /// - `≤60 s` 往返 0 处（冷却生效），但 8.4 min 内 8 次切换 = 0.95 次/分钟（更差了）；
+    /// - 出 Turbo → 回 Turbo 的间隔 65/71/90 s 正好压在 `60+5=65` 地板上；
+    /// - 4/4 次退出 Turbo 时整机 cpu 都 ≥18%（23.0 / 18.4 / 30.0 / 24.4）；
+    /// - idle 274→778 单调上升，`idle=0` 一次都没出现（用户不在）。
+    ///
+    /// 8 行依次为 `#0 balanced→turbo` / `#1 turbo→balanced` / `#2 balanced→turbo` /
+    /// `#3 turbo→balanced` / `#4 balanced→turbo` / `#5 turbo→balanced` /
+    /// `#6 balanced→turbo` / `#7 turbo→balanced`（偶数行进 Turbo，奇数行出）。
+    const SELF_EXCITE_TIMELINE: [(u64, f32, u64); 8] = [
+        (0, 6.0, 274),
+        (62_000, 23.0, 336),
+        (127_000, 7.3, 401),
+        (206_000, 18.4, 480),
+        (277_000, 6.5, 552),
+        (380_000, 30.0, 654),
+        (470_000, 7.5, 744),
+        (504_000, 24.4, 778),
+    ];
+
+    /// 折线插值：相邻两条实测读数之间线性过渡（1 Hz 采样），末段之后保持不变。
+    fn self_excite_reading(t: u64) -> (f32, f32) {
+        let pts = SELF_EXCITE_TIMELINE;
+        let last = pts[pts.len() - 1];
+        if t <= pts[0].0 {
+            return (pts[0].1, pts[0].2 as f32);
+        }
+        for w in pts.windows(2) {
+            let (t0, c0, i0) = w[0];
+            let (t1, c1, i1) = w[1];
+            if t <= t1 {
+                let span = (t1 - t0).max(1) as f32;
+                let f = (t - t0) as f32 / span;
+                return (c0 + (c1 - c0) * f, i0 as f32 + (i1 as f32 - i0 as f32) * f);
+            }
+        }
+        (last.1, last.2 as f32)
+    }
+
+    /// 按 1 Hz 重放上面那条时间线（尾部再跑 120 s 让候选/冷却结算）。
+    ///
+    /// `self_turbo` / `self_rest`：分别在 Turbo 与非 Turbo 档下**自身 CPU 占整机**的
+    /// 估计值。取 `0.0` 就是「没有自身测量」= 修复前的判据；取数据推出的合理区间
+    /// （Turbo 下约 15~25%，见 [`self_estimate_from_idle_baseline`]）就是修复后。
+    fn replay_self_excite(self_turbo: f32, self_rest: f32) -> Machine {
+        let mut m = Machine::new();
+        let end = SELF_EXCITE_TIMELINE[SELF_EXCITE_TIMELINE.len() - 1].0 + 120_000;
+        let mut t = 0u64;
+        while t <= end {
+            let (cpu, idle) = self_excite_reading(t);
+            let mut s = neutral();
+            s.cpu_pct = cpu;
+            s.idle_secs = idle as u64;
+            // 自身占比取决于**当前**档位（Turbo 不限速 ⇒ 自身跑得更凶）
+            s.self_cpu_pct = if m.level == Level::Turbo {
+                self_turbo
+            } else {
+                self_rest
+            };
+            s.sampled_mono_ms = t;
+            m.step(&s, None, t, t / 1_000);
+            t += 1_000;
+        }
+        m
+    }
+
+    /// 从数据本身反推「Turbo 下自身 CPU 占比」的合理区间。
+    ///
+    /// 用户全程离场、机器空闲，进入 Turbo 前的整机读数就是**外部基线**（6.0~7.5%）；
+    /// 退出 Turbo 时的整机读数 18.4~30.0% 里，除基线以外的增量只可能来自我们自己的
+    /// 无限制维护（这正是极限环的机制）。于是 `self ≈ cpu_exit − baseline`：
+    /// 11.9 ~ 23.5 个百分点。取区间下沿再打一点折 → 12.0，上沿 → 23.5。
+    ///
+    /// 这是一个**上界推导**（假设外部负载在离场期间没有变化），所以单测同时给出
+    /// 灵敏度边界（[`self_excite_fix_sensitivity_boundary`]），不把结论建立在最优点上。
+    fn self_estimate_from_idle_baseline() -> (f32, f32) {
+        let baseline = 6.5f32; // 进入 Turbo 前的整机读数均值（6.0/7.3/6.5/7.5）
+        let exits = [23.0f32, 18.4, 30.0, 24.4];
+        let lo = exits
+            .iter()
+            .fold(f32::MAX, |a, b| a.min(*b - baseline))
+            .max(0.0);
+        let hi = exits
+            .iter()
+            .fold(f32::MIN, |a, b| a.max(*b - baseline))
+            .max(0.0);
+        (lo, hi)
+    }
+
+    /// 切换计数：`(进 Turbo 次数, 出 Turbo 次数)`。
+    fn turbo_transitions(m: &Machine) -> (usize, usize) {
+        let mut entries = 0;
+        let mut exits = 0;
+        for r in m.recent(SWITCH_RING) {
+            if r.to == Level::Turbo {
+                entries += 1;
+            }
+            if r.from == Level::Turbo {
+                exits += 1;
+            }
+        }
+        (entries, exits)
+    }
+
+    /// **本轮最关键的测试**：同一条生产时间线，只改「有没有自身 CPU 测量」这一件事。
+    ///
+    /// - 修复前（`self = 0.0`，即整机判据）：必须复现现场那 4 次「自己把自己踢出去」；
+    /// - 修复后（`self` 取数据推导的区间）：进出次数 ≤2，自激消除；
+    /// - 两种跑法用**同一份** cpu/idle 读数，唯一变量是 `self_cpu_pct`。
+    #[test]
+    fn self_excite_replay_removes_the_self_induced_limit_cycle() {
+        // ---- 修复前：没有自身测量（self_cpu_pct = 0.0） ----
+        let legacy = replay_self_excite(0.0, 0.0);
+        let (legacy_in, legacy_out) = turbo_transitions(&legacy);
+        println!(
+            "[修复前] 切换 {} 次，Turbo 进 {legacy_in} / 出 {legacy_out}:\n{:#?}",
+            legacy.switches.len(),
+            switch_trace(&legacy)
+        );
+        assert_eq!(
+            legacy.switches.len(),
+            8,
+            "修复前必须复现现场 8 次切换: {:?}",
+            switch_trace(&legacy)
+        );
+        assert_eq!((legacy_in, legacy_out), (4, 4), "修复前是 4 进 4 出");
+        assert!(
+            legacy
+                .switches
+                .iter()
+                .all(|r| r.reason == "eager_upgrade_5s" || r.reason == "conservative_immediate"),
+            "修复前只应出现这两种原因: {:?}",
+            switch_trace(&legacy)
+        );
+
+        // ---- 修复后：self 取数据推导区间的中段/上沿 ----
+        let (lo, hi) = self_estimate_from_idle_baseline();
+        assert!(
+            (lo - 11.9).abs() < 0.01 && (hi - 23.5).abs() < 0.01,
+            "自身占比推断区间变了: ({lo}, {hi})"
+        );
+        for self_pct in [13.0, 16.0, 20.0, hi] {
+            let fixed = replay_self_excite(self_pct, 4.0);
+            let (fin, fout) = turbo_transitions(&fixed);
+            println!(
+                "[修复后 self={self_pct:.1}%] 切换 {} 次，Turbo 进 {fin} / 出 {fout}:\n{:#?}",
+                fixed.switches.len(),
+                switch_trace(&fixed)
+            );
+            assert!(
+                fin + fout <= 2,
+                "self={self_pct:.1}% 时 10.4 min 内 Turbo 进出 {:?}（要求 ≤2）: {:?}",
+                (fin, fout),
+                switch_trace(&fixed)
+            );
+            assert_eq!(
+                fixed.switches.len(),
+                1,
+                "self={self_pct:.1}% 应只剩「进 Turbo」那一次切换: {:?}",
+                switch_trace(&fixed)
+            );
+            assert_eq!(fixed.level, Level::Turbo, "离场期间应稳定停在 Turbo");
+        }
+
+        // ---- 保守下沿（11.9%）：只比灵敏度边界高 0.1 个百分点，仍会残留 1 次退出。
+        //      不掩盖：这就是「自身占比估低了」时的真实表现，仍比修复前的 8 次好 2.6 倍。
+        let edge = replay_self_excite(lo, 4.0);
+        let (ein, eout) = turbo_transitions(&edge);
+        println!(
+            "[保守下沿 self={lo:.1}%] 切换 {} 次，Turbo 进 {ein} / 出 {eout}:\n{:#?}",
+            edge.switches.len(),
+            switch_trace(&edge)
+        );
+        assert_eq!(
+            (ein, eout),
+            (2, 1),
+            "自身占比取最保守下沿时应只剩 1 次自激往返: {:?}",
+            switch_trace(&edge)
+        );
+    }
+
+    /// 灵敏度边界（诚实声明，见任务「步骤 4」）：这条时间线要压住自激，
+    /// Turbo 档自身占比必须 **> 12 个百分点**——#5 的整机 30% 距退出阈值 18% 的差。
+    /// 低于这个值说明整机 30% 里确实有 ≥18 个点是外部贡献，那**应该**退出。
+    #[test]
+    fn self_excite_fix_sensitivity_boundary() {
+        // 恰好 12.0：30.0 − 12.0 = 18.0，仍踩在退出阈值上 → 还会退一次
+        let borderline = replay_self_excite(12.0, 4.0);
+        let (bin, bout) = turbo_transitions(&borderline);
+        println!(
+            "[边界 self=12.0%] Turbo 进 {bin} / 出 {bout}:\n{:#?}",
+            switch_trace(&borderline)
+        );
+        assert_eq!(
+            bout, 1,
+            "self 恰好 12% 时外部正好 18%，仍会退出一次（诚实边界）"
+        );
+        // 13.0：外部 17.0 < 18 → 不再退出
+        let above = replay_self_excite(13.0, 4.0);
+        assert_eq!(
+            turbo_transitions(&above),
+            (1, 0),
+            "self 跨过 12% 后不应再被自己顶出 Turbo: {:?}",
+            switch_trace(&above)
+        );
+    }
+
+    /// 外部**真的**忙起来（例如用户开视频会议）：整机 40%、自身只占 2%、
+    /// 空闲 600 s ⇒ 必须退出 Turbo。这条防的是「把自激修成永不退出」。
+    #[test]
+    fn external_busy_still_exits_turbo() {
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut busy = turbo_sample();
+        busy.cpu_pct = 40.0;
+        busy.self_cpu_pct = 2.0;
+        busy.idle_secs = 600;
+        // 驻留内：仍按「尖峰」拒绝一次（尖峰防护没被削弱）
+        assert!(!m.step(&busy, None, since + TURBO_MIN_DWELL_MS - 1, 0));
+        assert_eq!(m.level, Level::Turbo);
+        // 满驻留：立即退出，让出资源
+        assert!(m.step(&busy, None, since + TURBO_MIN_DWELL_MS, 0));
+        assert_eq!(m.level, Level::Balanced, "外部 38% 必须退出 Turbo");
+        assert_eq!(m.switches.back().unwrap().reason, "conservative_immediate");
+        assert_eq!(m.turbo_since_ms, None);
+
+        // 阈值边界：外部恰好 18% 也算「忙起来了」
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut edge = busy;
+        edge.cpu_pct = 26.0;
+        edge.self_cpu_pct = 8.0; // 外部 18.0
+        assert!(m.step(&edge, None, since + TURBO_MIN_DWELL_MS, 0));
+        assert_eq!(m.level, Level::Balanced);
+    }
+
+    /// 用户回来了（idle=0）：即使整机 CPU 全是自己占的（外部 0），也必须当轮退出。
+    /// 「外部 CPU 很低」不能成为留恋 Turbo 的理由——Turbo 不限速要立刻收回。
+    #[test]
+    fn user_return_exits_turbo_even_when_all_cpu_is_ours() {
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut back = turbo_sample();
+        back.cpu_pct = 24.0;
+        back.self_cpu_pct = 24.0; // 外部 = 0
+        back.idle_secs = 0;
+        assert!(m.step(&back, None, since + 1_000, 0));
+        assert_eq!(
+            m.level,
+            Level::Balanced,
+            "idle=0 必须当轮退出，不受冷却/驻留影响"
+        );
+        assert_eq!(m.switches.back().unwrap().reason, "conservative_immediate");
+    }
+
+    /// 安全让路不吃自身扣减：整机 ≥90% / 真全屏仍然立即 Freeze，
+    /// 即使这些百分比「全是自己的」（安全阈值始终看整机读数）。
+    #[test]
+    fn freeze_thresholds_ignore_self_deduction() {
+        // 整机 95%、自报 90% ⇒ 外部 5%，仍然必须 Freeze（安全让路优先）
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let mut hot = turbo_sample();
+        hot.cpu_pct = telemetry::CPU_FREEZE_PCT + 5.0;
+        hot.self_cpu_pct = telemetry::CPU_FREEZE_PCT;
+        assert!(m.step(&hot, None, since + 1_000, 0));
+        assert_eq!(m.level, Level::Freeze, "CPU≥90 的 Freeze 不受自身扣减影响");
+        assert_eq!(m.switches.back().unwrap().reason, "freeze_enter");
+
+        // 真全屏：同上
+        let mut m = Machine::new();
+        let since = enter_turbo(&mut m);
+        let (mut full, quns) = fullscreen_sample(3);
+        full.self_cpu_pct = 20.0;
+        assert!(m.step(&full, quns, since + 1_000, 0));
+        assert_eq!(m.level, Level::Freeze);
     }
 
     // --- 真实时间线重放（2026-12-15 生产 qos.json，32 分钟 8 次切换） ---
@@ -2248,6 +2710,7 @@ mod tests {
         for key in [
             "level",
             "cpu_pct",
+            "self_cpu_pct",
             "mem_avail_pct",
             "on_ac_power",
             "battery_pct",
