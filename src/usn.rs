@@ -126,6 +126,132 @@ pub fn can_resume(info: &JournalInfo, expected_id: u64, start_usn: i64) -> bool 
     info.journal_id == expected_id && start_usn >= info.first_usn && start_usn <= info.next_usn
 }
 
+// ---------- 诊断：带 TTL 缓存的日志探测 + 十六进制 id ----------
+//
+// 这一节只为 `--stats` / MCP `index_stats` 服务：把「水位还能不能续接」从
+// 「开 PowerShell 手工读 index-v1.bin 尾部 + fsutil queryjournal + 三次比较」
+// 变成一条命令能回答。**它不参与任何正确性判定**——真正的续接判定仍由每条
+// 增量路径自己现查 `journal_info` + `can_resume`。
+
+/// 诊断探测的缓存 TTL（毫秒）。
+///
+/// 为什么 45 s 够用：这些读数回答的是「水位还追不追得上」，而变化的是
+/// `FirstUsn`（日志回收，实测几分钟才挪一次）与 `NextUsn`（随磁盘写入增长），
+/// 都是**慢变量**；而且读数只用于诊断展示，不参与任何正确性判定。
+/// 反过来 `stats()` 会被 GUI/MCP 面板高频调用，每次真开卷做
+/// `FSCTL_QUERY_USN_JOURNAL` 是必须避免的：45 s 的偏差最多让面板晚半分钟刷新，
+/// 却把「每次调用都开卷」变成「每 45 s 开卷一次」。
+pub const PROBE_TTL_MS: u64 = 45_000;
+
+/// 一条盘的探测缓存：取到的时刻（进程单调毫秒）+ 查询结果（`None` 也缓存，
+/// 因为「没权限 / 非 NTFS」同样是慢变量，没必要每帧重试 CreateFileW）。
+///
+/// `hits` / `misses` 是**按盘**计数的：全局计数会被其它测试里对 C:/D: 的调用搅乱，
+/// 而这里要断言的正是「同一条盘连续调用到底开了几次卷」。
+#[derive(Clone, Copy)]
+struct ProbeSlot {
+    at_ms: u64,
+    info: Option<JournalInfo>,
+    hits: u64,
+    misses: u64,
+}
+
+static PROBE_CACHE: std::sync::Mutex<Option<HashMap<char, ProbeSlot>>> =
+    std::sync::Mutex::new(None);
+
+/// 进程启动以来的毫秒数（单调时钟；不读墙上时间，避免时钟回拨把缓存冻住）。
+fn probe_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// 带 TTL 缓存的 [`journal_info`]：供 `stats()` 这类高频路径使用。
+pub fn journal_info_cached(drive: char) -> Option<JournalInfo> {
+    probe_cached(drive, probe_ms(), PROBE_TTL_MS)
+}
+
+/// 带 TTL 缓存的探测本体。`now_ms` / `ttl_ms` 注入进来，单测不必真的等 45 s。
+pub fn probe_cached(drive: char, now_ms: u64, ttl_ms: u64) -> Option<JournalInfo> {
+    let ch = drive.to_ascii_uppercase();
+    let mut guard = PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(slot) = map.get_mut(&ch) {
+        if now_ms.saturating_sub(slot.at_ms) < ttl_ms {
+            slot.hits += 1;
+            return slot.info;
+        }
+    }
+    // 开卷查询留在锁内：它是微秒级系统调用，顺带把并发调用折成一次（不放大成 1:1）。
+    let info = journal_info(ch);
+    match map.get_mut(&ch) {
+        Some(slot) => {
+            slot.at_ms = now_ms;
+            slot.info = info;
+            slot.misses += 1;
+        }
+        None => {
+            map.insert(ch, ProbeSlot { at_ms: now_ms, info, hits: 0, misses: 1 });
+        }
+    }
+    info
+}
+
+/// 该盘累计的 `(命中, 未命中)`。未命中 = 真的开过一次卷，测试据此断言
+/// 「连续调用 1000 次 stats() 不会开卷 1000 次」。
+pub fn probe_counters_for(drive: char) -> (u64, u64) {
+    let ch = drive.to_ascii_uppercase();
+    let guard = PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return (0, 0) };
+    map.get(&ch).map_or((0, 0), |s| (s.hits, s.misses))
+}
+
+/// `journal_id` 在 JSON / 逐行输出里的十六进制表示：有值 `0x` + 16 位小写十六进制，
+/// 取不到时 `0`（既有 stats 约定：缺读数给 0，不给 null）。
+///
+/// 为什么做成类型而不是 `String`：`IndexStats` 是 `Copy`，字段必须是 `Copy`；
+/// 用 `Display` 在 `format!` 里渲染，既保住 `Copy` 又能输出 `"0x01dcbcd39692c909"`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HexId {
+    raw: u64,
+    present: bool,
+}
+
+impl HexId {
+    /// 取不到读数
+    pub const NONE: HexId = HexId { raw: 0, present: false };
+
+    pub const fn of(id: u64) -> Self {
+        Self { raw: id, present: true }
+    }
+
+    pub const fn from_opt(id: Option<u64>) -> Self {
+        match id {
+            Some(v) => Self::of(v),
+            None => Self::NONE,
+        }
+    }
+
+    /// 原始值（取不到时 0）
+    pub const fn raw(self) -> u64 {
+        self.raw
+    }
+
+    /// 是否真的有读数（`false` 时渲染成 `"0"`）
+    pub const fn is_present(self) -> bool {
+        self.present
+    }
+}
+
+impl std::fmt::Display for HexId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.present {
+            write!(f, "0x{:016x}", self.raw)
+        } else {
+            f.write_str("0")
+        }
+    }
+}
+
 // ---------- 读记录 ----------
 
 /// 一条 USN 记录里我们需要的部分。
@@ -845,5 +971,44 @@ mod tests {
                 None => println!("{d}: 读不到（无管理员权限 / 非 NTFS / 无日志）"),
             }
         }
+    }
+
+    // ---------- R3：诊断探测的缓存 + 十六进制 id ----------
+
+    /// `HexId` 必须给出 stable 的 `0x…` 文本；取不到时是 `"0"` 而不是空串/null。
+    #[test]
+    fn hex_id_renders_like_stats_contract() {
+        assert_eq!(HexId::of(0x01dc_bcd3_9692_c909).to_string(), "0x01dcbcd39692c909");
+        assert_eq!(HexId::of(0).to_string(), "0x0000000000000000");
+        assert_eq!(HexId::NONE.to_string(), "0", "缺读数必须是 \"0\"");
+        assert_eq!(HexId::from_opt(None), HexId::NONE);
+        assert_eq!(HexId::from_opt(Some(7)).raw(), 7);
+        assert!(!HexId::NONE.is_present());
+        assert!(HexId::of(7).is_present());
+    }
+
+    /// 硬要求：同一 TTL 窗口内**只开一次卷**，之后的调用走缓存。
+    ///
+    /// 为什么用 'Q'：不假设这台机器有 Q: 盘（有没有都能断言），而且它不与产品代码
+    /// 使用的 C:/D: 争用缓存槽，断言不会被并行测试搅乱。
+    #[test]
+    fn probe_cached_opens_volume_once_per_ttl() {
+        let (_, m0) = probe_counters_for('Q');
+        let a = probe_cached('Q', 1_000_000, PROBE_TTL_MS);
+        let (h1, m1) = probe_counters_for('Q');
+        assert_eq!(m1 - m0, 1, "首次调用必须真的探一次");
+        assert_eq!(h1, 0, "首次调用不算命中");
+        // 同一窗口内连调 1000 次：一次都不许再开卷
+        for _ in 0..1000 {
+            let b = probe_cached('Q', 1_000_000, PROBE_TTL_MS);
+            assert_eq!(a, b, "缓存必须返回同一个结果");
+        }
+        let (h2, m2) = probe_counters_for('Q');
+        assert_eq!(m2, m1, "TTL 窗口内 1000 次调用不得再开卷");
+        assert_eq!(h2 - h1, 1000, "这 1000 次必须全部命中缓存");
+        // TTL 到期 ⇒ 重新探一次
+        let _ = probe_cached('Q', 1_000_000 + PROBE_TTL_MS, PROBE_TTL_MS);
+        let (_, m3) = probe_counters_for('Q');
+        assert_eq!(m3, m2 + 1, "TTL 到期必须重探（否则读数会永久冻结）");
     }
 }
