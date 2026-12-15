@@ -434,6 +434,70 @@ churn 涨会同时抬分子分母；启动最多污染 1–2 轮。它内置三�
 因为本机实测启动相长达 **78.5 min**）、`CHURN_RATIO>2 ⇒ COMPARABLE=false`。
 **不要**用整机 CPU 当闸门——实测它与自身核数的 Pearson r 只有 **0.21**。
 
+### 5.13 度量指标自身的致命限制：15.625 ms 量子（2026-12-15 实测）
+
+`refresh_cpu_us` / `refresh_round_cpu_us` / `refresh_external_cpu_us` 都基于
+`GetThreadTimes` 差分。**Windows 按线程时间片量子更新该计数**，实测增量全部是
+**15,625 µs 的整数倍**：
+
+```
+t+25s  Δrounds= 0  Δinplace= 0  Δrefresh_cpu_us=      0  Δround_cpu_us=      0  (15625 倍数? True)
+t+50s  Δrounds=12  Δinplace=12  Δrefresh_cpu_us= 31,250  Δround_cpu_us=187,500  (15625 倍数? True)
+t+75s  Δrounds= 0  Δinplace= 0  Δrefresh_cpu_us=      0  Δround_cpu_us=      0
+```
+
+**后果**：`ms_per_round = 量子数 × 15.625 / 轮数`，而待测的真实每轮成本约
+**5.8 ms** —— 比一个量子还小。所以这个指标在轮数少时测的是
+**「刷新线程拿到几个调度量子」**，不是「花了多少 CPU」。
+
+**分辨率公式**：`15.625 / N` ms（N = 窗口内轮数）。
+| N | 分辨率 |
+|---|---|
+| 12（60 s 窗口） | **1.3 ms** —— 与待测量同量级，不可用 |
+| 60（5 min） | 0.26 ms |
+| 300（25 min） | 0.05 ms —— 可用 |
+
+**结论**：只有 **N ≥ 约 200 轮**（≥15–20 min）时，量子化误差才降到待测量的 10% 以下。
+这解释了为什么 300 s 窗口的 `ms_per_round` 会给出假 `REGRESSED`——不是负载变了，
+是分子只有 2–3 个量子的分辨率。
+`measure-steady.ps1` 的 `MinRounds` 闸就是为这个设的；**不要**为了「快速验证」把它调低。
+
+**替代思路**（未实现）：用 `QueryProcessCycleTime` / `QueryThreadCycleTime`
+（TSC 周期，分辨率远高于时间片），代价是随降频失真、需按频率归一。
+若将来真要做「短窗口验收」，这是唯一可行的方向。
+
+### 5.14 写者启动载入 delta（静默陈旧窗口）——实机验证通过
+
+**缺陷**（已用 RED 测试证明）：`try_load` 原来 `reader_mode()` 时载 base+delta，
+**写者只载 base**。而 `reset_journal_after_delta()` 每追加一段 delta 就把 journal
+清成只剩 pending（生产实测 `journal-v1.txt` 144 B / 4 个目录 vs delta 40 段 / 3548 op），
+`adopt_cache` 又只看 journal 头匹配就清 `NEED_FULL_SCAN`。
+⇒ 重启后写者 = 旧 base + 几个目录，**对已删文件报存在、对新增文件报不存在**，
+直到下一次全盘巡（132–395 s，可能被 backlog 推迟到 30 min+）。
+
+**修法**：写者走 `load_cache_for_writer()` —— 载 base + `attach_delta_overlay`
++ **立刻 `materialize_overlay` 折进内存 base**。为什么必须折而不能只挂：
+`refresh_in_place_impl` 对非 delta 模式的小表会**直接 `overlay = default()`**，
+只挂的话第一轮刷新就丢光。
+
+**兜底不变量**（写进函数文档）：写者内存内容只有两种合法状态——
+① delta 完整载入 ⇒ 可清 `NEED_FULL_SCAN`；② delta 有内容但没完整载入
+（`Stale` / `Degraded` / 路径池溢出）⇒ **必须**保持 `NEED_FULL_SCAN=true`。
+**绝不允许第三态**：「delta 有变更、却没载入、又认为新鲜」。
+
+**实机验证**（部署 v6.2.6 后 45 s）：
+```
+need_full_scan=False   set_tot=0   cleared_tot=1
+untrusted_sweep_total=0   sweeps_deferred=0   last_sweep_ms=0
+写者 entries=8,113,890（> 部署前 8,107,300）
+```
+标志是被清的，但**没有全盘巡**（`sweep_tot=0`、`last_sweep_ms=0`）⇒ 只可能走了
+`DeltaTrust::Complete` 分支 ⇒ delta 被完整载入。**这是该修复的直接实机证据。**
+
+启动成本实测：`materialize_overlay` 50–55 ms（355 万条 base + 3596 op）；
+`load_delta_overlay` 上限 140 ms（20.6 MB / 8192 段），生产 566 KB / 40 段折算 ~4 ms；
+base 独占 memcpy ~103 ms / 580 MB。一次性 ≈0.15–0.3 s，换来省掉 132–395 s 的全盘巡。
+
 ## 6. 已知陷阱（判读前先读这一节）
 
 - **mtime 不是构建时间**。`Copy-Item` 会把**源文件 mtime 带过来**，而 `CreationTime` 才是落地时间：
