@@ -646,6 +646,11 @@ impl Drop for RefreshCpuGuard {
 //   4 DK_CORRUPT   —— `scan_delta_segments()` 返回 None（delta 文件损坏）
 //   5 DK_IOFAIL    —— 读 / 打开 / write+flush+sync delta 文件失败
 //   6 DK_NOBASE    —— `append_delta_segment` 拿不到 base 路径，或抢不到跨进程租约（Busy）
+//
+// 2026-12-15 补充（阶段 C）：上面 6 个桶只覆盖 `append_delta_to` 的出口，
+// `compact_and_publish` 还有 5 个**完全没记账**的入口（QoS 推迟重试 / persist 兜底 /
+// 覆盖层超限 ×2 / EscalateBase）。于是会出现「`compactions` 涨了、所有 `dk_reason_*`
+// 还是 0」这种自相矛盾的现场。下面 7/8/9/10 就是这 5 个入口的桶。
 const DK_NONE: u8 = 0;
 const DK_SEGMENTS: u8 = 1;
 const DK_BYTES: u8 = 2;
@@ -653,6 +658,17 @@ const DK_IDENTITY: u8 = 3;
 const DK_CORRUPT: u8 = 4;
 const DK_IOFAIL: u8 = 5;
 const DK_NOBASE: u8 = 6;
+/// QoS 推迟发布之后的「下一轮再试」入口（`persist_if_dirty` 里 `publish_defer_pending` 那条）。
+const DK_QOS_RETRY: u8 = 7;
+/// `persist_if_dirty` 的整份发布兜底（delta 明确不可用才走到，见 `persist_should_full_publish`）。
+const DK_PERSIST_FALLBACK: u8 = 8;
+/// 覆盖层超过 `overlay_compact_entries()`：刷新路径与后台巡路径两处共用同一个桶。
+const DK_OVERLAY_LIMIT: u8 = 9;
+/// delta 自压缩判定「折叠无效」⇒ 升级为整份 base 重写（`SelfCompactVerdict::EscalateBase`）。
+const DK_ESCALATE_BASE: u8 = 10;
+/// 未标注来源的漏斗入口：只有测试直接调 `compact_and_publish_to` 才会出现。
+/// 它**不是**一个桶（不累加任何计数器），只用来把「有人没带 reason 就重写」暴露成差集。
+const DK_UNSPECIFIED: u8 = 255;
 
 /// R2b：最近一次触发整份重写的 reason（`DK_*`；0 = 本进程还没发生）。
 static DK_LAST_REASON: std::sync::atomic::AtomicU8 =
@@ -665,23 +681,98 @@ static DK_REASON_IDENTITY: AtomicU64 = AtomicU64::new(0);
 static DK_REASON_CORRUPT: AtomicU64 = AtomicU64::new(0);
 static DK_REASON_IOFAIL: AtomicU64 = AtomicU64::new(0);
 static DK_REASON_NOBASE: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_QOS_RETRY: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_PERSIST_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_OVERLAY_LIMIT: AtomicU64 = AtomicU64::new(0);
+static DK_REASON_ESCALATE_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// 阶段 C：**所有**进入整份重写漏斗的次数（含抢不到租约就返回的那种尝试）。
+///
+/// 与 `Σ dk_reason_*` 的关系（这是本段的核心不变量）：
+/// ```text
+/// Σ dk_reason_*  ≤  compact_entries_total       （恒成立，结构性保证）
+/// 差集 dk_reason_unattributed = entries − Σ reasons
+/// ```
+/// 为什么恒成立：**唯一**给 reason 桶加数的位置是漏斗 `compact_and_publish_to_reasoned`，
+/// 而它在同一个函数里先 `note_dk` 再进 `compact_and_publish_to_inner`，后者做的第一件事
+/// 就是 `COMPACT_ENTRIES_TOTAL += 1`。每次整份重写恰好贡献「1 次 entries + 0 或 1 次某个桶」，
+/// 所以差集 ≥ 0 与线程调度无关、与并行测试也无关。
+/// 差集 > 0 = 有新入口直接调了不带 reason 的漏斗（测试里调 `_to` 也会这样）。
+static COMPACT_ENTRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 阶段 A：`identity` / `corrupt` 走「重建 delta」而不是整份重写的累计次数。
+///
+/// 这是「本来会写 815 MB，实际只重写了 delta」的直接证据：与 `compactions` 配对读，
+/// 该字段涨而 `compactions` 不涨 = 分级重试生效。
+static STATS_DK_REBUILD: AtomicU64 = AtomicU64::new(0);
+/// 阶段 A：`iofail` 退避重试的**实际尝试次数**（3 次都失败也记 3 次）。
+static STATS_DK_IOFAIL_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 /// R2b：记一次「本轮必须做整份 compaction」的原因。
+///
+/// **调用点只有一处**：整份重写的唯一漏斗 `compact_and_publish_to_reasoned`。
+/// 早期版本在 `append_delta_to` 的每个出口直接调它，结果「判定要 compaction」与
+/// 「真的进了漏斗」两件事可以不一致（阶段性重试会把后者吃掉的），于是
+/// `Σreason` 与 `compactions` 对不上、也没法用差集发现漏记的入口。现在 reason 跟着
+/// `DeltaAppend::NeedCompaction(reason)` 一路传到漏斗，计数位置与重写位置严格一一对应。
 ///
 /// 传未知值时只更新 `DK_LAST_REASON`，不累加到任何一个具名计数器（宁可少记，
 /// 也不要把它偷偷算进某个已有的 bucket —— 那会让归因失真）。
 fn note_dk(reason: u8) {
+    if reason == DK_UNSPECIFIED {
+        // 未标注来源的漏斗入口（测试直调 `_to`）：既不算进任何桶，也不覆盖「最近一次
+        // 真实原因」——否则一个测试用例就能把生产现场的最后一次归因抹成 255。
+        return;
+    }
     DK_LAST_REASON.store(reason, Ordering::Relaxed);
-    let counter = match reason {
+    let Some(counter) = dk_bucket_for(reason) else { return };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// reason → 桶的映射表（纯函数，`note_dk` 与单测共用）。
+fn dk_bucket_for(reason: u8) -> Option<&'static AtomicU64> {
+    Some(match reason {
         DK_SEGMENTS => &DK_REASON_SEGMENTS,
         DK_BYTES => &DK_REASON_BYTES,
         DK_IDENTITY => &DK_REASON_IDENTITY,
         DK_CORRUPT => &DK_REASON_CORRUPT,
         DK_IOFAIL => &DK_REASON_IOFAIL,
         DK_NOBASE => &DK_REASON_NOBASE,
-        _ => return,
-    };
-    counter.fetch_add(1, Ordering::Relaxed);
+        DK_QOS_RETRY => &DK_REASON_QOS_RETRY,
+        DK_PERSIST_FALLBACK => &DK_REASON_PERSIST_FALLBACK,
+        DK_OVERLAY_LIMIT => &DK_REASON_OVERLAY_LIMIT,
+        DK_ESCALATE_BASE => &DK_REASON_ESCALATE_BASE,
+        _ => return None,
+    })
+}
+
+/// 十个桶的当前值（顺序与 `dk_reason_*` 字段一致）。
+fn dk_reason_buckets() -> [u64; 10] {
+    [
+        DK_REASON_SEGMENTS.load(Ordering::Relaxed),
+        DK_REASON_BYTES.load(Ordering::Relaxed),
+        DK_REASON_IDENTITY.load(Ordering::Relaxed),
+        DK_REASON_CORRUPT.load(Ordering::Relaxed),
+        DK_REASON_IOFAIL.load(Ordering::Relaxed),
+        DK_REASON_NOBASE.load(Ordering::Relaxed),
+        DK_REASON_QOS_RETRY.load(Ordering::Relaxed),
+        DK_REASON_PERSIST_FALLBACK.load(Ordering::Relaxed),
+        DK_REASON_OVERLAY_LIMIT.load(Ordering::Relaxed),
+        DK_REASON_ESCALATE_BASE.load(Ordering::Relaxed),
+    ]
+}
+
+/// 所有 reason 桶之和（与 `COMPACT_ENTRIES_TOTAL` 配对算差集；生产侧用
+/// `stats()` 里的差集字段，这里只给单测算「Σreasons ≤ entries」用）。
+#[cfg(test)]
+fn dk_reasons_sum() -> u64 {
+    dk_reason_buckets().iter().fold(0u64, |a, b| a.saturating_add(*b))
+}
+
+/// 归因差集：进了漏斗但没带 reason 的入口数。纯函数，`saturating_sub` 保证 ≥ 0
+/// （理论上不会为负，为负说明有人绕过漏斗直接给桶加数——那是 bug）。
+fn dk_attribution_gap(entries: u64, reasons_sum: u64) -> u64 {
+    entries.saturating_sub(reasons_sum)
 }
 
 /// T1.1k：**刷新轮的全局速率上限**（次/秒，默认 4）。
@@ -2412,6 +2503,32 @@ pub struct IndexStats {
     ///
     /// 只在**线程真的被 spawn** 时自增：被退避闸/宽限期/积压退避挡掉的那些轮不算。
     pub untrusted_sweep_total: u64,
+    /// 阶段 C：**所有**进入整份重写漏斗的次数（含「抢不到跨进程租约就放弃」的尝试）。
+    ///
+    /// 与各 `dk_reason_*` 之和配对读：`Σ reasons ≤ compact_entries_total` 是结构性
+    /// 成立的（每次重写恰好 1 次 entries + 0/1 次某个桶），差集见 `dk_reason_unattributed`。
+    pub compact_entries_total: u64,
+    /// 阶段 C：QoS 推迟之后的重试入口触发的整份重写累计次数（原先完全没记账）。
+    pub dk_reason_qos_retry: u64,
+    /// 阶段 C：`persist_if_dirty` 整份发布兜底触发的累计次数（原先完全没记账）。
+    pub dk_reason_persist_fallback: u64,
+    /// 阶段 C：覆盖层超限触发的累计次数（刷新路径 + 后台巡路径共用）。
+    pub dk_reason_overlay_limit: u64,
+    /// 阶段 C：`EscalateBase`（delta 折叠无效）升级为整份重写的累计次数。
+    pub dk_reason_escalate_base: u64,
+    /// 阶段 C：归因差集 = `compact_entries_total − Σ dk_reason_*`（饱和到 0）。
+    ///
+    /// **> 0 = 又出现了没带 reason 的整份重写入口**（或者测试直接调了
+    /// `compact_and_publish_to`）。这是「`compactions` 涨了但所有 reason 都是 0」
+    /// 那种自相矛盾的永久性兜底：只要有差集，就说明归因链还有缺口。
+    pub dk_reason_unattributed: u64,
+    /// 阶段 A：`identity`/`corrupt` 走「重建 delta」而不是整份重写的累计次数。
+    /// 与 `compactions` 配对读：本字段涨而 `compactions` 不涨 = 分级重试真的省下了重写。
+    pub dk_retry_rebuild_total: u64,
+    /// 阶段 A：`iofail` 退避重试的**实际尝试次数**（3 次全失败也记 3 次）。
+    pub dk_retry_iofail_attempts: u64,
+    /// 阶段 A：`RUST_SEEK_DK_RETRY` 的生效值（false = 已回到「一律整份重写」的旧行为）。
+    pub dk_retry_enabled: bool,
 }
 
 impl IndexStats {
@@ -2461,7 +2578,14 @@ impl IndexStats {
                 // 与 `sweeps_deferred` 配对读：deferred 涨而本字段不涨 = 一直被闸挡住；
                 // 本字段每 ~30 min +1 而 `need_full_scan` 仍不转 false = 巡了却清不掉标志，
                 // 那时才该评估「独立更长退避」，而不是先加节流。
-                "\"untrusted_sweep_total\":{}}}"
+                "\"untrusted_sweep_total\":{},",
+                // 阶段 C/A：整份重写的归因闭环 + 分级重试观测出口。同一约定——只在末尾追加。
+                "\"compact_entries_total\":{},",
+                "\"dk_reason_qos_retry\":{},\"dk_reason_persist_fallback\":{},",
+                "\"dk_reason_overlay_limit\":{},\"dk_reason_escalate_base\":{},",
+                "\"dk_reason_unattributed\":{},",
+                "\"dk_retry_rebuild_total\":{},\"dk_retry_iofail_attempts\":{},",
+                "\"dk_retry_enabled\":{}}}"
             ),
             self.entries,
             self.dirs,
@@ -2544,13 +2668,22 @@ impl IndexStats {
             self.dk_reason_iofail,
             self.dk_reason_nobase,
             self.untrusted_sweep_total,
+            self.compact_entries_total,
+            self.dk_reason_qos_retry,
+            self.dk_reason_persist_fallback,
+            self.dk_reason_overlay_limit,
+            self.dk_reason_escalate_base,
+            self.dk_reason_unattributed,
+            self.dk_retry_rebuild_total,
+            self.dk_retry_iofail_attempts,
+            self.dk_retry_enabled,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
         format!(
-            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}\nwatch_overflow_total: {}\nwatch_fail_total: {}\nwatch_zero_total: {}\nneed_full_scan_set_total: {}\nneed_full_scan_cleared_total: {}\nneed_full_scan_set_watch_overflow: {}\nneed_full_scan_set_watch_fail: {}\nneed_full_scan_set_watch_start_fail: {}\nneed_full_scan_set_watch_zero: {}\nneed_full_scan_set_usn_stale: {}\nneed_full_scan_set_other: {}\nwatch_buffer_kb: {}\ndirs_enumerated_total: {}\nentries_enumerated_total: {}\nrefresh_cpu_us: {}\ndelta_need_compaction_reason: {}\ndk_reason_segments: {}\ndk_reason_bytes: {}\ndk_reason_identity: {}\ndk_reason_corrupt: {}\ndk_reason_iofail: {}\ndk_reason_nobase: {}\nuntrusted_sweep_total: {}",
+            "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}\nwatch_overflow_total: {}\nwatch_fail_total: {}\nwatch_zero_total: {}\nneed_full_scan_set_total: {}\nneed_full_scan_cleared_total: {}\nneed_full_scan_set_watch_overflow: {}\nneed_full_scan_set_watch_fail: {}\nneed_full_scan_set_watch_start_fail: {}\nneed_full_scan_set_watch_zero: {}\nneed_full_scan_set_usn_stale: {}\nneed_full_scan_set_other: {}\nwatch_buffer_kb: {}\ndirs_enumerated_total: {}\nentries_enumerated_total: {}\nrefresh_cpu_us: {}\ndelta_need_compaction_reason: {}\ndk_reason_segments: {}\ndk_reason_bytes: {}\ndk_reason_identity: {}\ndk_reason_corrupt: {}\ndk_reason_iofail: {}\ndk_reason_nobase: {}\nuntrusted_sweep_total: {}\ncompact_entries_total: {}\ndk_reason_qos_retry: {}\ndk_reason_persist_fallback: {}\ndk_reason_overlay_limit: {}\ndk_reason_escalate_base: {}\ndk_reason_unattributed: {}\ndk_retry_rebuild_total: {}\ndk_retry_iofail_attempts: {}\ndk_retry_enabled: {}",
             self.entries,
             self.dirs,
             self.cache_bytes,
@@ -2632,6 +2765,15 @@ impl IndexStats {
             self.dk_reason_iofail,
             self.dk_reason_nobase,
             self.untrusted_sweep_total,
+            self.compact_entries_total,
+            self.dk_reason_qos_retry,
+            self.dk_reason_persist_fallback,
+            self.dk_reason_overlay_limit,
+            self.dk_reason_escalate_base,
+            self.dk_reason_unattributed,
+            self.dk_retry_rebuild_total,
+            self.dk_retry_iofail_attempts,
+            self.dk_retry_enabled,
         )
     }
 }
@@ -2663,6 +2805,11 @@ pub fn stats() -> IndexStats {
             }
             None => (0, 0, 0, 0, "none", 0, 0),
         };
+    // 阶段 C：归因快照必须在同一个「先 entries 后 reasons」的顺序里取，否则并发下
+    // 差集可能瞬时为负、被饱和成 0，把真实缺口藏掉。这里取一次就够（同一份快照内部自洽）。
+    let compact_entries_total = COMPACT_ENTRIES_TOTAL.load(Ordering::Relaxed);
+    let buckets = dk_reason_buckets();
+    let reasons_sum = buckets.iter().fold(0u64, |a, b| a.saturating_add(*b));
     IndexStats {
         entries,
         dirs,
@@ -2750,13 +2897,26 @@ pub fn stats() -> IndexStats {
         entries_enumerated_total: STATS_ENTRIES_ENUMERATED.load(Ordering::Relaxed),
         refresh_cpu_us: STATS_REFRESH_CPU_US.load(Ordering::Relaxed),
         delta_need_compaction_reason: DK_LAST_REASON.load(Ordering::Relaxed),
-        dk_reason_segments: DK_REASON_SEGMENTS.load(Ordering::Relaxed),
-        dk_reason_bytes: DK_REASON_BYTES.load(Ordering::Relaxed),
-        dk_reason_identity: DK_REASON_IDENTITY.load(Ordering::Relaxed),
-        dk_reason_corrupt: DK_REASON_CORRUPT.load(Ordering::Relaxed),
-        dk_reason_iofail: DK_REASON_IOFAIL.load(Ordering::Relaxed),
-        dk_reason_nobase: DK_REASON_NOBASE.load(Ordering::Relaxed),
+        // 阶段 C：下面 6 个桶与前面的差集取自同一份 `buckets` 快照，保证
+        // 「entries − Σreasons」与逐字段读出来的是同一时刻的值（否则并发下会对不上）。
+        dk_reason_segments: buckets[0],
+        dk_reason_bytes: buckets[1],
+        dk_reason_identity: buckets[2],
+        dk_reason_corrupt: buckets[3],
+        dk_reason_iofail: buckets[4],
+        dk_reason_nobase: buckets[5],
         untrusted_sweep_total: STATS_UNTRUSTED_SWEEPS.load(Ordering::Relaxed),
+        // 阶段 C：归因闭环。先取 entries 再取 Σreasons（顺序固定），差集用饱和减法。
+        compact_entries_total,
+        dk_reason_qos_retry: buckets[6],
+        dk_reason_persist_fallback: buckets[7],
+        dk_reason_overlay_limit: buckets[8],
+        dk_reason_escalate_base: buckets[9],
+        dk_reason_unattributed: dk_attribution_gap(compact_entries_total, reasons_sum),
+        // 阶段 A：分级重试的观测出口。
+        dk_retry_rebuild_total: STATS_DK_REBUILD.load(Ordering::Relaxed),
+        dk_retry_iofail_attempts: STATS_DK_IOFAIL_ATTEMPTS.load(Ordering::Relaxed),
+        dk_retry_enabled: dk_retry_enabled(),
     }
 }
 
@@ -3210,7 +3370,8 @@ pub fn persist_if_dirty() {
         let big = lock().as_ref().map_or(false, |ix| delta_refresh_mode(ix));
         let ok = if big {
             if publish_pace_allows_start() {
-                compact_and_publish()
+                // 阶段 C：QoS 推迟之后的重试入口（原先完全没记账，dk_reason_* 看不到它）
+                compact_and_publish_reasoned(DK_QOS_RETRY)
             } else {
                 false
             }
@@ -3236,8 +3397,15 @@ pub fn persist_if_dirty() {
                 reset_journal_after_delta();
                 return;
             }
-            DeltaAppend::NeedCompaction => {
-                if compact_and_publish() {
+            DeltaAppend::NeedCompaction(reason) => {
+                // 阶段 A：先试便宜路径（identity/corrupt ⇒ 重建 delta；iofail ⇒ 退避重试），
+                // 只有不适用/失败才真的整份重写 815 MB。`RUST_SEEK_DK_RETRY=0` 时
+                // `dk_try_cheap_recovery` 恒返回 false ⇒ 逐字回到改动前的行为。
+                if dk_try_cheap_recovery(reason, &ops) {
+                    mark_delta_saved(cur);
+                    return;
+                }
+                if compact_and_publish_reasoned(reason) {
                     return;
                 }
                 DELTA_FALLBACK_NEEDED.store(true, Ordering::SeqCst);
@@ -3262,7 +3430,12 @@ pub fn persist_if_dirty() {
     // 回退整份发布：delta 模式下内存 base 不含覆盖层，必须走 compaction 先合并；
     // 小表（整表重建模式）沿用原来的节流 publish。
     let big = lock().as_ref().map_or(false, |ix| delta_refresh_mode(ix));
-    let ok = if big { compact_and_publish() } else { publish_throttled() };
+    // 阶段 C：persist 的整份发布兜底（第二个原先没记账的入口）
+    let ok = if big {
+        compact_and_publish_reasoned(DK_PERSIST_FALLBACK)
+    } else {
+        publish_throttled()
+    };
     if ok {
         DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
     } else if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
@@ -3765,7 +3938,9 @@ fn refresh_now_mode(allow_full_sweep: bool) -> bool {
     match compact {
         // 覆盖层太大：合并进 base 再发布（一次 O(N) 换回调查询叠加成本）
         OverlayCompactDecision::Run | OverlayCompactDecision::Force => {
-            if !compact_and_publish() {
+            // 阶段 C：覆盖层超限触发的整份重写（原先没记账）。刷新路径与后台巡路径
+            // 共用 DK_OVERLAY_LIMIT 桶 —— 两者的判据、代价完全一样。
+            if !compact_and_publish_reasoned(DK_OVERLAY_LIMIT) {
                 let _ = flush_after_refresh(gen);
             }
         }
@@ -3976,7 +4151,8 @@ pub fn spawn_refresh_async() -> bool {
         // 失败保持脏，下一轮维护重试或回退整份 publish。
         match compact {
             OverlayCompactDecision::Run | OverlayCompactDecision::Force => {
-                if !compact_and_publish() {
+                // 阶段 C：后台巡路径的覆盖层超限入口（与刷新路径共用同一个桶）。
+                if !compact_and_publish_reasoned(DK_OVERLAY_LIMIT) {
                     let _ = flush_after_refresh(gen);
                 }
             }
@@ -11477,12 +11653,25 @@ fn materialize_overlay(index: &mut Index) -> bool {
 /// 说明：合并这一段在索引锁内完成（一次性 100–300 ms），因为锁外合并需要复制整张
 /// 条目表（~90 MB）与路径池（~470 MB）才能保证读者看到一致快照，峰值内存翻倍；
 /// compaction 是低频事件（阈值级），这次停顿可以接受。每轮刷新仍是 O(变更)。
-fn compact_and_publish() -> bool {
-    let Some(path) = cache_path() else { return false };
+/// 整份重写的**唯一漏斗**：生产路径上的每个入口都必须带 reason 进来。
+///
+/// 归因（`note_dk`）与总计数（`COMPACT_ENTRIES_TOTAL`）都只在这里做，所以
+/// `Σ dk_reason_* ≤ compact_entries_total` 是结构性成立的（每次重写恰好
+/// 「1 次 entries + 0/1 次某个桶」），差集 = 没带 reason 的入口数。
+///
+/// 这也是 reason 必须跟着 `DeltaAppend::NeedCompaction(reason)` 一路传下来的原因：
+/// 判定点记一次账的旧做法在阶段 A 之后会失真 —— 有便宜路径（重建 delta / 退避重试）
+/// 会把「要重写」的决定吃掉，那时 bucket 涨了但根本没有整份重写。
+fn compact_and_publish_reasoned(reason: u8) -> bool {
+    let Some(path) = cache_path() else {
+        // 连 base 路径都没有：什么都没重写，不记 entries 也不记 reason（不变量保持）。
+        return false;
+    };
+    note_dk(reason);
     compact_and_publish_to(&path)
 }
 
-/// [`compact_and_publish`] 的本体：发布目标显式传入（单测用临时目录，绝不动真实缓存）。
+/// [`compact_and_publish_reasoned`] 的本体：发布目标显式传入（单测用临时目录，绝不动真实缓存）。
 ///
 /// T1.1i：整份重写耗时单独记进 `Stats.last_compact_ms`，**不计入** `last_refresh_us`。
 fn compact_and_publish_to(path: &Path) -> bool {
@@ -11493,6 +11682,9 @@ fn compact_and_publish_to(path: &Path) -> bool {
 }
 
 fn compact_and_publish_to_inner(path: &Path) -> bool {
+    // 阶段 C：所有整份重写的入口计数。放在函数第一行（抢租约之前）——
+    // 「抢不到租约就放弃」也是一次真实的重写尝试，不记会低估重写频率。
+    COMPACT_ENTRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
     // 与 publish_cache 同一把跨进程租约：同一时刻只允许一个进程重写整份缓存
     let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
         crate::lease::Acquire::Busy => return false,
@@ -12128,7 +12320,11 @@ static DELTA_WSTATE: Mutex<DeltaWriteState> = Mutex::new(DeltaWriteState {
 enum DeltaAppend {
     Ok,
     /// base 已换代 / delta 损坏 / 超过段数或体积阈值：需要整份 publish（compaction）
-    NeedCompaction,
+    ///
+    /// 阶段 C 起带 `DK_*` reason：判定点不再自己 `note_dk`（判定 ≠ 真的整份重写，
+    /// 阶段 A 的便宜路径会把一部分吃掉），由它一路传到唯一漏斗统一记账；
+    /// 阶段 A 起这个 reason 还同时决定「先试哪条便宜路径」。
+    NeedCompaction(u8),
     /// 本次写不了（磁盘错误 / 抢不到跨进程租约）：保持脏，下一轮重试
     Fail,
 }
@@ -12169,8 +12365,7 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
         return DeltaAppend::Ok;
     }
     let Some((base_unix, tag)) = read_base_identity(base) else {
-        note_dk(DK_IDENTITY);
-        return DeltaAppend::NeedCompaction;
+        return DeltaAppend::NeedCompaction(DK_IDENTITY);
     };
     let dpath = delta_path_for(base);
     let mut st = DELTA_WSTATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -12181,19 +12376,16 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
     } else if !st.inited || st.base_unix != base_unix || st.tag != tag || st.len != file_len {
         // 进程刚启动 / 文件被别的写者动过：重新扫段头把状态对齐
         let Ok(raw) = std::fs::read(&dpath) else {
-            note_dk(DK_IOFAIL);
             return DeltaAppend::Fail;
         };
         let Some(segs) = scan_delta_segments(&raw) else {
             // 损坏文件：整份 publish 覆盖它，别让读者永远停在坏 delta 上
-            note_dk(DK_CORRUPT);
-            return DeltaAppend::NeedCompaction;
+            return DeltaAppend::NeedCompaction(DK_CORRUPT);
         };
         match segs.last() {
             Some(last) if last.base_unix == base_unix && last.tag == tag => {
                 if last.seq > u32::MAX as u64 {
-                    note_dk(DK_IDENTITY);
-                    return DeltaAppend::NeedCompaction;
+                    return DeltaAppend::NeedCompaction(DK_IDENTITY);
                 }
                 st.inited = true;
                 st.len = file_len;
@@ -12204,8 +12396,7 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
             Some(_) => {
                 // 末段的 (base_unix, tag) 与当前 base 不符：delta 属于上一代 base，
                 // 只能整份重建。2026-12-15 那次 2.1 MB 触发 815 MB 重写最可能是这里。
-                note_dk(DK_IDENTITY);
-                return DeltaAppend::NeedCompaction;
+                return DeltaAppend::NeedCompaction(DK_IDENTITY);
             }
             None => *st = DeltaWriteState { inited: true, ..Default::default() },
         }
@@ -12213,20 +12404,17 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
 
     let seq = st.seq + 1;
     if st.seq >= delta_max_segments() {
-        note_dk(DK_SEGMENTS);
-        return DeltaAppend::NeedCompaction;
+        return DeltaAppend::NeedCompaction(DK_SEGMENTS);
     }
     let buf = encode_delta_segment(seq as u64, base_unix, tag, ops);
     if st.len + buf.len() as u64 > delta_max_bytes() {
-        note_dk(DK_BYTES);
-        return DeltaAppend::NeedCompaction;
+        return DeltaAppend::NeedCompaction(DK_BYTES);
     }
     let opened = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(&dpath);
     let Ok(mut file) = opened else {
-        note_dk(DK_IOFAIL);
         return DeltaAppend::Fail;
     };
     let ok = file
@@ -12238,8 +12426,7 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
         // 半截段会毒化整个 delta 文件：删掉，下一轮走 compaction 重建 base
         let _ = std::fs::remove_file(&dpath);
         st.inited = false;
-        note_dk(DK_IOFAIL);
-        return DeltaAppend::NeedCompaction;
+        return DeltaAppend::NeedCompaction(DK_IOFAIL);
     }
     st.inited = true;
     st.len += buf.len() as u64;
@@ -12418,7 +12605,8 @@ fn self_compact_delta_if_needed() -> bool {
             if std::env::var_os("RUST_SEEK_DEBUG").is_some() {
                 eprintln!("[debug] delta 体积超限且折叠无效 ⇒ 升级为 base compaction");
             }
-            compact_and_publish()
+            // 阶段 C：EscalateBase 这个入口原先也完全没记账。
+            compact_and_publish_reasoned(DK_ESCALATE_BASE)
         }
     }
 }
@@ -12426,11 +12614,13 @@ fn self_compact_delta_if_needed() -> bool {
 /// 生产写法：拿跨进程发布租约再 append，保证同一时刻只有一个进程写 delta。
 fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
     let Some(base) = cache_path() else {
-        note_dk(DK_NOBASE);
+        // 阶段 C：这里**不再** note_dk(DK_NOBASE)。`Fail` 不会触发整份重写，
+        // 给它记一个 reason 会破坏「Σreason ≤ compact_entries_total」的不变量
+        // （那会让差集变负、归因彻底失真）。nobase 桶保留字段兼容，但恒为 0。
         return DeltaAppend::Fail;
     };
     let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
-        crate::lease::Acquire::Busy => { note_dk(DK_NOBASE); return DeltaAppend::Fail },
+        crate::lease::Acquire::Busy => return DeltaAppend::Fail,
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
@@ -12534,6 +12724,211 @@ fn delta_clear_unflushed() {
     retry.clear();
 }
 
+// ---------- 阶段 A：`NeedCompaction` 的分级重试 ----------
+//
+// 背景（2026-12-15 现场）：`Fail`（这批写不了）路径本来就有「保持脏、下一轮重试」的
+// 缓冲；`NeedCompaction` 却**一级缓冲都没有** —— 一次瞬时身份失配 / 一次瞬时写失败
+// 直接进 `compact_and_publish`，代价是 O(800 万条) merge + 815 MB 整份重写
+// （实测 `last_compact_ms = 13,621 ms`，而当时 `delta_bytes` 只有 2.1 MB）。
+//
+// 分级策略（按 reason 选便宜路径，便宜路径不行才整份重写）：
+//
+// | reason                          | 行为                                             |
+// |---------------------------------|--------------------------------------------------|
+// | identity / corrupt              | **重建 delta**：把内存 overlay 写成单个新段，不碰 base |
+// | iofail                          | **退避重试 3 次**（瞬时写失败重试大概率能过）        |
+// | segments / bytes                | 保持立即整份重写（真的攒够了，就该压）               |
+// | qos_retry / persist_fallback /  | 保持立即整份重写（这些入口的语义本来就是「就该重写」） |
+// | overlay_limit / escalate_base   |                                                  |
+//
+// 逃生口：`RUST_SEEK_DK_RETRY=0`（或 false/off/no）⇒ 逐字回到改动前的行为，
+// 所有 reason 一律立即整份重写。非法值回退默认（开），不 panic。
+
+/// `RUST_SEEK_DK_RETRY`：默认开。`0/false/off/no` 关闭，其余非法值回退默认（开）。
+fn dk_retry_enabled() -> bool {
+    match std::env::var("RUST_SEEK_DK_RETRY") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// `iofail` 的退避重试次数（不含最初那次失败的 append）与首次退避毫秒数（逐次翻倍）。
+/// 总退避 = 10 + 20 + 40 = 70 ms，只发生在「本来就准备重写 815 MB」的路径上。
+const DK_IOFAIL_RETRIES: u32 = 3;
+const DK_IOFAIL_BACKOFF_MS: u64 = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DkPlan {
+    /// 立即整份重写（= 改动前的行为）。
+    FullRewrite,
+    /// 重建 delta：把 overlay（含删除标记）写成单个新段，原子替换旧 delta。
+    RebuildDelta,
+    /// 退避重试 N 次 append，都失败才升级为整份重写。
+    RetryAppend(u32),
+}
+
+/// 纯函数：某个 reason 该走哪条便宜路径。
+fn dk_plan_for(reason: u8) -> DkPlan {
+    match reason {
+        DK_IDENTITY | DK_CORRUPT => DkPlan::RebuildDelta,
+        DK_IOFAIL => DkPlan::RetryAppend(DK_IOFAIL_RETRIES),
+        _ => DkPlan::FullRewrite,
+    }
+}
+
+/// 纯逻辑（可注入闭包）：最多 `tries` 次尝试，中间按 `backoff_ms` 指数退避。
+/// 返回 `(成功?, 实际尝试次数)`。抽成闭包是为了单测能确定性地模拟「前两次失败、
+/// 第三次成功」，不必真的去制造磁盘写失败（那种用例在 CI 上必然是 flaky 的）。
+fn dk_retry_attempts<F>(tries: u32, backoff_ms: u64, mut attempt: F) -> (bool, u32)
+where
+    F: FnMut() -> DeltaAppend,
+{
+    let tries = tries.max(1);
+    let mut used = 0u32;
+    for i in 0..tries {
+        if i > 0 && backoff_ms > 0 {
+            let shift = (i - 1).min(3);
+            std::thread::sleep(Duration::from_millis(backoff_ms << shift));
+        }
+        used += 1;
+        STATS_DK_IOFAIL_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if attempt() == DeltaAppend::Ok {
+            return (true, used);
+        }
+    }
+    (false, used)
+}
+
+/// 重建 delta 时要写进去的等效操作集：**内存 overlay 是权威变更集**。
+///
+/// 任务书里点名要回答的正确性问题 —— identity 失配时「清 overlay」怎么处理删除标记：
+///
+/// **绝不能直接丢弃 overlay。** overlay 的 `removed` 是「相对当前 base 的墓碑」：
+/// 直接丢掉它，已删路径既不在新 delta 里、也没进 base，下一次 `materialize_overlay`
+/// 就会把它从旧 base 里原样留下 ⇒ **复活已删路径**。
+/// 所以这里把 `removed` 逐条编码成 DEL 写进新 delta，与 `added` 一起构成
+/// 「相对当前 base 的完整增量」：读者按 `base + delta` 重放，DEL 继续压住旧 base
+/// 里的条目，等下一次 compaction 再折进 base。**什么都没丢**，因此也**不需要**
+/// 重新从 journal / 全盘巡补齐（那才是真正会拖 17–48 s 的方案）。
+///
+/// 磁盘上旧 delta 的段只在「段头 (base_unix,tag) 全部等于当前 base 身份」时才折进来；
+/// 换代残留段描述的是一个已经不存在的 base，必须丢弃（这正是 identity#3 的现场）。
+fn dk_rebuild_delta_ops(base: &Path, extra: &[DeltaOp]) -> Vec<DeltaOp> {
+    let mut eff = DeltaOverlay::default();
+    if let Some((base_unix, tag)) = read_base_identity(base) {
+        if let Ok(raw) = std::fs::read(delta_path_for(base)) {
+            if let Some(segs) = scan_delta_segments(&raw) {
+                let mut file_ops: Vec<DeltaOp> = Vec::new();
+                let mut usable = true;
+                for seg in &segs {
+                    if seg.base_unix != base_unix || seg.tag != tag {
+                        usable = false;
+                        break;
+                    }
+                    match decode_delta_ops(&raw, seg) {
+                        Some(mut o) => file_ops.append(&mut o),
+                        None => {
+                            usable = false;
+                            break;
+                        }
+                    }
+                }
+                if usable {
+                    eff.apply_ops(&file_ops);
+                }
+            }
+        }
+    }
+    // 内存 overlay：added 与 removed **都要**（互斥集合，合成时不会互相覆盖）
+    if let Some(ix) = lock().as_ref() {
+        let mut mem: Vec<DeltaOp> = Vec::with_capacity(ix.overlay.entries());
+        for (p, size, mtime, is_dir) in &ix.overlay.added {
+            mem.push(DeltaOp::set(p, *size, *mtime, *is_dir));
+        }
+        for p in &ix.overlay.removed {
+            mem.push(DeltaOp::del(p));
+        }
+        eff.apply_ops(&mem);
+    }
+    // 当前这批还没落盘的操作最新：覆盖上面两者
+    eff.apply_ops(extra);
+    let mut out: Vec<DeltaOp> = Vec::with_capacity(eff.entries());
+    for (p, size, mtime, is_dir) in &eff.added {
+        out.push(DeltaOp::set(p, *size, *mtime, *is_dir));
+    }
+    for p in &eff.removed {
+        out.push(DeltaOp::del(p));
+    }
+    out
+}
+
+/// 重建 delta（原子：同目录 tmp + rename；失败不动旧文件）。**不碰 base。**
+///
+/// 刻意调 `compact_delta_file_inner` 而不是 `compact_delta_file`：后者会把
+/// `last_compact_ms` 覆盖成这次重建的几毫秒，而那个字段的口径是「整份 815 MB 重写的
+/// 耗时」，混读会让下一轮归因又失真。
+fn dk_rebuild_delta_inner(base: &Path, extra: &[DeltaOp]) -> bool {
+    if read_base_identity(base).is_none() {
+        // base 都读不出身份（瞬时打不开 / 不存在）：重建无从谈起 ⇒ 交给整份重写兜底。
+        return false;
+    }
+    let ops = dk_rebuild_delta_ops(base, extra);
+    if !compact_delta_file_inner(base, &ops) {
+        return false;
+    }
+    STATS_DK_REBUILD.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// 便宜路径的本体，**不含跨进程租约**（单测直接在临时目录上调这里）。
+/// 返回 true = 这批变更已经以 delta 形式落盘，调用方按 `Ok` 收尾即可。
+fn dk_cheap_recovery_inner(base: &Path, reason: u8, ops: &[DeltaOp]) -> bool {
+    match dk_plan_for(reason) {
+        DkPlan::FullRewrite => false,
+        DkPlan::RebuildDelta => dk_rebuild_delta_inner(base, ops),
+        DkPlan::RetryAppend(tries) => {
+            let (ok, _) = dk_retry_attempts(tries, DK_IOFAIL_BACKOFF_MS, || {
+                append_delta_to(base, ops)
+            });
+            ok
+        }
+    }
+}
+
+/// 生产入口：抢 PUBLISH 租约（与 `append_delta_segment` 同一把）后按 reason 试便宜路径。
+///
+/// 返回 true = 已落盘（调用方按 `Ok` 收尾）；false = 不适用 / 失败，调用方走整份重写。
+fn dk_try_cheap_recovery(reason: u8, ops: &[DeltaOp]) -> bool {
+    if !dk_retry_enabled() {
+        // 逃生口：逐字回到改动前 —— 所有 reason 一律立即整份重写。
+        return false;
+    }
+    if dk_plan_for(reason) == DkPlan::FullRewrite {
+        return false;
+    }
+    let Some(base) = cache_path() else { return false };
+    let _lease = match crate::lease::try_acquire(crate::lease::PUBLISH) {
+        crate::lease::Acquire::Busy => return false,
+        crate::lease::Acquire::Mine(l) => Some(l),
+        crate::lease::Acquire::AlreadyMine => None,
+    };
+    dk_cheap_recovery_inner(&base, reason, ops)
+}
+
+/// 「这批变更已经以 delta 形式落盘」的统一收尾（与 `DeltaAppend::Ok` 分支逐行等价）。
+fn mark_delta_saved(gen: u64) {
+    SAVED_GEN.fetch_max(gen, Ordering::SeqCst);
+    if SAVED_GEN.load(Ordering::SeqCst) == CONTENT_GEN.load(Ordering::SeqCst) {
+        clear_dirty_pending();
+    }
+    DELTA_FALLBACK_NEEDED.store(false, Ordering::SeqCst);
+    // T1.1c：这批变更已由 delta 权威记录 ⇒ journal 收敛（只留未进 delta 的 pending）。
+    reset_journal_after_delta();
+}
+
 /// 刷新后落盘（T1.1a/T1.1b）：优先 append 增量段；只有阈值/失配/损坏才 compaction。
 /// 返回 true = 内容已经以某种形式落盘（读者能看到）。
 ///
@@ -12561,8 +12956,14 @@ fn flush_after_refresh(gen: u64) -> bool {
             reset_journal_after_delta();
             true
         }
-        DeltaAppend::NeedCompaction => {
-            let ok = compact_and_publish();
+        DeltaAppend::NeedCompaction(reason) => {
+            // 阶段 A：同 persist 路径 —— 先试便宜路径，不适用/失败才整份重写。
+            // 便宜路径成功时按 `Ok` 收尾（这批变更已经以 delta 形式落盘）。
+            if dk_try_cheap_recovery(reason, &ops) {
+                mark_delta_saved(gen);
+                return true;
+            }
+            let ok = compact_and_publish_reasoned(reason);
             if !ok {
                 // 合并/发布失败：这批操作留在积压里，下一轮重试（覆盖层里也有，不丢）
                 DELTA_FALLBACK_NEEDED.store(true, Ordering::SeqCst);
@@ -15676,7 +16077,10 @@ mod tests {
 
         // ---- 3) 触发 base compaction（把 overlay 折进 base） ----
         let t = Instant::now();
-        assert!(compact_and_publish(), "base compaction 失败");
+        assert!(
+            compact_and_publish_reasoned(DK_UNSPECIFIED),
+            "base compaction 失败"
+        );
         let compact_cost = t.elapsed().as_millis();
         let after_st = stats();
         assert_eq!(after_st.overlay_entries, 0, "compaction 后覆盖层必须归零");
@@ -20999,48 +21403,38 @@ mod tests {
         assert!(after > before, "忙等 30 ms 必须记到 CPU：{before} -> {after}");
     }
 
-    /// R2b：`note_dk` 的映射表 + 七个字段必须进 JSON/逐行输出。
+    /// R2b：`note_dk` 的映射表 + 字段必须进 JSON/逐行输出。
     ///
-    /// 映射表是本切片唯一的逻辑分支（其余都是直传），配错会让归因系统性失真。
-    /// 这里只断言「目标桶增加了」与 `DK_LAST_REASON` 跟上，**不断言其它桶不变**：
-    /// `cargo test` 并行跑，别的测试里的真实 delta 追加也会 bump 计数器，卡不变会 flaky。
-    /// 目标桶没涨就足以暴露「reason 映射到错桶」这类 bug。
+    /// 阶段 C 修订：映射断言改成**指针同一性**（`dk_bucket_for` 返回的静态量地址必须
+    /// 就是那个具名计数器）。这比「调一次 note_dk 看计数涨了」更强 —— 后者会让桶在
+    /// 没有对应整份重写的情况下自增，破坏「Σreason ≤ compact_entries_total」这条
+    /// 不变量（并行用例下就会互相污染）；指针断言零副作用，且能精确抓住「映射错桶」。
+    /// 「reason 真的会计数」由 `r2c_new_reason_buckets_count_at_the_funnel` 走真实漏斗验证。
     #[test]
     fn r2b_dk_reason_mapping_and_exposure() {
-        let buckets = [
-            (DK_SEGMENTS, 0usize),
-            (DK_BYTES, 1),
-            (DK_IDENTITY, 2),
-            (DK_CORRUPT, 3),
-            (DK_IOFAIL, 4),
-            (DK_NOBASE, 5),
+        let refs: [&AtomicU64; 6] = [
+            &DK_REASON_SEGMENTS,
+            &DK_REASON_BYTES,
+            &DK_REASON_IDENTITY,
+            &DK_REASON_CORRUPT,
+            &DK_REASON_IOFAIL,
+            &DK_REASON_NOBASE,
         ];
-        for (reason, idx) in buckets {
-            let load = || -> Vec<u64> {
-                // 静态量不能 move（AtomicU64 不是 Copy），这里取引用再 load。
-                let refs: [&AtomicU64; 6] = [
-                    &DK_REASON_SEGMENTS,
-                    &DK_REASON_BYTES,
-                    &DK_REASON_IDENTITY,
-                    &DK_REASON_CORRUPT,
-                    &DK_REASON_IOFAIL,
-                    &DK_REASON_NOBASE,
-                ];
-                refs.iter().map(|a| a.load(Ordering::Relaxed)).collect()
-            };
-            let before = load();
-            note_dk(reason);
-            let after = load();
+        let reasons = [DK_SEGMENTS, DK_BYTES, DK_IDENTITY, DK_CORRUPT, DK_IOFAIL, DK_NOBASE];
+        for (idx, reason) in reasons.iter().enumerate() {
+            let got = dk_bucket_for(*reason).expect("已知 reason 必须有桶");
             assert!(
-                after[idx] > before[idx],
-                "reason {reason} 必须累加到第 {idx} 个桶：{before:?} -> {after:?}"
-            );
-            assert_eq!(
-                DK_LAST_REASON.load(Ordering::Relaxed),
-                reason,
-                "最近一次 reason 必须跟上"
+                std::ptr::eq(got, refs[idx]),
+                "reason {reason} 必须映射到第 {idx} 个桶（映射表配错会让归因系统性失真）"
             );
         }
+        // 阶段 C 新增的四个桶也必须在表里；未知值与 DK_UNSPECIFIED 一律不给桶。
+        for reason in [DK_QOS_RETRY, DK_PERSIST_FALLBACK, DK_OVERLAY_LIMIT, DK_ESCALATE_BASE] {
+            assert!(dk_bucket_for(reason).is_some(), "reason {reason} 必须有桶");
+        }
+        assert!(dk_bucket_for(DK_UNSPECIFIED).is_none(), "未标注来源不算进任何桶");
+        assert!(dk_bucket_for(DK_NONE).is_none(), "DK_NONE 不算进任何桶");
+        assert!(dk_bucket_for(200).is_none(), "未知 reason 不给桶（宁可少记，也别记错桶）");
 
         let st = stats();
         let json = st.to_json();
@@ -21053,6 +21447,16 @@ mod tests {
             "dk_reason_corrupt",
             "dk_reason_iofail",
             "dk_reason_nobase",
+            // 阶段 C / A 新增
+            "compact_entries_total",
+            "dk_reason_qos_retry",
+            "dk_reason_persist_fallback",
+            "dk_reason_overlay_limit",
+            "dk_reason_escalate_base",
+            "dk_reason_unattributed",
+            "dk_retry_rebuild_total",
+            "dk_retry_iofail_attempts",
+            "dk_retry_enabled",
         ];
         for key in keys {
             assert!(
@@ -21071,11 +21475,342 @@ mod tests {
                 .is_some(),
             "reason 必须是数字：{json}"
         );
-        for key in &keys[1..] {
+        for key in &keys[1..keys.len() - 1] {
             assert!(
                 v.get(*key).and_then(|x| x.as_u64()).is_some(),
                 "{key} 必须是数字：{json}"
             );
         }
+        assert!(
+            v.get("dk_retry_enabled").and_then(|x| x.as_bool()).is_some(),
+            "dk_retry_enabled 必须是布尔：{json}"
+        );
+        // 不变量：差集 = entries − Σreasons（同一份快照内自洽，恒成立）
+        let sum = st.dk_reason_segments
+            + st.dk_reason_bytes
+            + st.dk_reason_identity
+            + st.dk_reason_corrupt
+            + st.dk_reason_iofail
+            + st.dk_reason_nobase
+            + st.dk_reason_qos_retry
+            + st.dk_reason_persist_fallback
+            + st.dk_reason_overlay_limit
+            + st.dk_reason_escalate_base;
+        assert_eq!(
+            st.dk_reason_unattributed,
+            dk_attribution_gap(st.compact_entries_total, sum),
+            "差集必须等于 entries − Σreasons"
+        );
+        assert!(
+            st.compact_entries_total >= sum,
+            "Σreasons 绝不能超过 entries（结构性不变量）：{} < {sum}",
+            st.compact_entries_total
+        );
+    }
+
+    // =====================================================================
+    // R2c（阶段 C / 阶段 A）：漏记入口的归因闭合 + `NeedCompaction` 分级重试
+    // =====================================================================
+
+    /// 归因/重试用例的串行锁：这些用例会改**进程级**计数器与环境变量，互相不能并发。
+    /// 顺序固定为 DK → PUBLISH → ENV（与既有用例的 PUBLISH → ENV 顺序兼容，不会死锁）。
+    static DK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn dk_load(reason: u8) -> u64 {
+        dk_bucket_for(reason).expect("reason 必须有桶").load(Ordering::Relaxed)
+    }
+
+    /// 把 `LOCALAPPDATA` 隔离到临时目录 + 取齐三把锁（漏斗会抢 PUBLISH 租约，
+    /// 租约锁文件落在 `%LOCALAPPDATA%/rust-seek`，绝不能碰用户正在跑的实例）。
+    fn r2c_isolate(tag: &str) -> EnvGuard {
+        let iso = t13_temp_root(tag);
+        EnvGuard::set("LOCALAPPDATA", iso.to_str().unwrap())
+    }
+
+    /// ① 阶段 C：四个补记入口走**唯一漏斗**时必须恰好给对应桶 +1，并让 entries 同步 +1，
+    /// `DK_LAST_REASON` 也要跟上。
+    ///
+    /// 刻意不造真实 base（`lock()` 为空 ⇒ 漏斗在 publish 前就返回 false）：本用例只验证
+    /// 「归因与计数在同一位置成对发生」这条结构性保证，与发布能否成功无关。
+    #[test]
+    fn r2c_new_reason_buckets_count_at_the_funnel() {
+        let _dk = DK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::lease::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _iso = r2c_isolate("r2c-funnel");
+        *lock() = None;
+        for reason in [DK_QOS_RETRY, DK_PERSIST_FALLBACK, DK_OVERLAY_LIMIT, DK_ESCALATE_BASE] {
+            let before = dk_load(reason);
+            let entries_before = COMPACT_ENTRIES_TOTAL.load(Ordering::Relaxed);
+            let ok = compact_and_publish_reasoned(reason);
+            assert!(!ok, "没有内存索引时整份重写必须返回 false");
+            assert_eq!(dk_load(reason), before + 1, "reason {reason} 必须恰好 +1");
+            assert!(
+                COMPACT_ENTRIES_TOTAL.load(Ordering::Relaxed) > entries_before,
+                "reason {reason} 进漏斗必须**同时**加 entries"
+            );
+            assert_eq!(
+                DK_LAST_REASON.load(Ordering::Relaxed),
+                reason,
+                "最近一次 reason 必须跟上"
+            );
+        }
+        assert!(
+            COMPACT_ENTRIES_TOTAL.load(Ordering::Relaxed) >= dk_reasons_sum(),
+            "Σreasons 绝不能超过 entries"
+        );
+    }
+
+    /// ② 阶段 C：归因差集是纯函数 + 饱和语义（永远不会为负、不会把缺口藏成正数）。
+    #[test]
+    fn r2c_attribution_gap_is_saturating() {
+        assert_eq!(dk_attribution_gap(10, 7), 3, "差集 = 未记账入口数");
+        assert_eq!(dk_attribution_gap(5, 5), 0);
+        assert_eq!(dk_attribution_gap(0, 0), 0);
+        assert_eq!(
+            dk_attribution_gap(3, 9),
+            0,
+            "reasons 大于 entries 时饱和到 0（理论上不该发生）"
+        );
+        assert_eq!(dk_attribution_gap(u64::MAX, u64::MAX), 0, "不能溢出");
+    }
+
+    /// ③ 阶段 A：`identity` 失配**不再立即整份重写**，而是重建 delta；
+    /// 并且 overlay 里的**删除标记必须原样以 DEL 落进新 delta**。
+    ///
+    /// 这条最后用**读者视角**验证（`load_cache_from` + `attach_delta_overlay`）：
+    /// base 里确实有 `gone.txt`，overlay 把它删了；重建 delta 之后读者仍然要看到墓碑，
+    /// 也就是**已删路径不会复活**。这正是任务书点名要回答的那个正确性问题。
+    #[test]
+    fn r2c_identity_mismatch_rebuilds_delta_and_keeps_tombstones() {
+        let _dk = DK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = test_cache_path("r2c-identity");
+        let dpath = delta_path_for(&path);
+        // base 里**真的**有 gone.txt：这样「复活」才是可观察的（否则墓碑压不到东西）
+        CONTENT_GEN.store(1, Ordering::SeqCst);
+        SAVED_GEN.store(0, Ordering::SeqCst);
+        // 条目数量要够：base 头有最小长度校验，两三条会导致「发布成功但载不回」。
+        let mut base_paths = vec!["D:/r2c/gone.txt", "D:/r2c/keep.txt"];
+        base_paths.extend_from_slice(&[
+            "D:/r2c/fill01.txt",
+            "D:/r2c/fill02.txt",
+            "D:/r2c/fill03.txt",
+            "D:/r2c/fill04.rs",
+            "D:/r2c/fill05.rs",
+            "D:/r2c/fill06.md",
+            "D:/r2c/sub/fill07.txt",
+            "D:/r2c/sub/fill08.txt",
+        ]);
+        *lock() = Some(Box::new(synth(&base_paths)));
+        // `built_unix` 必须是「现在」：载入侧有 MAX_CACHE_AGE_SECS 校验，0 会被当过期缓存。
+        {
+            let mut guard = lock();
+            let ix = guard.as_mut().expect("索引还在");
+            ix.built_unix = now_unix();
+            ix.fresh_unix = ix.built_unix;
+        }
+        assert!(publish_to(&path), "发布测试 base 失败");
+        let id_before = read_base_identity(&path).expect("base 头可读");
+        // 造一份「上一代 base 残留」的 delta：段头身份与当前 base 不符（identity#3 现场）
+        let stale = encode_delta_segment(
+            9,
+            id_before.0.wrapping_add(12_345),
+            id_before.1 ^ 0x5a5a_5a5a,
+            &[DeltaOp::set("D:/r2c/prevgen.txt", 1, 1, false)],
+        );
+        std::fs::write(&dpath, &stale).unwrap();
+        reset_delta_writer_state();
+        let batch = [DeltaOp::set("D:/r2c/fresh.txt", 7, 7, false)];
+        assert_eq!(
+            append_delta_to(&path, &batch),
+            DeltaAppend::NeedCompaction(DK_IDENTITY),
+            "换代残留必须归到 identity（不是 segments / bytes）"
+        );
+        // 内存 overlay：一条新增 + 一条删除。删除标记是本次用例的核心。
+        {
+            let mut guard = lock();
+            let ix = guard.as_mut().expect("索引还在");
+            ix.overlay = DeltaOverlay::from_ops(&[
+                DeltaOp::set("D:/r2c/added.txt", 5, 5, false),
+                DeltaOp::del("D:/r2c/gone.txt"),
+            ]);
+        }
+        let rebuilds_before = STATS_DK_REBUILD.load(Ordering::Relaxed);
+        assert!(
+            dk_cheap_recovery_inner(&path, DK_IDENTITY, &batch),
+            "identity 失配必须在便宜路径上重建 delta"
+        );
+        assert_eq!(
+            STATS_DK_REBUILD.load(Ordering::Relaxed),
+            rebuilds_before + 1,
+            "重建次数必须 +1"
+        );
+        // 最硬的证据：base 从头到尾没被重写 —— 身份（built_unix, tag）不变。
+        assert_eq!(
+            read_base_identity(&path),
+            Some(id_before),
+            "便宜路径绝不能重写 base"
+        );
+        // 新 delta：单段 + 当前 base 身份
+        let raw = std::fs::read(&dpath).unwrap();
+        let segs = scan_delta_segments(&raw).expect("重建后的 delta 必须可解析");
+        assert_eq!(segs.len(), 1, "重建后只留一个段");
+        assert_eq!(
+            (segs[0].base_unix, segs[0].tag),
+            id_before,
+            "新段必须贴当前 base 身份（否则下一轮还会重复失配）"
+        );
+        let ops = decode_delta_ops(&raw, &segs[0]).expect("段可解码");
+        let eff = DeltaOverlay::from_ops(&ops);
+        assert!(eff.find("D:/r2c/added.txt").is_some(), "overlay 的新增必须进新 delta");
+        assert!(eff.find("D:/r2c/fresh.txt").is_some(), "当前这批操作必须进新 delta");
+        assert!(
+            eff.removed.contains("D:/r2c/gone.txt"),
+            "**删除标记必须保留**：丢掉它，旧 base 里的已删路径就会被 materialize 复活"
+        );
+        assert!(
+            eff.find("D:/r2c/prevgen.txt").is_none(),
+            "上一代 base 的残留段必须先丢弃，不能折进当前 base 的增量"
+        );
+        // 读者视角：base + 新 delta 重放后，gone.txt 必须仍然不可见（不复活）
+        *lock() = None;
+        let mut reader = load_cache_from(&path).expect("载入 base 失败");
+        assert!(
+            reader.overlay.find("D:/r2c/gone.txt").is_none() && reader.overlay.is_empty(),
+            "新载入的 base 还没有覆盖层"
+        );
+        attach_delta_overlay(&mut reader, &path);
+        assert!(
+            reader.overlay.removed.contains("D:/r2c/gone.txt"),
+            "读者侧必须看到 gone.txt 的墓碑（否则就是复活）"
+        );
+        assert!(
+            reader.overlay.find("D:/r2c/gone.txt").is_none(),
+            "墓碑与新增互斥：gone.txt 不得重新可见"
+        );
+        assert!(
+            reader.overlay.find("D:/r2c/added.txt").is_some(),
+            "overlay 的新增必须对读者可见"
+        );
+        t11c_cleanup(&dir);
+    }
+
+    /// ④ 阶段 A：`iofail` 必须**退避重试 3 次**才允许升级为整份重写。
+    #[test]
+    fn r2c_iofail_retries_three_times_before_escalating() {
+        let _dk = DK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 纯逻辑：用可注入闭包模拟「前两次失败、第三次成功」，不真造磁盘错误（会 flaky）
+        let mut n = 0usize;
+        let (ok, used) = dk_retry_attempts(3, 0, || {
+            n += 1;
+            if n < 3 {
+                DeltaAppend::Fail
+            } else {
+                DeltaAppend::Ok
+            }
+        });
+        assert!(ok, "第三次成功必须算成功（瞬时失败重试就该过）");
+        assert_eq!(used, 3, "前两次失败、第三次成功 ⇒ 恰好 3 次尝试");
+        let mut all_fail = 0usize;
+        let (ok2, used2) = dk_retry_attempts(3, 0, || {
+            all_fail += 1;
+            DeltaAppend::Fail
+        });
+        assert!(!ok2, "3 次都失败才允许升级为整份重写");
+        assert_eq!(used2, 3, "最多重试 3 次，不能无限重试");
+        assert_eq!(all_fail, 3);
+        assert_eq!(dk_plan_for(DK_IOFAIL), DkPlan::RetryAppend(3));
+
+        // 真实 append 写不进去（把 delta 路径占成目录 ⇒ OpenOptions 打不开）：
+        // 仍要重试满 3 次才放弃，并且**不**改走整份重写（由调用方在 false 之后决定）。
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("r2c-iofail");
+        let dpath = delta_path_for(&path);
+        reset_delta_writer_state();
+        let _ = std::fs::remove_file(&dpath);
+        std::fs::create_dir_all(&dpath).unwrap();
+        let attempts_before = STATS_DK_IOFAIL_ATTEMPTS.load(Ordering::Relaxed);
+        assert!(
+            !dk_cheap_recovery_inner(
+                &path,
+                DK_IOFAIL,
+                &[DeltaOp::set("D:/r2c/io.txt", 1, 1, false)]
+            ),
+            "一直写不进去必须返回 false（由调用方升级为整份重写）"
+        );
+        assert_eq!(
+            STATS_DK_IOFAIL_ATTEMPTS.load(Ordering::Relaxed),
+            attempts_before + 3,
+            "必须恰好重试 3 次"
+        );
+        let _ = std::fs::remove_dir_all(&dpath);
+        t11c_cleanup(&dir);
+    }
+
+    /// ⑤ 阶段 A：`segments` / `bytes` 没被误伤 —— 仍然立即整份重写，绝不动 delta 文件。
+    #[test]
+    fn r2c_segments_and_bytes_still_rewrite_immediately() {
+        assert_eq!(dk_plan_for(DK_SEGMENTS), DkPlan::FullRewrite);
+        assert_eq!(dk_plan_for(DK_BYTES), DkPlan::FullRewrite);
+        // 阶段 C 的四个新入口也保持「立即整份重写」（阶段 A 没改它们的行为）
+        for reason in [DK_QOS_RETRY, DK_PERSIST_FALLBACK, DK_OVERLAY_LIMIT, DK_ESCALATE_BASE] {
+            assert_eq!(dk_plan_for(reason), DkPlan::FullRewrite, "reason {reason} 行为不得变");
+        }
+        let _dk = DK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _p = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("r2c-full");
+        let dpath = delta_path_for(&path);
+        reset_delta_writer_state();
+        assert_eq!(
+            append_delta_to(&path, &[DeltaOp::set("D:/r2c/one.txt", 1, 1, false)]),
+            DeltaAppend::Ok
+        );
+        let before = std::fs::read(&dpath).expect("delta 存在");
+        assert!(
+            !dk_cheap_recovery_inner(&path, DK_SEGMENTS, &[DeltaOp::set("D:/r2c/two.txt", 2, 2, false)]),
+            "segments 必须立即整份重写"
+        );
+        assert!(
+            !dk_cheap_recovery_inner(&path, DK_BYTES, &[DeltaOp::set("D:/r2c/three.txt", 3, 3, false)]),
+            "bytes 必须立即整份重写"
+        );
+        assert_eq!(
+            std::fs::read(&dpath).expect("delta 还在"),
+            before,
+            "便宜路径不得改动 delta（这两个 reason 压根不该进便宜路径）"
+        );
+        t11c_cleanup(&dir);
+    }
+
+    /// ⑥ 阶段 A：`RUST_SEEK_DK_RETRY=0` ⇒ 逐字回到改动前（所有 reason 一律立即整份重写）。
+    #[test]
+    fn r2c_retry_env_zero_restores_old_behaviour() {
+        let _dk = DK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ops = [DeltaOp::set("D:/r2c/x.txt", 1, 1, false)];
+        assert!(dk_retry_enabled(), "默认必须开");
+        {
+            let _off = EnvGuard::set("RUST_SEEK_DK_RETRY", "0");
+            assert!(!dk_retry_enabled(), "0 必须关闭分级重试");
+            for reason in [DK_IDENTITY, DK_CORRUPT, DK_IOFAIL] {
+                assert!(
+                    !dk_try_cheap_recovery(reason, &ops),
+                    "关闭后 reason {reason} 不得走便宜路径（= 改动前的行为）"
+                );
+            }
+        }
+        {
+            let _t = EnvGuard::set("RUST_SEEK_DK_RETRY", "OFF");
+            assert!(!dk_retry_enabled(), "大小写不敏感");
+        }
+        {
+            let _bad = EnvGuard::set("RUST_SEEK_DK_RETRY", "maybe");
+            assert!(dk_retry_enabled(), "非法值必须回退默认（开），不 panic");
+        }
+        {
+            let _one = EnvGuard::set("RUST_SEEK_DK_RETRY", "1");
+            assert!(dk_retry_enabled());
+        }
+        assert!(dk_retry_enabled(), "守卫释放后必须回到默认");
     }
 }
