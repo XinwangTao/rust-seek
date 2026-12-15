@@ -30,11 +30,33 @@
         # 2) 部署候选版本，再采一个同长度窗口
         pwsh -File scripts\measure-steady.ps1 -Mode candidate -IntervalSec 3600
 
+    基线落在哪、下次怎么用：
+      · 默认 -BaselineFile = $env:TEMP\rust-seek-steady-baseline.json（**不在产品目录**，
+        不碰 %LOCALAPPDATA%\rust-seek）；内容 = ms_per_round / Δrefresh_cpu_us / 轮数 /
+        dirty_per_hour + 来源指纹（PID / exe 路径 / uptime / 落盘窗口 / 尖峰占比）。
+      · 下次把候选版本部署到**同一台机器**后，跑一次 -Mode candidate（默认）即可：脚本先
+        用 Δdirty_dropped_total/h 判断两窗口工作负载是否可比，再按 ms_per_round 比值出
+        STEADY / REGRESSED。%TEMP% 会被系统清理，长期对比请用 -BaselineFile 指到仓库外
+        的固定路径（例如 D:\perf\rust-seek-baseline.json）。
+
+    ⚠ 已知口径缺陷（2026-12-15 在 v6.2.4 / PID 55028 上确认；修好之前本脚本只报数不出结论）：
+      分子 refresh_cpu_us 由 RefreshCpuGuard 记在 refresh_in_place **入口**（src/index.rs:7910），
+      覆盖**所有** refresh_in_place 调用；分母 refresh_rounds 只在 refresh_now_mode 里 +1
+      （src/index.rs:3906）。spawn_refresh_async 的后台补轮（4116 / 4132）与
+      live_drive_root_reconcile（14990 / 15010）都调 refresh_in_place ⇒ CPU 进分子、轮数不进分母。
+      再叠加「每轮工作量差 15–20 倍」（同机 dr=12 的 60 s 窗口，ΔCPU 15,625–359,375 us，23 倍；
+      每轮目录数 1.3–19.7），裸 ms_per_round 既不可复现、也不是「单位工作成本」。
+      实测后果：同一进程、同一二进制、期间未部署，连续两个 300 s 窗口给出 8.594 与
+      11.118 ms/轮（+29%，越过 1.2 倍闸 ⇒ 假 REGRESSED）；60 s 子窗口摆幅 1.302–89.844（69 倍）。
+      ⇒ 回归判定改用**同机交错 A/B**：等长窗口 ≥1 h、≥3 组交替、比比值中位数。
+
     判据（机械判定，不靠肉眼）：
       · Δrefresh_rounds < -MinRounds                        => INSUFFICIENT_ROUNDS（分母太小，比值不可信）
       · 进程 uptime < -UptimeGuardMin 分钟                   => TOO_EARLY（启动相最多污染 1–2 轮，但缓存校验/
                                                                  首次发布仍在跑，先等）
       · 两窗口 churn（Δdirty_dropped_total/h）相差 > -MaxChurnRatio 倍 => INCOMPARABLE（工作负载不同，比值无意义）
+      · METRIC_SUSPECT（口径/尖峰/窗内抖动任一命中）：默认恒判 UNKNOWN，退出码 2，不落基线
+      · 单个落盘子窗口占 Δrefresh_cpu_us > -MaxBurstShare  => UNKNOWN（本窗口由一次尖峰主导）
       · ms_per_round 比基线高 > -MaxRegressionRatio 倍        => REGRESSED
       · 其余                                                 => STEADY
       退出码：0 = STEADY / 1 = REGRESSED / 2 = 测不了（TOO_EARLY / INSUFFICIENT_ROUNDS /
@@ -89,6 +111,21 @@
     允许的回归倍数。默认 1.2（+20% 以内算噪声：项目里 T1.1 各切片的实测噪声量级
     在 ±15% 以内）。
 
+.PARAMETER MaxBurstShare
+    单个落盘子窗口（≤60 s）占整个窗口 Δrefresh_cpu_us 的比例上限，默认 0.5。
+    超过就判 UNKNOWN（退出码 2：测不了），不落基线也不出回归结论。为什么必须有这道闸
+    （2026-12-15 真机实测，同一进程、同一二进制、没有部署）：连续两个 300 s 窗口的
+    ms_per_round 是 8.594 与 11.118（+29%，判成假 REGRESSED），而其中 70% 的 CPU 来自
+    一个 359 ms 的尖峰；60 s 子窗口的比值摆幅是 1.30 → 89.84 ms/轮（69 倍）。
+    子窗口数 < 3（例如 -IntervalSec ≤ 120，或伪造 stats 的回归测试）时不启用此闸，
+    以免改变既有 A/B/C/D 语义。
+
+.PARAMETER AllowUnvalidatedMetric
+    显式豁免「口径未修复」的拒判。默认不给结论：不加这个开关时 METRIC_SUSPECT 恒为 true、
+    VERDICT=UNKNOWN、退出码 2，且 -Mode baseline 拒绝落基线。存在的唯一理由是让伪造 stats 的
+    自测（BASELINE_SAVED / STEADY / REGRESSED / UNKNOWN 四条路径）仍可断言；
+    **生产验收不要用它**。
+
 .PARAMETER NoMachineCpu
     跳过整机 CPU% 采样（只作为共变量记录，不参与判定；-NoMachineCpu 时该字段为 <skipped>）。
 
@@ -119,6 +156,8 @@ param(
     [string]$BaselineFile = (Join-Path $env:TEMP 'rust-seek-steady-baseline.json'),
     [double]$MaxChurnRatio = 2.0,
     [double]$MaxRegressionRatio = 1.2,
+    [double]$MaxBurstShare = 0.5,
+    [switch]$AllowUnvalidatedMetric,
     [switch]$NoMachineCpu
 )
 
@@ -148,8 +187,14 @@ function Read-StatsSnapshot {
     } catch {
         return $null
     }
+    # 落盘时刻（mtime）。写者用的是「先写临时文件再 rename」（src/main.rs write_state_file），
+    # 所以 mtime 就是这一份内容被原子换上的时刻。stats.json 节流 60 s 落盘（实测 60.1 s/次、
+    # 读侧滞后 11.4–56.6 s），只有 mtime 能把 Δ 计数器对应回它真正覆盖的窗口。
+    $writeAt = $null
+    try { $writeAt = (Get-Item -LiteralPath $Path -ErrorAction Stop).LastWriteTime } catch { }
     [pscustomobject]@{
         At                    = Get-Date
+        WriteAt               = $writeAt
         RefreshRounds         = [int64]$j.refresh_rounds
         RefreshCpuUs          = if ($null -ne $j.refresh_cpu_us) { [int64]$j.refresh_cpu_us } else { $null }
         RefreshCpuUsPresent   = ($null -ne $j.refresh_cpu_us)
@@ -161,6 +206,8 @@ function Read-StatsSnapshot {
         LastRefreshUs         = if ($null -ne $j.last_refresh_us) { [int64]$j.last_refresh_us } else { 0 }
         LoadMs               = if ($null -ne $j.load_ms) { [int64]$j.load_ms } else { 0 }
         FullScans             = if ($null -ne $j.full_scans) { [int64]$j.full_scans } else { 0 }
+        Compactions           = if ($null -ne $j.compactions) { [int64]$j.compactions } else { 0 }
+        DeltaCompactions      = if ($null -ne $j.delta_compactions) { [int64]$j.delta_compactions } else { 0 }
         Raw                   = $raw
     }
 }
@@ -201,11 +248,38 @@ if ($null -eq $s1) {
     Exit-With 2 "stats.json 读了但解析失败（写者正在写？重试一次）"
 }
 
+# ---------- 0b. 启动相闸（前置） ----------
+# 老顺序是先采满一个窗口（默认 300 s，A/B 时 3600 s）再判 uptime，白等一整个窗口才回
+# TOO_EARLY。判据完全不变，只是把同一道闸提前；下面第 4 节那段保留作防御（只有
+# 「s1 有 refresh_cpu_us、s2 没有」这种不可能的组合才会走到）。
+$preGuardMin = $UptimeGuardMin
+if (-not $s1.RefreshCpuUsPresent) {
+    $preGuardMin = [Math]::Max($UptimeGuardMin, $DegradedUptimeGuardMin)
+}
+if ($null -eq $uptimeMin) {
+    Write-Field 'VERDICT' 'UNKNOWN'
+    Exit-With 2 '必须给 -ProcessId：没有 uptime 就无法证明已过启动相（启动相最长可达 ~79 min）'
+}
+if ($uptimeMin -lt $preGuardMin) {
+    Write-Field 'PROCESS_UPTIME_MIN' ([Math]::Round($uptimeMin, 1))
+    Write-Field 'VERDICT' 'UNKNOWN'
+    Exit-With 2 "进程 uptime=$([Math]::Round($uptimeMin,1)) min < $preGuardMin min（启动相不该进稳态验收）；本次未采窗口"
+}
+
 # ---------- 1. 采窗口（顺带采整机 CPU 作共变量） ----------
 $machineSamples = @()
 if (-not $NoMachineCpu) {
     $m = Get-MachineCpuPercent
     if ($null -ne $m) { $machineSamples += $m }
+}
+
+# 子采样间隔 = 落盘节流周期（实测 60.1 s/次）：再密也只会重复读到同一份快照。
+# 用途只有一个：把一个窗口拆成若干落盘子窗口，看清「整窗的 ms_per_round 是不是由
+# 单个尖峰主导」——真机上单点判定不可复现的主因就在这里。
+$subStep = [Math]::Min(60, [Math]::Max(1, $IntervalSec))
+$subSamples = [System.Collections.Generic.List[object]]::new()
+if ($null -ne $s1.RefreshCpuUs) {
+    $subSamples.Add([pscustomobject]@{ Rounds = $s1.RefreshRounds; Cpu = $s1.RefreshCpuUs })
 }
 
 $elapsed = 0
@@ -218,12 +292,27 @@ while ($elapsed -lt $IntervalSec) {
         $m = Get-MachineCpuPercent
         if ($null -ne $m) { $machineSamples += $m }
     }
+    # 只在「窗口还没结束」时取子样本：最后一个必须由紧接着的 $s2 充当，否则 $s2 与
+    # 最后一个子样本是同一次落盘，BURST_SHARE 的分母会少一段。
+    if ($subSamples.Count -gt 0 -and $IntervalSec -gt $subStep -and
+        ($elapsed % $subStep) -eq 0 -and $elapsed -lt $IntervalSec) {
+        $ss = Read-StatsSnapshot -Path $StatsPath
+        if ($null -ne $ss -and $null -ne $ss.RefreshCpuUs) {
+            $subSamples.Add([pscustomobject]@{ Rounds = $ss.RefreshRounds; Cpu = $ss.RefreshCpuUs })
+        }
+    }
 }
 
 $s2 = Read-StatsSnapshot -Path $StatsPath
 if ($null -eq $s2) {
     Write-Field 'VERDICT' 'UNKNOWN'
     Exit-With 2 "第二次读 stats.json 失败（写者可能刚重启）"
+}
+
+# 把窗口终点并入子样本序列：否则最后那段 ≤60 s 片段不进 BURST_SHARE 的分母，
+# 「尖峰占比」会被系统性地算大。
+if ($subSamples.Count -gt 0 -and $null -ne $s2.RefreshCpuUs) {
+    $subSamples.Add([pscustomobject]@{ Rounds = $s2.RefreshRounds; Cpu = $s2.RefreshCpuUs })
 }
 
 # ---------- 2. 算增量 ----------
@@ -235,16 +324,40 @@ if ($wallSec -le 0) {
 
 $dRounds = $s2.RefreshRounds - $s1.RefreshRounds
 $dDirty  = $s2.DirtyDropped - $s1.DirtyDropped
-$hours   = $wallSec / 3600.0
+
+# 窗口长度有两个：读侧墙上时间（$wallSec）与**数据真正覆盖**的窗口（落盘 mtime 差分）。
+# stats.json 是节流落盘（实测 60.1 s/次，读侧滞后 11.4–56.6 s），所以 Δ 计数器覆盖的是
+# 「两次落盘之间」而不是「两次读取之间」：300 s 窗口上两者可差 ±61 s（±20%）。
+#   · ms_per_round 不受影响：分子分母取自**同一份快照**，比值与窗口边界无关
+#     （实测核对：整窗 Δrefresh_cpu_us=515625 / Δrounds=60 ⇒ 8.594，与 60 s 子窗口
+#      逐段手算的加权平均完全一致）；
+#   · DIRTY_PER_HOUR / CHURN_RATIO 必须用落盘窗口，否则可比性闸自己就带 20% 抖。
+$snapSec = $null
+if ($null -ne $s1.WriteAt -and $null -ne $s2.WriteAt) {
+    $snapDelta = ($s2.WriteAt - $s1.WriteAt).TotalSeconds
+    if ($snapDelta -gt 0) { $snapSec = $snapDelta }
+}
+$churnSec = if ($null -ne $snapSec) { $snapSec } else { $wallSec }
+$hours   = $churnSec / 3600.0
 $dirtyPerHour = if ($hours -gt 0) { [Math]::Round($dDirty / $hours, 1) } else { 0 }
 
 Write-Field 'MODE' $Mode
 Write-Field 'WINDOW_SEC' ([Math]::Round($wallSec, 0))
+$snapText = if ($null -ne $snapSec) { [Math]::Round($snapSec, 0) } else { '<unknown>' }
+Write-Field 'SNAPSHOT_WINDOW_SEC' $snapText
+$lagText = if ($null -ne $s2.WriteAt) { [Math]::Round(($s2.At - $s2.WriteAt).TotalSeconds, 1) } else { '<unknown>' }
+Write-Field 'SNAPSHOT_LAG_SEC' $lagText
 Write-Field 'ROUNDS' $dRounds
 Write-Field 'DIRTY_DROPPED' $dDirty
 Write-Field 'DIRTY_PER_HOUR' $dirtyPerHour
 Write-Field 'PENDING_DIRTY_END' $s2.PendingDirty
 Write-Field 'ENTRIES' $s2.Entries
+# 轮型混合的共变量：全盘巡/compaction 各自的 CPU 都不在同一口径里（全盘巡的 stat 工作
+# 在辅助线程上、base compaction 在 RefreshCpuGuard 之外），所以它们的出现会直接改变
+# ms_per_round 的分母含义。必须与主指标一起记录，否则无法解释窗口间差异。
+Write-Field 'FULL_SCANS' ($s2.FullScans - $s1.FullScans)
+Write-Field 'COMPACTIONS' ($s2.Compactions - $s1.Compactions)
+Write-Field 'DELTA_COMPACTIONS' ($s2.DeltaCompactions - $s1.DeltaCompactions)
 if ($machineSamples.Count -gt 0) {
     $avg = [Math]::Round(($machineSamples | Measure-Object -Average).Average, 1)
     Write-Field 'MACHINE_CPU_PCT' "$avg (n=$($machineSamples.Count))"
@@ -289,12 +402,98 @@ Write-Field 'REFRESH_CPU_US' $dCpuUs
 Write-Field 'DEGRADED' ($degraded.ToString().ToLower())
 
 if ($dRounds -lt $MinRounds) {
+    # 默认 -IntervalSec 300 与默认 -MinRounds 200 在这台机器上是**互斥**的：实测
+    # 11.4–11.7 轮/min（317 s 采到 60 轮），300 s 窗口只有 ~55 轮 ⇒ 默认组合必然 exit 2。
+    # 所以这里把实测速率与「至少需要多长窗口」直接打出来，而不是让用户自己猜。
+    $perMin = if ($dRounds -gt 0 -and $wallSec -gt 0) { [Math]::Round($dRounds / ($wallSec / 60.0), 1) } else { 0 }
+    $needSec = if ($perMin -gt 0) { [int][Math]::Ceiling($MinRounds / $perMin * 60.0) } else { 0 }
+    Write-Field 'ROUNDS_PER_MIN' $perMin
+    Write-Field 'METRIC_SUSPECT' 'true'
+    Write-Field 'METRIC_SUSPECT_REASONS' 'insufficient_rounds'
     Write-Field 'VERDICT' 'UNKNOWN'
-    Exit-With 2 "Δrefresh_rounds=$dRounds < MinRounds=$MinRounds（分母太小，单次 compaction 就能把比值抬飞）"
+    Exit-With 2 "Δrefresh_rounds=$dRounds < MinRounds=$MinRounds（$perMin 轮/min ⇒ 至少需要 $needSec s 窗口）：分母太小，单次 compaction 就能把比值抬飞"
 }
 
 $msPerRound = [Math]::Round(($dCpuUs / 1000.0) / [double]$dRounds, 3)
 Write-Field 'MS_PER_ROUND' $msPerRound
+
+# ---------- 3a. 口径与可复现性判定（METRIC_SUSPECT） ----------
+# 两条**独立**缺陷，任一都足以让 ms_per_round 不能当回归判据：
+#   ① 口径不同源（2026-12-15 逐行确认）：分子 refresh_cpu_us 由 RefreshCpuGuard 在
+#      refresh_in_place 入口记账（src/index.rs:7910），覆盖**所有** refresh_in_place 调用；
+#      分母 refresh_rounds 只在 refresh_now_mode 里 +1（src/index.rs:3906）。而
+#      spawn_refresh_async 的后台补轮（src/index.rs:4116 / 4132）与
+#      live_drive_root_reconcile（src/index.rs:14990 / 15010）都会调 refresh_in_place，
+#      于是「CPU 进了分子、轮数不进分母」——比值是两个事件集合相除。
+#   ② 每轮工作量差 15–20 倍：同机实测 dr=12 的 26 个 60 s 窗口，ΔCPU 从 15,625 到
+#      359,375 us（23 倍）；每轮目录数 1.3–19.7 ⇒ 3.9–13.9 ms/轮。分母是「去抖批次」，
+#      不是「单位工作」。
+# 所以这里不只报数，还要机械判定「这次能不能出结论」：
+#   · cpu_without_rounds：某子窗口 ΔCPU>0 而 Δrounds==0（无歧义的口径撕裂证据）；
+#   · subwindow_spread  ：子窗口 ms_per_round 的 max/min（>1.5 即本窗口内就抖 >50%）；
+#   · burst_share       ：最大子窗口占 ΔCPU（>MaxBurstShare 即整窗被一个尖峰主导）；
+#   · scope_unvalidated ：默认恒成立——口径修好前本指标不得用于回归判定；自测
+#                         A/B/C/D 时用 -AllowUnvalidatedMetric 显式豁免。
+$burstShare = $null
+$medianMpr = $null
+$subSpread = $null
+$cpuWithoutRounds = 0
+if ($subSamples.Count -ge 4) {
+    $subCpu = @()
+    $subMpr = @()
+    for ($i = 1; $i -lt $subSamples.Count; $i++) {
+        $dc = [int64]$subSamples[$i].Cpu - [int64]$subSamples[$i - 1].Cpu
+        $dr = [int64]$subSamples[$i].Rounds - [int64]$subSamples[$i - 1].Rounds
+        if ($dc -gt 0 -and $dr -eq 0) { $cpuWithoutRounds++ }
+        if ($dc -gt 0) { $subCpu += $dc }
+        if ($dc -gt 0 -and $dr -gt 0) { $subMpr += (($dc / 1000.0) / [double]$dr) }
+    }
+    if ($subCpu.Count -gt 0) {
+        $sumC = ($subCpu | Measure-Object -Sum).Sum
+        $maxC = ($subCpu | Measure-Object -Maximum).Maximum
+        if ($sumC -gt 0) { $burstShare = [Math]::Round([double]$maxC / [double]$sumC, 3) }
+    }
+    if ($subMpr.Count -gt 0) {
+        $sortedMpr = @($subMpr | Sort-Object)
+        $mid = [int][Math]::Floor($sortedMpr.Count / 2)
+        $medianMpr = if ($sortedMpr.Count % 2 -eq 1) {
+            [Math]::Round([double]$sortedMpr[$mid], 3)
+        } else {
+            [Math]::Round(([double]$sortedMpr[$mid - 1] + [double]$sortedMpr[$mid]) / 2.0, 3)
+        }
+    }
+    if ($subMpr.Count -ge 2) {
+        $mnMpr = ($subMpr | Measure-Object -Minimum).Minimum
+        $mxMpr = ($subMpr | Measure-Object -Maximum).Maximum
+        if ($mnMpr -gt 0) { $subSpread = [Math]::Round($mxMpr / $mnMpr, 2) }
+    }
+}
+Write-Field 'SUB_WINDOWS' $subSamples.Count
+$burstText = if ($null -ne $burstShare) { $burstShare } else { '<skipped>' }
+Write-Field 'BURST_SHARE' $burstText
+$medianText = if ($null -ne $medianMpr) { $medianMpr } else { '<skipped>' }
+Write-Field 'MS_PER_ROUND_MEDIAN' $medianText
+$spreadText = if ($null -ne $subSpread) { $subSpread } else { '<skipped>' }
+Write-Field 'SUBWINDOW_SPREAD' $spreadText
+Write-Field 'CPU_WITHOUT_ROUNDS' $cpuWithoutRounds
+Write-Field 'METRIC_SCOPE_WARNING' 'numerator=refresh_cpu_us over ALL refresh_in_place (src/index.rs:7910) vs denominator=refresh_rounds only in refresh_now_mode (src/index.rs:3906)'
+
+$suspectReasons = @()
+if (-not $AllowUnvalidatedMetric) { $suspectReasons += 'scope_unvalidated' }
+if ($cpuWithoutRounds -gt 0) { $suspectReasons += "cpu_without_rounds($cpuWithoutRounds)" }
+if ($null -ne $subSpread -and $subSpread -gt 1.5) { $suspectReasons += "subwindow_spread($subSpread)x" }
+if ($null -ne $burstShare -and $burstShare -gt $MaxBurstShare) { $suspectReasons += "burst_share($burstShare)" }
+$metricSuspect = $suspectReasons.Count -gt 0
+Write-Field 'METRIC_SUSPECT' ($metricSuspect.ToString().ToLower())
+$reasonText = if ($suspectReasons.Count -gt 0) { $suspectReasons -join ',' } else { '-' }
+Write-Field 'METRIC_SUSPECT_REASONS' $reasonText
+
+if ($metricSuspect) {
+    Write-Field 'VERDICT' 'UNKNOWN'
+    Exit-With 2 ("ms_per_round 不可用（$reasonText）：分子 refresh_cpu_us 计所有 refresh_in_place，" +
+        "分母 refresh_rounds 只计 refresh_now_mode 轮次（src/index.rs:7910 vs 3906），且每轮工作量本身差 15–20 倍。" +
+        "口径修好前不得用于回归判定——请用同机交错 A/B（等长窗口 ≥1 h、≥3 组、取比值中位数）。")
+}
 
 if ($null -ne $s2.DirsEnumerated -and $null -ne $s1.DirsEnumerated) {
     $dDirs = $s2.DirsEnumerated - $s1.DirsEnumerated
@@ -352,6 +551,9 @@ if ($uptimeMin -lt $effectiveGuardMin) {
 }
 
 # ---------- 5. 基线 / 比较 ----------
+# 基线只存「比值所需的最小事实」+ 来源指纹。来源指纹是给未来的人看的：这份基线是在
+# 哪个 PID / 哪个二进制 / 多老的进程上采的、覆盖多长的落盘窗口。没有它，一年后打开
+# 一个 %TEMP% 里的 json 就只能猜它属于哪个版本（%TEMP% 还会被系统清理）。
 $record = [pscustomobject]@{
     CapturedAt    = (Get-Date).ToString('o')
     MsPerRound    = $msPerRound
@@ -359,6 +561,13 @@ $record = [pscustomobject]@{
     Rounds        = $dRounds
     DirtyPerHour  = $dirtyPerHour
     WindowSec     = [Math]::Round($wallSec, 0)
+    SnapshotWindowSec = if ($null -ne $snapSec) { [Math]::Round($snapSec, 0) } else { $null }
+    Pid           = $ProcessId
+    UptimeMin     = if ($null -ne $uptimeMin) { [Math]::Round($uptimeMin, 1) } else { $null }
+    ExePath       = if ($null -ne $proc) { $proc.Path } else { $null }
+    StatsPath     = $StatsPath
+    BurstShare    = $burstShare
+    MedianMsPerRound = $medianMpr
 }
 
 if ($Mode -eq 'baseline') {
@@ -394,10 +603,18 @@ Write-Field 'BASELINE_DIRTY_PER_HOUR' ([double]$base.DirtyPerHour)
 # 可比性：两窗口 churn 差 > MaxChurnRatio ⇒ 工作负载不同，比值无意义。
 $churnLo = [Math]::Min([double]$base.DirtyPerHour, [double]$dirtyPerHour)
 $churnHi = [Math]::Max([double]$base.DirtyPerHour, [double]$dirtyPerHour)
-$churnRatio = if ($churnLo -gt 0) { [Math]::Round($churnHi / $churnLo, 2) } else { '<∞>' }
+if ($churnLo -le 0 -and $churnHi -le 0) {
+    # 两个窗口都没有 churn：工作负载**完全一致**，是最可比的组合。
+    # 旧实现让它落进 '<∞>' 分支 ⇒ 判 INCOMPARABLE，把最干净的一次对比否掉了（假阴性）。
+    $churnRatio = [double]1
+} elseif ($churnLo -gt 0) {
+    $churnRatio = [Math]::Round($churnHi / $churnLo, 2)
+} else {
+    $churnRatio = '<∞>'
+}
 Write-Field 'CHURN_RATIO' $churnRatio
 
-if ($churnLo -le 0 -or $churnRatio -eq '<∞>' -or [double]$churnRatio -gt $MaxChurnRatio) {
+if ($churnRatio -is [string] -or [double]$churnRatio -gt $MaxChurnRatio) {
     Write-Field 'COMPARABLE' 'false'
     Write-Field 'VERDICT' 'UNKNOWN'
     Exit-With 2 "两窗口 churn 差 $churnRatio 倍 (>$MaxChurnRatio)：工作负载不同，ms_per_round 不可比。请在相近 churn 时段重采，或做交错 A/B。"
