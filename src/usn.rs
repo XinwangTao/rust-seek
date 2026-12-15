@@ -1,8 +1,10 @@
 //! NTFS USN 变更日志：只用来回答「上次确认之后，这块盘上哪些东西变了」。
 //!
 //! 设计见 docs/usn_incremental_plan.md 与 docs/archify/usn_incremental_workflow.json。
-//! 这里的**全部**函数在失败时返回 None，调用方必须回退到「全盘目录 stat 巡」——
-//! 不允许用不完整的信息下结论。
+//! 这里的**对外**函数在失败时返回 None，调用方必须回退到「全盘目录 stat 巡」——
+//! 不允许用不完整的信息下结论。唯一的例外读侧在内部：`read_from` 用 [`ReadOutcome`]
+//! 把「起点已被回收（Stale，换个新起点还有救）」与「不可用（Unavailable）」分开，
+//! 但对外的 `dirty_dirs_since_snapshot` 仍然两者都返回 None（= 本轮改走全盘巡）。
 //!
 //! 读 USN 需要卷句柄，即管理员权限；普通权限下 `open_volume` 失败，一切自动回退。
 
@@ -14,12 +16,22 @@ use std::os::windows::ffi::{OsStrExt};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 
-/// 一块盘的日志状态。`next_usn` 是当前最新一条之后的位置，`lowest_valid`
-/// 是日志里最老还保留下来的位置：`start_usn < lowest_valid` 说明中间被截断，
-/// 增量不可信，必须回退全盘巡。
+/// 一块盘的日志状态。三个位置字段回答的是**三个不同的问题**，别混用：
+///
+/// - `next_usn`：当前最新一条之后的位置（日志尾）。
+/// - `first_usn`：日志里**还留着的最早一条**的位置（`USN_JOURNAL_DATA_V0::FirstUsn`）。
+///   判断「我的起点会不会已经被回收」只能用它：`start_usn < first_usn` ⇒ 那段记录
+///   已经不在日志里了，增量必然漏变更。
+/// - `lowest_valid`：窗口内的**最低有效**位置（`LowestValidUsn`）。它在 NTFS 上常常是
+///   控制文件里的旧值，实测 C: 上**恒为 0**——所以它**不能**用来判「记录是否被回收」。
+///
+/// 历史教训（v6.2.3 现场）：`can_resume` 当时用的是 `lowest_valid`，而 C: 的
+/// `LowestValidUsn=0` 让判据恒成立 ⇒ 谎报「可续接」⇒ `FSCTL_READ_USN_JOURNAL`
+/// 实际返回 `ERROR_JOURNAL_ENTRY_DELETED(1181)` ⇒ 增量永久不可用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalInfo {
     pub journal_id: u64,
+    pub first_usn: i64,
     pub next_usn: i64,
     pub lowest_valid: i64,
 }
@@ -88,6 +100,7 @@ fn query_journal(h: HANDLE) -> Option<JournalInfo> {
     }
     Some(JournalInfo {
         journal_id: data.UsnJournalID,
+        first_usn: data.FirstUsn,
         next_usn: data.NextUsn,
         lowest_valid: data.LowestValidUsn,
     })
@@ -102,9 +115,15 @@ pub fn journal_info(drive: char) -> Option<JournalInfo> {
 }
 
 /// `start_usn` 这个起点还能不能用来做增量。
-/// journal_id 变了（日志被重建）或起点早于 lowest_valid（中间被截断）都不行。
+///
+/// 三个条件缺一不可：
+/// 1. journal_id 与水位记录的相同（日志被重建 ⇒ 旧水位无意义）；
+/// 2. `start_usn >= info.first_usn`——起点仍在日志保留范围内。**这是本条修复的核心**：
+///    旧实现用 `lowest_valid` 当下界，而 `LowestValidUsn` 在 C: 上恒为 0，判据恒成立，
+///    于是「水位早已被回收」被谎报成「可以续接」，`read_from` 随即拿到 1181。
+/// 3. `start_usn <= info.next_usn`——起点不能跑到未来去。
 pub fn can_resume(info: &JournalInfo, expected_id: u64, start_usn: i64) -> bool {
-    info.journal_id == expected_id && start_usn >= info.lowest_valid && start_usn <= info.next_usn
+    info.journal_id == expected_id && start_usn >= info.first_usn && start_usn <= info.next_usn
 }
 
 // ---------- 读记录 ----------
@@ -156,8 +175,37 @@ fn parse_records(buf: &[u8]) -> Vec<Record> {
     out
 }
 
-/// 从 `start_usn` 读到日志末尾，返回（记录, 读完后的 next_usn）。
-fn read_from(h: HANDLE, journal_id: u64, start_usn: i64) -> Option<(Vec<Record>, i64)> {
+/// 一次读日志的结论。**故意不是 `Option`**：把「起点过期（可恢复，重新 seed 即可）」
+/// 与「根本不可用（没权限 / 卷不可读）」分开，调用方才能决定下一步。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// 读成功：记录 + 读完之后的 `next_usn`。
+    Ok(Vec<Record>, i64),
+    /// 起点已被日志回收：`GetLastError() == ERROR_JOURNAL_ENTRY_DELETED(1181)`。
+    ///
+    /// **这不是错误**，是「需要一个新起点」：本轮不能走增量，应改走全盘巡（=重新 seed）。
+    /// 只有先修好 [`can_resume`]（用 `first_usn` 当下界）才能让这条语义安全落地——
+    /// 否则「看起来能续接、实际数据已丢」的路径会被当成可续接，静默漏变更。
+    Stale,
+    /// 其它失败（没权限 / 非 NTFS / 记录过多）：与改动前的 `None` 同义，仍回退全盘巡。
+    Unavailable,
+}
+
+/// 把 `DeviceIoControl` 的失败码归到 [`ReadOutcome`]：1181 = 水位过期，其余 = 不可用。
+///
+/// 单独抽成纯函数，是为了能在单测里注入错误码（不必真的去读一块过期日志）。
+fn classify_read_error(code: u32) -> ReadOutcome {
+    if code == windows_sys::Win32::Foundation::ERROR_JOURNAL_ENTRY_DELETED {
+        ReadOutcome::Stale
+    } else {
+        ReadOutcome::Unavailable
+    }
+}
+
+/// 从 `start_usn` 读到日志末尾。失败时给出可区分的 [`ReadOutcome`]：
+/// 起点过期 = `Stale`（换个起点还有救），其它 = `Unavailable`。
+fn read_from(h: HANDLE, journal_id: u64, start_usn: i64) -> ReadOutcome {
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Ioctl::{FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -187,23 +235,29 @@ fn read_from(h: HANDLE, journal_id: u64, start_usn: i64) -> Option<(Vec<Record>,
             )
         };
         if ok == 0 {
-            return None;
+            // 必须立刻取错误码：中间任何一次外部调用都会覆盖 GetLastError。
+            let code = unsafe { GetLastError() };
+            return classify_read_error(code);
         }
         if returned < 8 {
-            return Some((records, cursor));
+            return ReadOutcome::Ok(records, cursor);
         }
-        let next = i64::from_le_bytes(buf[0..8].try_into().ok()?);
+        let next = match <[u8; 8]>::try_from(&buf[0..8]) {
+            Ok(b) => i64::from_le_bytes(b),
+            // 拿不到「下一个 USN」就无法推进游标：与「不可用」同理，回退全盘巡。
+            Err(_) => return ReadOutcome::Unavailable,
+        };
         let batch = parse_records(&buf[..returned as usize]);
         // 没有记录且游标不再前进 = 已到末尾
         if batch.is_empty() && next <= cursor {
-            return Some((records, cursor));
+            return ReadOutcome::Ok(records, cursor);
         }
         records.extend(batch);
         if records.len() > MAX_RECORDS {
-            return None;
+            return ReadOutcome::Unavailable;
         }
         if next <= cursor {
-            return Some((records, cursor));
+            return ReadOutcome::Ok(records, cursor);
         }
         cursor = next;
     }
@@ -366,8 +420,13 @@ pub fn can_attempt(drives: &[String], state: &HashMap<String, VolState>) -> bool
 /// 用 USN 算「上次水位之后哪些目录变过」。
 ///
 /// 返回 `Some((脏目录, 待提交水位))` 表示增量**完整可信**；
-/// `None` 表示不可用（没权限 / 非 NTFS / 日志重建 / 起点被截断 / 有目录解析不出路径），
+/// `None` 表示不可用（没权限 / 非 NTFS / 日志重建 / 起点被回收 / 有目录解析不出路径），
 /// 调用方必须回退全盘巡。
+///
+/// 注意两种 `None` 的区别（读侧由 [`ReadOutcome`] 区分）：「日志重建 / 起点被回收」
+/// 属于 `Stale` 语义——不是故障，而是**需要一个新起点**，全盘巡成功后水位会被重新种下；
+/// 「没权限 / 卷不可读」才是真的不可用。两者对外都返回 `None`（都该回退全盘巡），
+/// 但排障时必须能分开：`RUST_SEEK_DEBUG=1` 时两者各有一条不同的 debug 行。
 pub fn dirty_dirs_since_snapshot(
     drives: &[String],
     state: &HashMap<String, VolState>,
@@ -399,13 +458,37 @@ pub fn dirty_dirs_since_snapshot(
             if !can_resume(&info, st.journal_id, st.next_usn) {
                 if debug {
                     eprintln!(
-                        "[debug] usn {ch}: 不能续 id_saved={} id_now={} start={} lowest={} next={}",
-                        st.journal_id, info.journal_id, st.next_usn, info.lowest_valid, info.next_usn
+                        "[debug] usn {ch}: 不能续 id_saved={} id_now={} start={} first={} lowest={} next={}",
+                        st.journal_id,
+                        info.journal_id,
+                        st.next_usn,
+                        info.first_usn,
+                        info.lowest_valid,
+                        info.next_usn
                     );
                 }
                 return None;
             }
-            let (records, next_usn) = read_from(h, info.journal_id, st.next_usn)?;
+            let (records, next_usn) = match read_from(h, info.journal_id, st.next_usn) {
+                ReadOutcome::Ok(records, next_usn) => (records, next_usn),
+                // 水位过期（1181）：不是错误，是「这一轮需要一个新起点」。
+                // 调用方拿到 None 会改走全盘巡（= 重新 seed 并推进水位），正是我们要的。
+                ReadOutcome::Stale => {
+                    if debug {
+                        eprintln!(
+                            "[debug] usn {ch}: 水位过期 start={} first={} ⇒ 本轮改用全盘巡",
+                            st.next_usn, info.first_usn
+                        );
+                    }
+                    return None;
+                }
+                ReadOutcome::Unavailable => {
+                    if debug {
+                        eprintln!("[debug] usn {ch}: 读日志不可用（权限/卷/记录过多）");
+                    }
+                    return None;
+                }
+            };
             // 记录里带 FRN 和名字：父目录已被删掉时，靠父链把路径拼回来
             let mut links: HashMap<u64, (u64, String)> = HashMap::with_capacity(records.len());
             for r in &records {
@@ -585,11 +668,83 @@ mod tests {
 
     #[test]
     fn resume_rules() {
-        let info = JournalInfo { journal_id: 7, next_usn: 100, lowest_valid: 10 };
+        let info = JournalInfo { journal_id: 7, first_usn: 10, next_usn: 100, lowest_valid: 0 };
         assert!(can_resume(&info, 7, 50));
         assert!(!can_resume(&info, 8, 50), "日志被重建时必须回退");
-        assert!(!can_resume(&info, 7, 5), "起点早于 lowest_valid 必须回退");
+        assert!(!can_resume(&info, 7, 5), "起点早于 first_usn（已被回收）必须回退");
         assert!(!can_resume(&info, 7, 101), "起点超过 next_usn 不可信，必须回退");
+    }
+
+    // ---------- ① 下界必须是 FirstUsn，不是 LowestValidUsn ----------
+
+    /// 现场实测数值（`fsutil usn queryjournal C:`，2026-12-15）：
+    /// `LowestValidUsn = 0`、`FirstUsn = 0x0b0c800000`，缓存水位 `start = 0x0afc14c410`。
+    ///
+    /// 这条用例钉住的正是**旧的谎报**：`start >= lowest_valid`（410 ≥ 0）恒成立，
+    /// 于是 `can_resume` 返回 true ⇒ `read_from` 拿到 `ERROR_JOURNAL_ENTRY_DELETED`。
+    /// 修好之后必须返回 false，让调用方回退全盘巡（重新 seed）。
+    #[test]
+    fn resume_rejects_watermark_older_than_first_usn_real_c_numbers() {
+        let c_drive = JournalInfo {
+            journal_id: 0x1234_5678_9abc_def0,
+            first_usn: 0x0b0c_8000_00,
+            next_usn: 0x0b0c_8100_00,
+            // NTFS 在 C: 上实测恒为 0：旧判据拿它当下界，等于「没有下界」。
+            lowest_valid: 0,
+        };
+        let start = 0x0afc_14c4_10;
+        assert!(start >= c_drive.lowest_valid, "前置：旧判据在这一组数值上必然放行");
+        assert!(start < c_drive.first_usn, "前置：起点确实早于日志里还留着的最早记录");
+        assert!(
+            !can_resume(&c_drive, c_drive.journal_id, start),
+            "水位已被日志回收时必须判 false（否则增量静默漏变更，永久假阴性）"
+        );
+    }
+
+    /// ② 起点落在 `[first_usn, next_usn]` 且 journal_id 匹配 ⇒ true。
+    #[test]
+    fn resume_accepts_watermark_inside_journal_window() {
+        let info = JournalInfo { journal_id: 42, first_usn: 1_000, next_usn: 9_000, lowest_valid: 0 };
+        assert!(can_resume(&info, 42, 1_000), "恰好等于 first_usn 仍可续接");
+        assert!(can_resume(&info, 42, 9_000), "恰好等于 next_usn 仍可续接");
+        assert!(can_resume(&info, 42, 5_000));
+    }
+
+    /// ③ journal_id 变了（日志被重建 / 卷被格式化）⇒ false，与下界无关。
+    #[test]
+    fn resume_rejects_recreated_journal() {
+        let info = JournalInfo { journal_id: 2, first_usn: 1_000, next_usn: 9_000, lowest_valid: 0 };
+        assert!(!can_resume(&info, 1, 5_000), "journal_id 不匹配必须回退");
+    }
+
+    // ---------- ② read_from 的 Stale / Unavailable 分类 ----------
+
+    /// 1181 = `ERROR_JOURNAL_ENTRY_DELETED`：起点被回收 ⇒ `Stale`（换个起点还有救）。
+    #[test]
+    fn read_error_1181_is_stale_not_unavailable() {
+        assert_eq!(
+            classify_read_error(1181),
+            ReadOutcome::Stale,
+            "ERROR_JOURNAL_ENTRY_DELETED 必须归为 Stale（不是故障，是需要新起点）"
+        );
+        assert_eq!(
+            classify_read_error(windows_sys::Win32::Foundation::ERROR_JOURNAL_ENTRY_DELETED),
+            ReadOutcome::Stale,
+            "常量值必须与 1181 一致"
+        );
+    }
+
+    /// 其它错误码（5 = ACCESS_DENIED、19 = WRITE_PROTECT、87 = INVALID_PARAMETER）
+    /// ⇒ `Unavailable`，语义与改动前的 `None` 相同。
+    #[test]
+    fn read_error_others_are_unavailable() {
+        for code in [5u32, 19, 87, 0, 1_181 + 1] {
+            assert_eq!(
+                classify_read_error(code),
+                ReadOutcome::Unavailable,
+                "错误码 {code} 必须归为 Unavailable"
+            );
+        }
     }
 
     #[test]
