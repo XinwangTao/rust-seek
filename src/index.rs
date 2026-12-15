@@ -3686,7 +3686,8 @@ fn attach_delta_overlay(ix: &mut Index, base_path: &Path) {
     // 内容指纹：用于识破「同长度 + 同时间戳」的重写（见 delta_guard 注释）。
     let guard = delta_content_guard(&dpath, file_len).unwrap_or(0);
     // 写者刚建文件 / 首段头只写了一半：按「还没有 delta」处理，别误报 Degraded。
-    if file_len < DELTA_HDR as u64 && ix.delta_applied_bytes == 0 {
+    // 判据用**最小**段头（v1 的 32 B）：v2 头 40 B 也只有写满才算一段。
+    if file_len < DELTA_HDR_V1 as u64 && ix.delta_applied_bytes == 0 {
         if ix.delta_state != DeltaState::Absent {
             clear_delta_attachment(ix);
         }
@@ -3724,6 +3725,21 @@ fn attach_delta_overlay(ix: &mut Index, base_path: &Path) {
     ix.delta_mtime_nanos = if loaded { mtime_nanos } else { 0 };
     ix.delta_guard = if loaded { guard } else { 0 };
     ix.fresh_unix = ix.built_unix.max(load.fresh_unix);
+    // ⑨ USN 水位随内容落盘（v2 段头）：`Loaded` 意味着「每段身份匹配 + 每段操作
+    // 都解码成功 + seq 严格递增」，此时 `base + 全部段` 重放后的内容正好覆盖到
+    // **最后一段**记录的水位。只有满足这个前提才敢采用它——这是本次改动唯一的
+    // 收益落点，也是唯一可能造成静默数据丢失的地方，所以判据必须严格。
+    //
+    // 为什么不能用「单独写一个水位文件」的简单方案：水位必须与**它所对应的内容**
+    // 一起落盘。否则「载入旧 base + 从新水位读 USN」会跳过 `(B, W]` 区间的全部
+    // 变更 ⇒ 永久假阴性。段头同文件、同批次写入，天然满足这个约束。
+    //
+    // 反例保护：`Stale`（换代失配）/ `Degraded`（结构损坏）/ seq 不递增时，
+    // `load.usn` 已被置空 ⇒ 这里什么都不做，保留 base 自带水位，
+    // 后续由全盘巡补齐（`need_full_scan` 不会被清，见 `DeltaTrust`）。
+    if loaded && !load.usn.is_empty() {
+        ix.usn = load.usn.clone();
+    }
     STATS_DELTA_SEGMENTS.store(load.segments as u64, Ordering::Relaxed);
     STATS_DELTA_BYTES.store(load.bytes, Ordering::Relaxed);
     DELTA_DEGRADED.store(load.state == DeltaState::Degraded, Ordering::Relaxed);
@@ -8786,6 +8802,12 @@ fn refresh_in_place_verdict(
     let ok = verdict.is_ok();
     if !ok {
         delta_rollback(mark);
+    } else {
+        // ⑨ 在**内容与水位严格一致的这个点**抓快照：本批 ops 刚由 impl 记进
+        // `DELTA_TLS`，而 `index.usn` 此刻就是这批内容覆盖到的位置。
+        // 若等到 flush（锁外）再取，另一个刷新轮可能已推进水位 ⇒ 段头记到超前的值
+        // ⇒ 重载后跳过 `(W_old, W_new]` ⇒ 假阴性。这里抓，宁可少记也不多记。
+        delta_usn_note(&index.usn);
     }
     // T1.1f：自适应窗口的中位数样本 + 每轮诊断（仅 RUST_SEEK_DEBUG）。
     // 诊断口径固定为「脏目录数 + 本轮耗时 + 当前生效窗口」三项：只报耗时会看不出
@@ -11851,10 +11873,28 @@ fn write_cache_bytes(buf: &[u8], path: &std::path::Path, snapshot_gen: u64) -> b
 // 重写 base（compaction），常态不再产生 400 MB 级写放大。
 //
 // 格式（小端）：
-//   段头 32 B：magic "RSKDLT\x01\x00" | seg_seq u64 | base_built_unix u64
-//              | ops_count u32 | reserved u32（= base 文件标签）
+//   v1 段头 32 B：magic "RSKDLT\x01\x00" | seg_seq u64 | base_built_unix u64
+//                 | ops_count u32 | reserved u32（= base 文件标签）
+//   v2 段头 40 B：magic "RSKDLT\x02\x00" | 其余同 v1
+//                 | usn_count u32 | _pad u32
+//                 | usn_count × 24 B 水位记录（与 base 缓存尾部同一编码）
 //   操作：op u8（1=SET, 2=DEL）| reserved u8 | path_len u16 | size u64 | mtime u64
 //         | kind u8（0=文件,1=目录）| pad u8 | path bytes（UTF-8，正斜杠）
+//
+// **v2 的唯一目的：让 USN 水位跟着「它所对应的内容」一起落盘。**
+// 之前的缺陷：后台全盘巡成功后只推进内存水位（`index.usn = sweep`），而水位只在
+// base 整份重写时才落盘 ⇒ 重启后持久化水位永远落后于日志 `FirstUsn`，USN 增量
+// 恒不可用，每次启动都要再全盘巡一遍（生产实测 132–395 s）。
+//
+// 为什么必须随内容落盘、不能单独写一个水位文件：
+//   设巡完时内存内容覆盖到 W，而磁盘 base 还是旧快照 B（B < W）。若把 W 单独落盘，
+//   重启后就是「载入 B 时刻的内容 + 从 W 开始读 USN」⇒ (B, W] 区间的变更被永久跳过
+//   ⇒ 静默假阴性。所以水位只能贴在「重放该段之后内容正好覆盖到 W」的那一段上。
+//
+// 版本兼容：**新版本必须能读 v1**（生产上现存 delta 文件就是 v1，判废会触发一次
+// 142 s 全盘重建）。因此 scan/parse 按每段的 `DELTA_MAGIC[6]`（版本槽位）分派，
+// 同一个文件里 v1 / v2 段可以混存：v1 前缀原样保留，之后追加的都是 v2。水位只取
+// **最后一段**携带的那份，所以「道具文件里有 v1 段」只会让水位空着（保守），不会误用。
 //
 // reserved 存 base 文件标签（长度 + mtime 的混合哈希）：base 在同一秒内换代时
 // built_unix 可能相同，只比 built_unix 会把旧 delta 套到新 base 上（会复活已删
@@ -11864,8 +11904,16 @@ fn write_cache_bytes(buf: &[u8], path: &std::path::Path, snapshot_gen: u64) -> b
 // （degraded 只有「损坏」才置位），绝不 panic、绝不给比 base 更少的结果；
 // 写侧 append 失败 ⇒ 保持脏，下一轮重试 append 或回退整份 publish（宁可写得多，
 // 不丢变更）。
-const DELTA_MAGIC: &[u8; 8] = b"RSKDLT\x01\x00";
-const DELTA_HDR: usize = 32;
+const DELTA_MAGIC_V1: &[u8; 8] = b"RSKDLT\x01\x00";
+const DELTA_MAGIC: &[u8; 8] = b"RSKDLT\x02\x00";
+/// v1 段头长度（无水位）。**最小**段头就是它：所有「够不够一个段头」的检查都用它，
+/// 否则一个 34 B 的 v1 尾巴会被误判成「半截 v2 段头」而永远等不到补齐。
+const DELTA_HDR_V1: usize = 32;
+/// v2 段头长度（写入用）：v1 的头 + `usn_count u32` + `_pad u32`，其后紧跟水位记录。
+const DELTA_HDR: usize = 40;
+/// 一段能携带的水位条数上限（与 base 缓存尾部同一上限：本机最多 2 块盘，留足余量）。
+/// 超过就当结构损坏——绝不用一个天文数字去算偏移/分配。
+const DELTA_USN_MAX: u32 = 64;
 const DELTA_OP_HDR: usize = 22;
 /// 段数 / 文件体积超过任一阈值就 compaction 一次（整份重写 base 并删除 delta）。
 ///
@@ -12637,23 +12685,59 @@ struct DeltaSegmentHdr {
     base_unix: u64,
     tag: u32,
     ops_count: u32,
+    /// 段头声明的水位条数（v1 段恒 0）。
+    usn_count: u32,
+    /// 水位记录区起点（`usn_count × 24 B`）。
+    usn_start: usize,
     ops_start: usize,
     end: usize,
 }
 
 /// 顺序扫描全部段头（不解析路径文本），返回 None = 结构损坏。
+///
+/// 按每段的版本槽位分派：v1（32 B 头，无水位）与 v2（40 B 头 + `usn_count × 24 B`）
+/// 可以在**同一个文件里混存**——生产上现存的 delta 文件就是 v1，升级后只是在它后面
+/// 继续追加 v2 段，绝不整份重写（整份重写会丢掉 v1 里已落盘的变更）。
+/// 未知版本 / `usn_count` 越界 / 水位区超出文件 ⇒ None（走既有 Degraded 兜底）。
 fn scan_delta_segments(raw: &[u8]) -> Option<Vec<DeltaSegmentHdr>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {
-        if pos + DELTA_HDR > raw.len() || &raw[pos..pos + 8] != DELTA_MAGIC {
+        // 最小段头是 v1 的 32 B：任何版本都必须先够这么多字节才谈得上判版本。
+        if pos + DELTA_HDR_V1 > raw.len() {
+            return None;
+        }
+        let hdr_len = if &raw[pos..pos + 8] == DELTA_MAGIC {
+            DELTA_HDR
+        } else if &raw[pos..pos + 8] == DELTA_MAGIC_V1 {
+            DELTA_HDR_V1
+        } else {
+            // 含「已知前缀 + 未知版本号」：结构损坏，绝不去猜它的布局。
+            return None;
+        };
+        if pos + hdr_len > raw.len() {
             return None;
         }
         let seq = u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().ok()?);
         let base_unix = u64::from_le_bytes(raw[pos + 16..pos + 24].try_into().ok()?);
         let ops_count = u32::from_le_bytes(raw[pos + 24..pos + 28].try_into().ok()?);
         let tag = u32::from_le_bytes(raw[pos + 28..pos + 32].try_into().ok()?);
-        let ops_start = pos + DELTA_HDR;
+        let (usn_count, usn_start, ops_start) = if hdr_len == DELTA_HDR {
+            let n = u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().ok()?);
+            // 上限校验放在**算偏移之前**：否则损坏文件里的 10^6 会让后面的边界检查
+            // 依赖超大乘法（虽然 usize 够用，但没有必要让可疑值参与寻址）。
+            if n > DELTA_USN_MAX {
+                return None;
+            }
+            let start = pos + hdr_len;
+            let ops = start.checked_add(n as usize * USN_BYTES)?;
+            (n, start, ops)
+        } else {
+            (0, pos + hdr_len, pos + hdr_len)
+        };
+        if ops_start > raw.len() {
+            return None;
+        }
         let mut p = ops_start;
         for _ in 0..ops_count {
             if p + DELTA_OP_HDR > raw.len() {
@@ -12670,8 +12754,46 @@ fn scan_delta_segments(raw: &[u8]) -> Option<Vec<DeltaSegmentHdr>> {
             }
             p = end;
         }
-        out.push(DeltaSegmentHdr { seq, base_unix, tag, ops_count, ops_start, end: p });
+        out.push(DeltaSegmentHdr {
+            seq,
+            base_unix,
+            tag,
+            ops_count,
+            usn_count,
+            usn_start,
+            ops_start,
+            end: p,
+        });
         pos = p;
+    }
+    Some(out)
+}
+
+/// 解出某一段携带的 USN 水位（v1 段恒为空）。
+///
+/// 编码与 base 缓存尾部完全一致：`u8 盘符 + 7 B pad + u64 journal_id + i64 next_usn`。
+/// 形状不合法的单条（盘符非字母 / next_usn 为负）**只丢这一条**，不让整份 delta 作废：
+/// 水位是纯优化，为它把 142 s 的全盘重建引出来是净亏。
+/// 越界一律返回 None（段头的 `usn_count` 可能来自损坏文件）。
+fn decode_delta_usn(raw: &[u8], h: &DeltaSegmentHdr) -> Option<Vec<crate::usn::Commit>> {
+    let n = h.usn_count as usize;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let need = n.checked_mul(USN_BYTES)?;
+    if h.usn_start.checked_add(need)? > raw.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = h.usn_start + i * USN_BYTES;
+        let drive = raw[off] as char;
+        let journal_id = u64::from_le_bytes(raw[off + 8..off + 16].try_into().ok()?);
+        let next_usn = i64::from_le_bytes(raw[off + 16..off + 24].try_into().ok()?);
+        if !drive.is_ascii_alphabetic() || next_usn < 0 {
+            continue;
+        }
+        out.push(crate::usn::Commit { drive, journal_id, next_usn });
     }
     Some(out)
 }
@@ -12701,13 +12823,37 @@ fn decode_delta_ops(raw: &[u8], h: &DeltaSegmentHdr) -> Option<Vec<DeltaOp>> {
     Some(ops)
 }
 
-fn encode_delta_segment(seq: u64, base_unix: u64, tag: u32, ops: &[DeltaOp]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(DELTA_HDR + ops.len() * (DELTA_OP_HDR + 48));
+/// 把一段操作（+ 当前 USN 水位）编码成 v2 段。
+///
+/// 水位 `usn` 的语义是「重放 base + 到本段为止的全部段之后，内存内容正好覆盖到这里」，
+/// 所以它必须由**调用方在索引锁外**取一份快照传进来——这里绝不去 `lock()`：
+/// 本函数的调用链（`flush_after_refresh` → `append_delta_segment` → `append_delta_to`）
+/// 已经有持索引锁的路径，锁内重入会直接死锁。
+/// 水位超过 [`DELTA_USN_MAX`] 的部分直接截断（宁可少记一块盘，也不写坏段头）。
+fn encode_delta_segment(
+    seq: u64,
+    base_unix: u64,
+    tag: u32,
+    usn: &[crate::usn::Commit],
+    ops: &[DeltaOp],
+) -> Vec<u8> {
+    let usn = &usn[..usn.len().min(DELTA_USN_MAX as usize)];
+    let mut buf =
+        Vec::with_capacity(DELTA_HDR + usn.len() * USN_BYTES + ops.len() * (DELTA_OP_HDR + 48));
     buf.extend_from_slice(DELTA_MAGIC);
     buf.extend_from_slice(&seq.to_le_bytes());
     buf.extend_from_slice(&base_unix.to_le_bytes());
     buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     buf.extend_from_slice(&tag.to_le_bytes());
+    buf.extend_from_slice(&(usn.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // _pad：对齐到 8，留给将来
+    for c in usn {
+        let mut rec = [0u8; USN_BYTES];
+        rec[0] = c.drive as u8;
+        rec[8..16].copy_from_slice(&c.journal_id.to_le_bytes());
+        rec[16..24].copy_from_slice(&c.next_usn.to_le_bytes());
+        buf.extend_from_slice(&rec);
+    }
     for op in ops {
         let path = op.path.as_bytes();
         let path_len = path.len().min(u16::MAX as usize);
@@ -12744,6 +12890,12 @@ struct DeltaLoad {
     fresh_unix: u64,
     /// 最后一个段的 seq（增量接管的连续性校验用；Absent/Stale/Degraded 为 0）。
     last_seq: u64,
+    /// **最后一段**携带的 USN 水位（v1 段 / 结构可疑 / 失败一律为空）。
+    ///
+    /// 语义：base + 按文件顺序重放全部段 == 该段写入时刻的内存内容 ⇒ 从这条水位做
+    /// USN 增量只会重读已应用过的变更（幂等），绝不会跳过 `(base, 水位]` 的任何变更。
+    /// 所以它**只在整套段都可信时**才允许被采用（见 `attach_delta_overlay`）。
+    usn: Vec<crate::usn::Commit>,
 }
 
 impl Default for DeltaLoad {
@@ -12755,6 +12907,7 @@ impl Default for DeltaLoad {
             bytes: 0,
             fresh_unix: 0,
             last_seq: 0,
+            usn: Vec::new(),
         }
     }
 }
@@ -12803,16 +12956,39 @@ fn load_delta_overlay(path: &Path, base_unix: u64, base_tag: u32) -> DeltaLoad {
     out.segments = segments.len();
     out.bytes = raw.len() as u64;
     out.last_seq = segments.last().map_or(0, |s| s.seq);
+    // USN 水位：只有走到这里才说明「每段身份都匹配 + 每段操作都解码成功」。
+    //
+    // 取**最后一段**的水位，理由就是段的语义：段是按时间顺序追加的净变化，重放完
+    // 最后一段后的内容 == 写者当时的内存内容，而那段的水位就是「那一刻之后的变化
+    // 还没被包含」的边界。任一中间段是 v1（无水位）不影响结论——最后一段有水位就够。
+    //
+    // 额外要求 seq 严格递增：delta 被删后重建会从 seq=1 重来，若文件是「旧的尾巴 +
+    // 新的前缀」这种拼接产物，末段水位对应的时间点可能早于中间段已覆盖的内容
+    // （那会让增量重放倒流）。这种情况只丢弃水位、**不判退化**：内容本身仍可信，
+    // 只是保守地回到「按 base 自带水位 + 必要时全盘巡」。
+    let seq_ok = segments.windows(2).all(|w| w[0].seq < w[1].seq);
+    out.usn = if seq_ok {
+        segments
+            .last()
+            .and_then(|s| decode_delta_usn(&raw, s))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     out.state = DeltaState::Loaded;
     out
 }
-/// 读 delta 文件头（第一段 32 B）里的 base 身份；不足一段 / 魔数错返回 None。
+/// 读 delta 文件头（第一段，32 B 足够判断身份与版本）里的 base 身份；
+/// 不足一段 / 魔数或版本号不认识返回 None。
+///
+/// 只读 32 B（v1 头长度）：身份字段（`base_unix` [16..24]、`tag` [28..32]）在两种
+/// 版本里位置相同，所以 v2 文件读前 32 B 也够，不必为它多读 8 B。
 fn delta_head_identity(path: &Path) -> Option<(u64, u32)> {
     use std::io::Read;
-    let mut head = [0u8; DELTA_HDR];
+    let mut head = [0u8; DELTA_HDR_V1];
     let mut f = std::fs::File::open(path).ok()?;
     f.read_exact(&mut head).ok()?;
-    if &head[..8] != DELTA_MAGIC {
+    if &head[..8] != DELTA_MAGIC && &head[..8] != DELTA_MAGIC_V1 {
         return None;
     }
     let base_unix = u64::from_le_bytes(head[16..24].try_into().ok()?);
@@ -12824,6 +13000,10 @@ fn delta_head_identity(path: &Path) -> Option<(u64, u32)> {
 struct DeltaTail {
     segments: Vec<(u64, Vec<DeltaOp>)>,
     consumed: usize,
+    /// **最后一段**记录的 USN 水位（v2 段头才有；v1 段 / 无水位时为空）。
+    /// 语义与 [`load_delta_overlay`] 里那条一致：重放完这些段后的内容
+    /// 正好覆盖到这里，所以可以安全地拿它当增量起点。
+    last_usn: Vec<crate::usn::Commit>,
 }
 
 /// 从 `tail` 解析**完整段**（T1.1c）。
@@ -12832,14 +13012,21 @@ struct DeltaTail {
 /// 魔数 / 操作码 / 路径 UTF-8 非法视为结构损坏返回 None（调用方退回全量解析，
 /// 由 [`load_delta_overlay`] 置 Degraded 并按 base 作答）。
 fn parse_delta_tail(tail: &[u8], base_unix: u64, base_tag: u32) -> Option<DeltaTail> {
-    let mut out = DeltaTail { segments: Vec::new(), consumed: 0 };
+    let mut out = DeltaTail { segments: Vec::new(), consumed: 0, last_usn: Vec::new() };
     let mut pos = 0usize;
     while pos < tail.len() {
-        if tail.len() - pos < DELTA_HDR {
-            break; // 半截段头：等下一次追加
+        if tail.len() - pos < DELTA_HDR_V1 {
+            break; // 半截段头：等下一次追加（最小段头 = v1 的 32 B）
         }
-        if &tail[pos..pos + 8] != DELTA_MAGIC {
+        let hdr_len = if &tail[pos..pos + 8] == DELTA_MAGIC {
+            DELTA_HDR
+        } else if &tail[pos..pos + 8] == DELTA_MAGIC_V1 {
+            DELTA_HDR_V1
+        } else {
             return None;
+        };
+        if tail.len() - pos < hdr_len {
+            break; // v2 头只写了一半（写者正在追加）：等下一轮
         }
         let seq = u64::from_le_bytes(tail[pos + 8..pos + 16].try_into().ok()?);
         let seg_base = u64::from_le_bytes(tail[pos + 16..pos + 24].try_into().ok()?);
@@ -12848,7 +13035,22 @@ fn parse_delta_tail(tail: &[u8], base_unix: u64, base_tag: u32) -> Option<DeltaT
         if seg_base != base_unix || seg_tag != base_tag {
             return None; // 混入别的 base 代：整份作废
         }
-        let mut p = pos + DELTA_HDR;
+        let mut p = pos + hdr_len;
+        if hdr_len == DELTA_HDR {
+            let n = u32::from_le_bytes(tail[pos + 32..pos + 36].try_into().ok()?);
+            if n > DELTA_USN_MAX {
+                return None;
+            }
+            // 水位区也必须完整：半截水位区说明段还没写完，按「等下一轮」处理，
+            // 绝不能用半截数据推进 applied_bytes（那会把后面的段解读成垃圾）。
+            p = match (pos + hdr_len).checked_add(n as usize * USN_BYTES) {
+                Some(v) => v,
+                None => return None,
+            };
+            if p > tail.len() {
+                break;
+            }
+        }
         // 容量按实际可达段长封顶：损坏文件里的 ops_count 可能是个天文数字。
         let mut ops: Vec<DeltaOp> =
             Vec::with_capacity((ops_count as usize).min(tail.len() / DELTA_OP_HDR));
@@ -12883,6 +13085,31 @@ fn parse_delta_tail(tail: &[u8], base_unix: u64, base_tag: u32) -> Option<DeltaT
         }
         if partial {
             break; // 末尾半截：不应用、不推进
+        }
+        // v2 段头带水位：记下**这一段**的水位（循环继续，最终留下的是最后一段的）。
+        // 只有整个尾段都解析成功才会走到 `Some(out)`，所以这里不需要额外校验。
+        if hdr_len == DELTA_HDR {
+            let n = u32::from_le_bytes(tail[pos + 32..pos + 36].try_into().ok()?) as usize;
+            let usn_start = pos + hdr_len;
+            let mut recs: Vec<crate::usn::Commit> = Vec::with_capacity(n);
+            for i in 0..n {
+                let off = usn_start + i * USN_BYTES;
+                if off + USN_BYTES > tail.len() {
+                    break;
+                }
+                let drive = tail[off] as char;
+                let journal_id = u64::from_le_bytes(tail[off + 8..off + 16].try_into().ok()?);
+                let next_usn = i64::from_le_bytes(tail[off + 16..off + 24].try_into().ok()?);
+                if !drive.is_ascii_alphabetic() || next_usn < 0 {
+                    continue;
+                }
+                recs.push(crate::usn::Commit { drive, journal_id, next_usn });
+            }
+            out.last_usn = recs;
+        } else {
+            // v1 段没有水位：清掉「之前某段的水位」，避免用它当起点——
+            // 末段是 v1 意味着「末段之后的变化没被任何水位边界刻画」。
+            out.last_usn.clear();
         }
         out.segments.push((seq, ops));
         out.consumed = p;
@@ -12942,6 +13169,11 @@ fn attach_delta_incremental(
     // 追加后末 32 字节变了：指纹必须跟着更新，否则下一轮会被误判成「重写」。
     ix.delta_guard = delta_content_guard(dpath, file_len).unwrap_or(0);
     ix.fresh_unix = ix.built_unix.max(mtime_nanos / 1_000_000_000);
+    // 与全量路径同一条规则：增量追加成功后，末段水位可以安全采用
+    // （`parse_delta_tail` 已保证每段身份匹配、seq 连续、操作全解码成功）。
+    if !parsed.last_usn.is_empty() {
+        ix.usn = parsed.last_usn.clone();
+    }
     STATS_DELTA_SEGMENTS.store(ix.delta_segments as u64, Ordering::Relaxed);
     STATS_DELTA_BYTES.store(file_len, Ordering::Relaxed);
     DELTA_DEGRADED.store(false, Ordering::Relaxed);
@@ -13243,7 +13475,7 @@ fn read_base_identity(base: &Path) -> Option<(u64, u32)> {
 }
 
 /// 把一段操作 append 到 `base` 同目录的 delta 文件（不加跨进程租约；测试直接用）。
-fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
+fn append_delta_to(base: &Path, ops: &[DeltaOp], usn: &[crate::usn::Commit]) -> DeltaAppend {
     if ops.is_empty() {
         return DeltaAppend::Ok;
     }
@@ -13289,7 +13521,7 @@ fn append_delta_to(base: &Path, ops: &[DeltaOp]) -> DeltaAppend {
     if st.seq >= delta_max_segments() {
         return DeltaAppend::NeedCompaction(DK_SEGMENTS);
     }
-    let buf = encode_delta_segment(seq as u64, base_unix, tag, ops);
+    let buf = encode_delta_segment(seq as u64, base_unix, tag, usn, ops);
     if st.len + buf.len() as u64 > delta_max_bytes() {
         return DeltaAppend::NeedCompaction(DK_BYTES);
     }
@@ -13345,7 +13577,8 @@ fn compact_delta_file_inner(base_path: &Path, ops: &[DeltaOp]) -> bool {
     let dpath = delta_path_for(base_path);
     let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dpath.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
-    let buf = encode_delta_segment(1, base_unix, tag, ops);
+    // 整份重写 delta：内容就是调用方给的 ops，水位取与它们配对的那份。
+    let buf = encode_delta_segment(1, base_unix, tag, &delta_usn_snapshot(), ops);
     let written = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
@@ -13507,7 +13740,10 @@ fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
         crate::lease::Acquire::Mine(l) => Some(l),
         crate::lease::Acquire::AlreadyMine => None,
     };
-    let out = append_delta_to(&base, ops);
+    // 水位用**与这批 ops 配对**的线程本地快照（见 `DELTA_USN_TLS` 的注释：
+    // 锁外现取会拿到可能比 ops 内容更新的值 ⇒ 重载后跳过中间区间 ⇒ 假阴性）。
+    let usn = delta_usn_snapshot();
+    let out = append_delta_to(&base, ops, &usn);
     // T1.1d：追加成功后检查自压缩阈值。失败只记「保持现状」，绝不回滚/丢本次追加。
     if out == DeltaAppend::Ok {
         let _ = self_compact_delta_if_needed();
@@ -13522,6 +13758,32 @@ fn append_delta_segment(ops: &[DeltaOp]) -> DeltaAppend {
 // 线程本地的原因：一次刷新只属于一个线程，且测试里直接调用刷新不会污染生产状态。
 thread_local! {
     static DELTA_TLS: std::cell::RefCell<Vec<DeltaOp>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// **与 `DELTA_TLS` 那批 ops 相匹配的** USN 水位快照。
+    ///
+    /// 为什么不能用「flush 时刻去 lock() 取一份」：ops 是在 `refresh_in_place`
+    /// （持索引锁）里产生的，而 flush 发生在**锁外**。两者之间如果另一个刷新轮
+    /// 推进了 `index.usn`，段头就会记录一个**超前于 ops 内容**的水位 ⇒ 重载后
+    /// 会跳过 `(W_old, W_new]` 区间的变更 ⇒ 假阴性。
+    ///
+    /// 所以在 `refresh_in_place_verdict` 拿到 `&mut Index` 的**那一刻**（内容与水位
+    /// 严格一致的点）抓快照，flush 时直接用它。抓不到（本线程没跑过刷新）时为空，
+    /// 段头就不写水位——宁可少记，绝不多记。
+    static DELTA_USN_TLS: std::cell::RefCell<Vec<crate::usn::Commit>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 记录「本线程这批 ops 产生时的水位」。由 `refresh_in_place_verdict` 在成功路径调用。
+fn delta_usn_note(usn: &[crate::usn::Commit]) {
+    let _ = DELTA_USN_TLS.try_with(|c| {
+        let mut v = c.borrow_mut();
+        v.clear();
+        v.extend_from_slice(usn);
+    });
+}
+
+/// 取走与当前 ops 配对的水位（不 clear：同一批 ops 可能被重试多次）。
+fn delta_usn_snapshot() -> Vec<crate::usn::Commit> {
+    DELTA_USN_TLS.try_with(|c| c.borrow().clone()).unwrap_or_default()
 }
 
 fn delta_mark() -> usize {
@@ -13773,8 +14035,10 @@ fn dk_cheap_recovery_inner(base: &Path, reason: u8, ops: &[DeltaOp]) -> bool {
         DkPlan::FullRewrite => false,
         DkPlan::RebuildDelta => dk_rebuild_delta_inner(base, ops),
         DkPlan::RetryAppend(tries) => {
+            // 与 `append_delta_segment` 同口径：用与 ops 配对的线程本地水位。
+            let usn = delta_usn_snapshot();
             let (ok, _) = dk_retry_attempts(tries, DK_IOFAIL_BACKOFF_MS, || {
-                append_delta_to(base, ops)
+                append_delta_to(base, ops, &usn)
             });
             ok
         }
@@ -15922,7 +16186,7 @@ mod tests {
     fn delta_segment_roundtrip() {
         let mut ops = delta_ops_sample();
         ops.push(DeltaOp::set("D:/归档/报告 2026.md", 4096, 1_700_000_000, false));
-        let raw = encode_delta_segment(7, 1_700_000_123, 0xDEAD_BEEF, &ops);
+        let raw = encode_delta_segment(7, 1_700_000_123, 0xDEAD_BEEF, &[], &ops);
         let expect_len = DELTA_HDR
             + ops.iter().map(|o| DELTA_OP_HDR + o.path.len()).sum::<usize>();
         assert_eq!(raw.len(), expect_len, "段长度必须与布局一致");
@@ -15934,8 +16198,8 @@ mod tests {
         assert_eq!(segs[0].ops_count as usize, ops.len());
         assert_eq!(decode_delta_ops(&raw, &segs[0]).expect("解码失败"), ops);
         // 两段首尾相接也要能扫出来
-        let mut two = encode_delta_segment(1, 5, 6, &delta_ops_sample());
-        two.extend_from_slice(&encode_delta_segment(2, 5, 6, &delta_ops_sample()));
+        let mut two = encode_delta_segment(1, 5, 6, &[], &delta_ops_sample());
+        two.extend_from_slice(&encode_delta_segment(2, 5, 6, &[], &delta_ops_sample()));
         let segs2 = scan_delta_segments(&two).expect("两段文件必须可扫");
         assert_eq!(segs2.len(), 2);
         assert_eq!(segs2[1].seq, 2);
@@ -16007,7 +16271,7 @@ mod tests {
         *lock() = Some(Box::new(tiny_index()));
         assert!(publish_to(&path), "发布测试 base 失败");
         let (built, tag) = read_base_identity(&path).expect("base 头必须可读");
-        let raw = encode_delta_segment(1, built, tag, &delta_ops_sample());
+        let raw = encode_delta_segment(1, built, tag, &[], &delta_ops_sample());
         std::fs::write(&dpath, &raw).unwrap();
         let ok = load_delta_overlay(&dpath, built, tag);
         assert_eq!(ok.state, DeltaState::Loaded);
@@ -16039,7 +16303,7 @@ mod tests {
         let res = load_delta_overlay(&dpath, 1, 2);
         assert_eq!(res.state, DeltaState::Degraded);
         assert!(res.overlay.is_empty());
-        let mut raw = encode_delta_segment(1, 1, 2, &[DeltaOp::set("D:/a/x.txt", 1, 1, false)]);
+        let mut raw = encode_delta_segment(1, 1, 2, &[], &[DeltaOp::set("D:/a/x.txt", 1, 1, false)]);
         raw.truncate(raw.len() - 3);
         std::fs::write(&dpath, &raw).unwrap();
         let res2 = load_delta_overlay(&dpath, 1, 2);
@@ -16059,7 +16323,7 @@ mod tests {
         *lock() = Some(Box::new(tiny_index()));
         assert!(publish_to(&path), "首次发布失败");
         let (built, tag) = read_base_identity(&path).expect("base 头可读");
-        let appended = append_delta_to(&path, &[DeltaOp::set("C:/a/one.txt", 5, 5, false)]);
+        let appended = append_delta_to(&path, &[DeltaOp::set("C:/a/one.txt", 5, 5, false)], &[]);
         assert_eq!(appended, DeltaAppend::Ok);
         assert!(dpath.is_file(), "append 后 delta 必须存在");
         let loaded = load_delta_overlay(&dpath, built, tag);
@@ -16117,7 +16381,7 @@ mod tests {
             DeltaOp::set("C:/a/one.txt", 5, 5, false),
             DeltaOp::del("C:/a/two.rs"),
         ];
-        assert_eq!(append_delta_to(&path, &ops), DeltaAppend::Ok);
+        assert_eq!(append_delta_to(&path, &ops, &[]), DeltaAppend::Ok);
         let delta_len = std::fs::metadata(&dpath).unwrap().len();
         CONTENT_GEN.store(2, Ordering::SeqCst);
         SAVED_GEN.store(2, Ordering::SeqCst);
@@ -16853,7 +17117,7 @@ mod tests {
             let per = ops.len().div_ceil(50);
             let mut raw: Vec<u8> = Vec::new();
             for (seq, chunk) in ops.chunks(per).enumerate() {
-                raw.extend_from_slice(&encode_delta_segment(seq as u64 + 1, built, tag, chunk));
+                raw.extend_from_slice(&encode_delta_segment(seq as u64 + 1, built, tag, &[], chunk));
             }
             std::fs::write(&dpath, &raw).expect("写隔离 delta 失败");
             std::fs::copy(&dpath, &dback).expect("备份隔离 delta 失败");
@@ -17343,7 +17607,7 @@ mod tests {
 
         for round in 0..6 {
             assert_eq!(
-                append_delta_to(&path, &t11c_ops(round)),
+                append_delta_to(&path, &t11c_ops(round), &[]),
                 DeltaAppend::Ok,
                 "第 {round} 轮 append 失败"
             );
@@ -17383,7 +17647,7 @@ mod tests {
         let mut reader = load_cache_from(&path).expect("载入 base 失败");
         attach_delta_overlay(&mut reader, &path);
         assert_eq!(
-            append_delta_to(&path, &[DeltaOp::set("D:/t11c/old.txt", 1, 1, false)]),
+            append_delta_to(&path, &[DeltaOp::set("D:/t11c/old.txt", 1, 1, false)], &[]),
             DeltaAppend::Ok
         );
         attach_delta_overlay(&mut reader, &path);
@@ -17393,7 +17657,7 @@ mod tests {
         let other = encode_delta_segment(
             1,
             built,
-            tag,
+            tag, &[],
             &[DeltaOp::set("D:/t11c/new.txt", 2, 2, false)],
         );
         std::fs::write(&dpath, &other).unwrap();
@@ -17426,7 +17690,7 @@ mod tests {
         let mut reader = load_cache_from(&path).expect("载入 base 失败");
         attach_delta_overlay(&mut reader, &path);
         assert_eq!(
-            append_delta_to(&path, &[DeltaOp::set("D:/t11c/one.txt", 1, 1, false)]),
+            append_delta_to(&path, &[DeltaOp::set("D:/t11c/one.txt", 1, 1, false)], &[]),
             DeltaAppend::Ok
         );
         attach_delta_overlay(&mut reader, &path);
@@ -17435,7 +17699,7 @@ mod tests {
         let second = encode_delta_segment(
             2,
             built,
-            tag,
+            tag, &[],
             &[DeltaOp::set("D:/t11c/two.txt", 2, 2, false)],
         );
         // 只写半截段头：模拟写者 write_all 尚未完成。
@@ -17475,7 +17739,7 @@ mod tests {
         let gone = "C:/a/one.txt"; // base 里存在；delta 里被删除
         let born = "C:/a/new.txt"; // base 里不存在；delta 里新增
         assert_eq!(
-            append_delta_to(&path, &[DeltaOp::set(born, 9, 9, false), DeltaOp::del(gone)]),
+            append_delta_to(&path, &[DeltaOp::set(born, 9, 9, false), DeltaOp::del(gone)], &[]),
             DeltaAppend::Ok
         );
 
@@ -17551,7 +17815,7 @@ mod tests {
         let stale = encode_delta_segment(
             1,
             built + 1,
-            tag,
+            tag, &[],
             &[DeltaOp::set("C:/a/new.txt", 9, 9, false)],
         );
         std::fs::write(&dpath2, &stale).unwrap();
@@ -17641,7 +17905,7 @@ mod tests {
                 let ops: Vec<DeltaOp> = (0..48)
                     .map(|i| DeltaOp::set(&format!("C:/bench/delta/seg{seq}/f{i}.txt"), 1, 1, false))
                     .collect();
-                let buf = encode_delta_segment(seq + 1, bu, tag, &ops);
+                let buf = encode_delta_segment(seq + 1, bu, tag, &[], &ops);
                 written += buf.len();
                 f.write_all(&buf).unwrap();
                 seq += 1;
@@ -17815,7 +18079,7 @@ mod tests {
         let mut all: Vec<DeltaOp> = Vec::new();
         for r in 0..rounds {
             let ops = t11d_ops(r);
-            assert_eq!(append_delta_to(path, &ops), DeltaAppend::Ok, "第 {r} 轮 append 失败");
+            assert_eq!(append_delta_to(path, &ops, &[]), DeltaAppend::Ok, "第 {r} 轮 append 失败");
             all.extend(ops);
         }
         all
@@ -17898,7 +18162,7 @@ mod tests {
         assert_eq!(load.overlay.added, expect.added, "压缩前后 added 必须逐元素一致");
         assert_eq!(load.overlay.removed, expect.removed, "压缩前后 removed 必须逐元素一致");
         // 写侧状态必须指向新文件尾部：紧接着 append 必须成功且 seq 连续。
-        assert_eq!(append_delta_to(&path, &[DeltaOp::set("D:/t11d/after.txt", 1, 2, false)]), DeltaAppend::Ok);
+        assert_eq!(append_delta_to(&path, &[DeltaOp::set("D:/t11d/after.txt", 1, 2, false)], &[]), DeltaAppend::Ok);
         let (segs2, _) = t11d_segments_and_bytes(&dpath);
         assert_eq!(segs2, 2, "压缩后第一次 append 必须落在新文件里");
         let raw = std::fs::read(&dpath).unwrap();
@@ -17925,6 +18189,7 @@ mod tests {
                     DeltaOp::set("D:/t11d/keep.txt", 2, 2, false),
                     DeltaOp::del("D:/t11d/gone-disk-only.txt"),
                 ],
+                &[],
             ),
             DeltaAppend::Ok
         );
@@ -18106,7 +18371,7 @@ mod tests {
         let mut reader = load_cache_from(&path).expect("载入 base 失败");
         attach_delta_overlay(&mut reader, &path);
         assert_eq!(
-            append_delta_to(&path, &[DeltaOp::set("D:/t11c/x.txt", 1, 1, false)]),
+            append_delta_to(&path, &[DeltaOp::set("D:/t11c/x.txt", 1, 1, false)], &[]),
             DeltaAppend::Ok
         );
         attach_delta_overlay(&mut reader, &path);
@@ -23041,14 +23306,14 @@ mod tests {
         let stale = encode_delta_segment(
             9,
             id_before.0.wrapping_add(12_345),
-            id_before.1 ^ 0x5a5a_5a5a,
+            id_before.1 ^ 0x5a5a_5a5a, &[],
             &[DeltaOp::set("D:/r2c/prevgen.txt", 1, 1, false)],
         );
         std::fs::write(&dpath, &stale).unwrap();
         reset_delta_writer_state();
         let batch = [DeltaOp::set("D:/r2c/fresh.txt", 7, 7, false)];
         assert_eq!(
-            append_delta_to(&path, &batch),
+            append_delta_to(&path, &batch, &[]),
             DeltaAppend::NeedCompaction(DK_IDENTITY),
             "换代残留必须归到 identity（不是 segments / bytes）"
         );
@@ -23188,7 +23453,7 @@ mod tests {
         let dpath = delta_path_for(&path);
         reset_delta_writer_state();
         assert_eq!(
-            append_delta_to(&path, &[DeltaOp::set("D:/r2c/one.txt", 1, 1, false)]),
+            append_delta_to(&path, &[DeltaOp::set("D:/r2c/one.txt", 1, 1, false)], &[]),
             DeltaAppend::Ok
         );
         let before = std::fs::read(&dpath).expect("delta 存在");
@@ -23465,4 +23730,192 @@ mod tests {
             "TTL 到期必须重读（否则水位会永久冻结在启动那一刻）"
         );
     }
-}
+
+    // ---------- v2 delta 段头：USN 水位随内容落盘（⑨） ----------
+
+    /// 构造一份「真 base + v2 delta」的最小场景，返回 (临时目录, base 路径)。
+    /// base 用 `tiny_index()` 发布成真文件，`read_base_identity` 才能读出身份。
+    fn v2_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        // 与 `publish_mapped_cache_is_loadable`（L14664）完全同一种写法：
+        // `test_cache_path` 走 `std::env::temp_dir()`，`publish_to` 只吃全局索引。
+        let (dir, base) = test_cache_path(tag);
+        let mut ix = tiny_index();
+        ix.built_unix = now_unix();
+        *lock() = Some(Box::new(ix));
+        assert!(publish_to(&base), "fixture base 发布失败");
+        *lock() = None;
+        (dir, base)
+    }
+
+    fn v2_watermark() -> Vec<crate::usn::Commit> {
+        vec![
+            crate::usn::Commit { drive: 'C', journal_id: 0x01dc_bcd3_9692_c909, next_usn: 47_178_892_304 },
+            crate::usn::Commit { drive: 'D', journal_id: 0x01dd_6db4_68d4_884d, next_usn: 1_800_840_224 },
+        ]
+    }
+
+    /// ① v2 段头往返：写入的水位必须原样解析回来（两块盘、顺序保持）。
+    #[test]
+    fn delta_v2_header_roundtrips_usn_watermark() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wm = v2_watermark();
+        let raw = encode_delta_segment(3, 1_700_000_000, 0xBEEF, &wm, &delta_ops_sample());
+        assert_eq!(&raw[..8], DELTA_MAGIC, "必须是 v2 魔数");
+        assert_eq!(DELTA_MAGIC[6], 2, "版本字节必须是 2");
+        let segs = scan_delta_segments(&raw).expect("v2 段必须可扫");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].usn_count as usize, wm.len());
+        let got = decode_delta_usn(&raw, &segs[0]).expect("水位必须可解码");
+        assert_eq!(got, wm, "水位必须逐字段往返（drive / journal_id / next_usn）");
+        // 操作区不能被水位区挤坏
+        assert_eq!(decode_delta_ops(&raw, &segs[0]).expect("解码失败"), delta_ops_sample());
+    }
+
+    /// ② **v1 兼容**：老 delta（32 B 头、无水位）必须仍能解析，且水位为空。
+    /// 这是硬验收项——v1 被判废会造成一次 142 s 全盘重建。
+    #[test]
+    fn delta_v1_segments_still_parse_without_watermark() {
+        // 手工构造 v1 段：32 B 头 + 与 v2 相同的操作区布局。
+        let ops = delta_ops_sample();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(DELTA_MAGIC_V1);
+        raw.extend_from_slice(&5u64.to_le_bytes());
+        raw.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        raw.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&0x1234u32.to_le_bytes());
+        for op in &ops {
+            let path = op.path.as_bytes();
+            raw.push(if op.set { 1 } else { 2 });
+            raw.push(0);
+            raw.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            raw.extend_from_slice(&op.size.to_le_bytes());
+            raw.extend_from_slice(&op.mtime.to_le_bytes());
+            raw.push(if op.is_dir { 1 } else { 0 });
+            raw.push(0);
+            raw.extend_from_slice(path);
+        }
+        let segs = scan_delta_segments(&raw).expect("v1 段必须仍可扫（兼容性硬要求）");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].seq, 5);
+        assert_eq!(segs[0].usn_count, 0, "v1 段没有水位");
+        assert!(decode_delta_usn(&raw, &segs[0]).unwrap().is_empty());
+        assert_eq!(decode_delta_ops(&raw, &segs[0]).expect("v1 操作区必须可解码"), ops);
+        // 走尾段增量解析路径（写者/读者真正用的那条）也必须兼容 v1。
+        let tail = parse_delta_tail(&raw, 1_700_000_000, 0x1234).expect("v1 尾段必须可解析");
+        assert_eq!(tail.segments.len(), 1);
+        assert!(tail.last_usn.is_empty(), "v1 段不该产生水位");
+    }
+
+    /// ③ 未知版本字节 ⇒ 必须明确判损坏（返回 None），绝不猜测。
+    #[test]
+    fn delta_unknown_version_is_rejected() {
+        let mut raw = encode_delta_segment(1, 1_700_000_000, 1, &[], &delta_ops_sample());
+        raw[6] = 9; // 伪造「版本 9」
+        assert!(scan_delta_segments(&raw).is_none(), "未知版本必须判损坏");
+        assert!(parse_delta_tail(&raw, 1_700_000_000, 1).is_none(), "尾段解析也必须拒绝");
+    }
+
+    /// ④ **反例（最重要）**：段身份失配时**不得**采用末段水位。
+    /// 若这条不成立，就会出现「载入旧 base + 从新水位读 USN」⇒ 跳过 (B,W] ⇒ 假阴性。
+    #[test]
+    fn delta_watermark_is_not_adopted_when_identity_mismatches() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, base) = v2_fixture("v2-stale-wm");
+        let wm = v2_watermark();
+        // 段的 base_unix / tag 故意与 base 不符（模拟换代残留）
+        let wrong = encode_delta_segment(1, 1_699_999_999, 0xDEAD_BEEF, &wm, &delta_ops_sample());
+        std::fs::write(delta_path_for(&base), &wrong).unwrap();
+
+        let mut ix = load_cache_from(&base).expect("base 必须可载入");
+        let base_usn = ix.usn.clone();
+        attach_delta_overlay(&mut ix, &base);
+        assert_eq!(ix.delta_state, DeltaState::Stale, "身份失配必须判 Stale");
+        assert_eq!(ix.usn, base_usn, "身份失配时绝不能采用段里的水位");
+        assert!(
+            !ix.usn.iter().any(|c| c.next_usn == 47_178_892_304),
+            "段里的 C: 水位绝不能被装进索引（否则会跳过 (B,W] 区间 ⇒ 假阴性）"
+        );
+    }
+
+    /// ⑤ `usn_count` 是天文数字 ⇒ 不越界、不 panic、不巨额分配。
+    #[test]
+    fn delta_v2_absurd_usn_count_is_rejected() {
+        let mut raw = encode_delta_segment(1, 1_700_000_000, 1, &[], &delta_ops_sample());
+        raw[32..36].copy_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(scan_delta_segments(&raw).is_none(), "usn_count 超上限必须判损坏");
+        assert!(parse_delta_tail(&raw, 1_700_000_000, 1).is_none());
+        // 超过 DELTA_USN_MAX 一点也要拒绝
+        let mut raw2 = encode_delta_segment(1, 1_700_000_000, 1, &[], &delta_ops_sample());
+        raw2[32..36].copy_from_slice(&(DELTA_USN_MAX + 1).to_le_bytes());
+        assert!(scan_delta_segments(&raw2).is_none());
+    }
+
+    /// ⑥ 端到端：写者载入「base + 带水位的 delta」后，`index.usn` 必须前进到段里的水位。
+    /// 这是整条改动唯一的收益落点——水位真正随内容落盘并可用。
+    #[test]
+    fn writer_load_adopts_watermark_from_delta() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, base) = test_cache_path("v2-wm-adopt");
+        let wm = v2_watermark();
+        let mut base_ix = tiny_index();
+        // 必须用**当前**时间：`load_cache_from_mode` 会把 `built_unix` 超过
+        // `MAX_CACHE_AGE_SECS` 的缓存判为过期（用 2023 年的时间戳会直接载入失败）。
+        base_ix.built_unix = now_unix();
+        // 先把带「旧水位」的 base 发布出来，模拟「上个进程落盘的快照」。
+        *lock() = Some(Box::new(base_ix));
+        assert!(publish_to(&base), "fixture base 发布失败");
+        *lock() = None;
+
+        // 用真实 append 路径写入带水位的 v2 段。
+        assert_eq!(append_delta_to(&base, &delta_ops_sample(), &wm), DeltaAppend::Ok);
+
+        let mut ix = load_cache_from(&base).expect("base 可载入");
+        let _ = &dir;
+        assert_ne!(ix.usn, wm, "前提：base 自带水位与段里不同（否则测不出前进）");
+        attach_delta_overlay(&mut ix, &base);
+        assert_eq!(ix.delta_state, DeltaState::Loaded, "同代 delta 必须 Loaded");
+        assert_eq!(ix.usn, wm, "载入后水位必须前进到末段记录的值");
+    }
+    /// ⑦ 安全降级：本线程没跑过刷新（TLS 水位为空）时，写出的段**不带水位**。
+    /// 宁可少记也不多记——没有「内容与水位配对」的证据时，绝不能写一个水位出去。
+    #[test]
+    fn delta_segment_omits_watermark_when_no_paired_snapshot() {
+        delta_usn_note(&[]);
+        let raw = encode_delta_segment(1, 1_700_000_000, 1, &delta_usn_snapshot(), &delta_ops_sample());
+        let segs = scan_delta_segments(&raw).expect("段必须可扫");
+        assert_eq!(segs[0].usn_count, 0, "无配对快照时不能写水位");
+        assert!(decode_delta_usn(&raw, &segs[0]).unwrap().is_empty());
+    }
+
+    /// ⑧ 配对生效（核心设计断言）：`delta_usn_snapshot()` **只看线程本地快照，
+    /// 绝不读索引锁**。若它去 `lock()` 现取，就会拿到「ops 产生之后才推进的水位」
+    /// ⇒ 段头记录超前水位 ⇒ 重载后跳过 `(W_old, W_new]` ⇒ 假阴性。
+    ///
+    /// 做法：先 `delta_usn_note(wm)`，再把索引里的水位改成完全不同的值，
+    /// 断言快照仍是 `wm`；然后用它编码段，断言段头里就是 `wm`。
+    #[test]
+    fn delta_watermark_snapshot_ignores_live_index() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wm = v2_watermark();
+        delta_usn_note(&wm);
+
+        let prev = lock().take();
+        {
+            let mut ix = tiny_index();
+            ix.usn = vec![crate::usn::Commit { drive: 'Z', journal_id: 7, next_usn: 999 }];
+            *lock() = Some(Box::new(ix));
+        }
+        assert_eq!(
+            delta_usn_snapshot(),
+            wm,
+            "快照必须来自 ops 产生的那一刻，绝不能读锁现取（否则会记下超前水位）"
+        );
+
+        let raw = encode_delta_segment(1, 1_700_000_000, 1, &delta_usn_snapshot(), &delta_ops_sample());
+        let segs = scan_delta_segments(&raw).expect("段必须可扫");
+        let got = decode_delta_usn(&raw, segs.last().unwrap()).expect("水位必须可解码");
+        assert_eq!(got, wm, "段头必须写配对水位，而不是索引里现在的 Z:999");
+
+        *lock() = prev;
+        delta_usn_note(&[]);
+    }}
