@@ -33,6 +33,11 @@
 //! 数字越大越省电/越安静。**往大切立即生效**（安全优先，用户在全屏/高负载时马上让路）；
 //! **往小切需连续 HYSTERESIS_SECS 秒满足条件**（避免在阈值附近抖动，
 //! Freeze 退出同样要 5 s）。
+//!
+//! Turbo 另有两道**方向相反**的防护，缺一道就还是单边迟滞：进 Turbo 后
+//! [`TURBO_MIN_DWELL_SECS`] 内不因 CPU 上升而退出（挡尖峰），离开 Turbo 后
+//! [`TURBO_EXIT_COOLDOWN_SECS`] 内不因 CPU 变闲而晋升（挡「短尖峰刚走就回去」）。
+//! 两者都只作用于「因 CPU 变化」这一条来源，Freeze 的安全让路永远立即生效。
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -88,12 +93,39 @@ const FREEZE_VALVE_CONFIRM_MS: u64 = FREEZE_VALVE_CONFIRM_SECS * 1_000;
 pub const TURBO_MIN_DWELL_SECS: u64 = 30;
 const TURBO_MIN_DWELL_MS: u64 = TURBO_MIN_DWELL_SECS * 1_000;
 
+/// 退出 Turbo 后的**冷却**：这段时间内不得「因 CPU 变闲」重新晋升 Turbo。
+///
+/// 动机（2026-12-15 生产实测，32 分钟 8 次切换）：上面的驻留下限只保证「进 Turbo
+/// 后别急着出」，**不保证「出了之后别急着回」**。现场 `#3` 在 `cpu=19.6`（≥ 退出
+/// 阈值 18）合法退出 Turbo，**6 秒后** `cpu=5.7` 又满足进入条件立刻升回，一次短
+/// 尖峰就换来一次「放开限速 → 重新限速」的往返。冷却把「出 → 回」的最短周期抬到
+/// [`TURBO_EXIT_COOLDOWN_SECS`]，与 30 s 驻留一起把迟滞做成双边。
+///
+/// 边界：
+/// - 真全屏 / `CPU>=90` 的 **Freeze** 路径不受影响（安全让路优先，见
+///   [`switch_to`](Machine::switch_to) 的降档分支）；
+/// - 冷却只拦「因 CPU 变闲而晋升」这一条来源，其它晋升来源（若将来出现）不拦；
+/// - 冷却期结束**不**强制晋升，只是重新允许（候选计时从那一刻重新开始）。
+pub const TURBO_EXIT_COOLDOWN_SECS: u64 = 60;
+
 /// 自身写 I/O 的 EWMA 平滑系数（0.3 ≈ 3 个采样点收敛，单次突发不致降档）。
 pub const SELF_IO_EWMA_ALPHA: f64 = 0.3;
 /// 自身写 I/O 过载阈值：2 MB/s（M2 红线：自身 I/O 压力要进 EWMA 并参与降档）。
 pub const SELF_IO_OVERLOAD_BPS: f64 = 2.0 * 1024.0 * 1024.0;
 /// 过载要**持续**这么久才降档（防一次突发抖动）。
 pub const SELF_IO_SUSTAIN_MS: u64 = 3_000;
+/// 过载确认所需的**连续超阈值采样数**（进 Eco 前的加确认）。
+///
+/// 动机（同上，现场 `#6`/`#7`）：`SELF_IO_EWMA_ALPHA=0.3` 意味着**单个**采样点的
+/// 大突发就能把 EWMA 顶过 2 MB/s，而 EWMA 衰减又很慢（512 MB/s 的尖峰要 ~15 个
+/// 采样点才落回阈值以下），于是「一次发布 ⇒ 进 Eco 20 秒后自己再出来」。
+/// 只按 EWMA 判就守不住这种单点尖峰；改成要求「EWMA 连续 N 个采样点超阈值
+/// **且当前采样点的原始写速率也超阈值**」才算过载：单点尖峰（写已经停了、只剩
+/// 衰减尾巴）被滤掉，**持续**写放大仍照旧降档（见 [`SelfIoMeter::observe`]）。
+///
+/// 降档方向是「更省资源」，加确认只会更保守；但持续超载时必须仍能进 Eco，
+/// 所以这是**采样计数**而不是「永不降档」。`1` = 关掉加确认（回到旧行为）。
+pub const SELF_IO_OVERLOAD_CONFIRM_SAMPLES: u32 = 3;
 
 /// QUNS_BUSY 的原始值（SHQueryUserNotificationState，见 telemetry）。
 pub const QUNS_BUSY: i32 = 2;
@@ -106,6 +138,66 @@ pub const QUNS_BUSY_CPU_PCT: f32 = 50.0;
 pub const SWITCH_RING: usize = 32;
 /// qos.json 里携带的最近切换条数。
 const SNAPSHOT_SWITCHES: usize = 8;
+
+// ---------- 调参 env 逃生口（与 RUST_SEEK_QOS_TURBO_ENTER_PCT 同风格） ----------
+//
+// 两个新旋钮都只影响「降档有多谨慎」，不影响安全让路：非法值一律回退默认，绝不 panic。
+
+/// 覆盖 [`TURBO_EXIT_COOLDOWN_SECS`]（秒；`0` = 关掉冷却，回到 v6.2.3 行为）。
+pub const ENV_TURBO_EXIT_COOLDOWN_SECS: &str = "RUST_SEEK_QOS_TURBO_EXIT_COOLDOWN_SECS";
+/// 覆盖 [`SELF_IO_OVERLOAD_CONFIRM_SAMPLES`]（采样点数；`1` = 关掉加确认，回到旧行为）。
+pub const ENV_SELF_IO_CONFIRM: &str = "RUST_SEEK_QOS_SELF_IO_CONFIRM";
+/// 冷却秒数的合法上限（1 小时）：再长就等于把 Turbo 永久关掉，按误配回退默认。
+pub const TURBO_EXIT_COOLDOWN_SECS_MAX: u64 = 3_600;
+/// 过载确认采样数的合法上限。
+pub const SELF_IO_CONFIRM_SAMPLES_MAX: u32 = 100;
+
+/// 纯函数：解析冷却秒数（`None` = 未设置 → 默认；越界/非数字 → 默认，不 panic）。
+fn parse_turbo_exit_cooldown_secs(v: Option<&str>) -> u64 {
+    v.and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|n| *n <= TURBO_EXIT_COOLDOWN_SECS_MAX)
+        .unwrap_or(TURBO_EXIT_COOLDOWN_SECS)
+}
+
+/// 纯函数：解析过载确认采样数（`1` = 关闭加确认，即旧行为；越界/非数字 → 默认）。
+fn parse_self_io_confirm_samples(v: Option<&str>) -> u32 {
+    v.and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|n| (1..=SELF_IO_CONFIRM_SAMPLES_MAX).contains(n))
+        .unwrap_or(SELF_IO_OVERLOAD_CONFIRM_SAMPLES)
+}
+
+/// 当前生效的 Turbo 退出冷却（秒）：`RUST_SEEK_QOS_TURBO_EXIT_COOLDOWN_SECS`，默认 60。
+pub fn turbo_exit_cooldown_secs() -> u64 {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        parse_turbo_exit_cooldown_secs(std::env::var(ENV_TURBO_EXIT_COOLDOWN_SECS).ok().as_deref())
+    })
+}
+
+/// 当前生效的 Turbo 退出冷却（毫秒）。
+fn turbo_exit_cooldown_ms() -> u64 {
+    turbo_exit_cooldown_secs().saturating_mul(1_000)
+}
+
+/// 当前生效的过载确认采样数：`RUST_SEEK_QOS_SELF_IO_CONFIRM`，默认 3。
+pub fn self_io_confirm_samples() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_self_io_confirm_samples(std::env::var(ENV_SELF_IO_CONFIRM).ok().as_deref())
+    })
+}
+
+/// 纯函数：这个样本是否属于「因 CPU 变闲而晋升 Turbo」（冷却唯一要拦的来源）。
+///
+/// 与 [`telemetry::level_for`] 的 Turbo 分支同构：接电 + 空闲 ≥ 60 s + CPU 低于进入
+/// 阈值 + 非全屏。显式写出来而不是「target == Turbo 就算」，是为了让冷却的语义
+/// 可表驱动单测，也保证将来若多出别的晋升来源不会被冷却误拦。
+fn is_cpu_idle_promotion(sample: &SystemSample, enter_pct: f32) -> bool {
+    sample.on_ac_power
+        && sample.idle_secs >= telemetry::IDLE_TURBO_MIN_SECS
+        && !sample.fullscreen
+        && sample.cpu_pct < enter_pct
+}
 
 /// 保守程度：数字越大越省电/越安静（Turbo 0 < Balanced 1 < Eco 2 < Freeze 3）。
 fn rank(level: Level) -> u8 {
@@ -281,6 +373,11 @@ struct Machine {
     freeze_since_ms: Option<u64>,
     /// 进入 Turbo 的时刻（单调毫秒）；不在 Turbo 时为 None（用于最短驻留）
     turbo_since_ms: Option<u64>,
+    /// 本时刻之前禁止「因 CPU 变闲」重新晋升 Turbo（离开 Turbo 后的冷却终点）
+    turbo_exit_cooldown_until_ms: u64,
+    /// 测试/排障：覆盖 `RUST_SEEK_QOS_TURBO_EXIT_COOLDOWN_SECS`（None = 用 env/默认值）。
+    /// 生产路径恒为 None；单测靠它把「修复前 / 修复后」两套参数喂给同一个时间线。
+    turbo_exit_cooldown_override_ms: Option<u64>,
     /// 本时刻之前禁止进入 Freeze（30 分钟护栏 Escape 后的冷却）
     freeze_holdoff_until_ms: u64,
     /// 本轮「自身写 I/O 过载」判定（tick() 每轮写入；单测可直接注入，默认 false）。
@@ -303,6 +400,8 @@ impl Machine {
             candidate_since_ms: 0,
             freeze_since_ms: None,
             turbo_since_ms: None,
+            turbo_exit_cooldown_until_ms: 0,
+            turbo_exit_cooldown_override_ms: None,
             freeze_holdoff_until_ms: 0,
             self_io_overload: false,
             valve_freeze_since_ms: None,
@@ -337,6 +436,13 @@ impl Machine {
         } else {
             None
         };
+        // 离开 Turbo 的冷却起点：驻留管「进 → 出」，冷却管「出 → 回」（双边迟滞）。
+        // 进 Turbo 不清冷却——冷却期内能进 Turbo 说明是别的原因（安全让路），
+        // 那就已经不算「因 CPU 变闲」了，清不清都一样。
+        if from == Level::Turbo && to != Level::Turbo {
+            let cooldown_ms = self.turbo_exit_cooldown_ms();
+            self.turbo_exit_cooldown_until_ms = now_ms.saturating_add(cooldown_ms);
+        }
         if self.switches.len() >= SWITCH_RING {
             self.switches.pop_front();
         }
@@ -458,6 +564,13 @@ impl Machine {
         }
 
         // 4) 往恢复激进切：需连续满足 HYSTERESIS_MS；退出 Freeze 还要满足最低驻留。
+        // 4.1) Turbo 退出冷却：离开 Turbo 后的冷却期内，不得因 CPU 变闲重新晋升。
+        //      候选计时直接清零——冷却结束**不**强制晋升，只是重新允许（下一个采样
+        //      点开始重新凑满 5 s 滞回），否则冷却一到期就会立刻跳回去。
+        if target == Level::Turbo && self.turbo_cooldown_blocks(sample, now_ms) {
+            self.candidate = None;
+            return false;
+        }
         match self.candidate {
             Some(c) if c == target => {
                 let sustained = now_ms.saturating_sub(self.candidate_since_ms) >= HYSTERESIS_MS;
@@ -477,6 +590,26 @@ impl Machine {
             }
         }
         false
+    }
+
+    /// 生效的 Turbo 退出冷却（毫秒）：单测可覆盖，生产读 env（默认 60 s）。
+    fn turbo_exit_cooldown_ms(&self) -> u64 {
+        self.turbo_exit_cooldown_override_ms
+            .unwrap_or_else(turbo_exit_cooldown_ms)
+    }
+
+    /// 冷却是否**拦住**这次 Turbo 晋升。
+    ///
+    /// 只有「冷却期内 + 因 CPU 变闲」同时成立才拦：真全屏 / CPU≥90 的 Freeze 是
+    /// 降档方向，根本不走这里；其它晋升来源（若将来出现）由
+    /// [`is_cpu_idle_promotion`] 放行。
+    fn turbo_cooldown_blocks(&self, sample: &SystemSample, now_ms: u64) -> bool {
+        let until = self.turbo_exit_cooldown_until_ms;
+        if until == 0 || now_ms >= until {
+            return false;
+        }
+        let (enter_pct, _) = telemetry::turbo_thresholds();
+        is_cpu_idle_promotion(sample, enter_pct)
     }
 
     /// 退出 Freeze 的最低驻留检查（其它档位恒 true，不增加任何延迟）。
@@ -540,7 +673,12 @@ pub struct SelfIoMeter {
     ewma_bps: f64,
     /// EWMA 首次超过阈值的时刻（未超标为 None）
     over_since_ms: Option<u64>,
-    /// 是否已判定过载（连续超标 ≥ SELF_IO_SUSTAIN_MS）
+    /// **原始**写速率连续超阈值的采样点数（加确认用；EWMA 衰减不算）
+    over_streak: u32,
+    /// 测试/排障：覆盖 `RUST_SEEK_QOS_SELF_IO_CONFIRM`（None = 用 env/默认值）。
+    /// 生产路径恒为 None；`Some(1)` 即「关掉加确认」，回到 v6.2.3 的纯时间判定。
+    confirm_override: Option<u32>,
+    /// 是否已判定过载（EWMA 持续超标 ≥ SELF_IO_SUSTAIN_MS 且连续采样数达标）
     overloaded: bool,
 }
 
@@ -551,13 +689,38 @@ impl SelfIoMeter {
             last_ms: None,
             ewma_bps: 0.0,
             over_since_ms: None,
+            over_streak: 0,
+            confirm_override: None,
             overloaded: false,
         }
+    }
+
+    /// 生效的过载确认采样数（单测可覆盖，生产读 env，默认 3）。
+    fn confirm_samples(&self) -> u32 {
+        self.confirm_override
+            .unwrap_or_else(self_io_confirm_samples)
+    }
+
+    /// 加确认：**连续 N 个采样点 EWMA 超阈值** 且 **当前采样点的原始速率也超阈值**。
+    ///
+    /// 后半句是关键：`SELF_IO_EWMA_ALPHA=0.3` 让单次尖峰在 EWMA 上要拖十几个采样点
+    /// 才落回阈值以下，只按 EWMA 判就分不清「真的还在写」和「尖峰的尾巴」；要求当前
+    /// 原始速率仍在阈值之上，单点尖峰才真的不会被判过载。
+    ///
+    /// `confirm_samples() <= 1` ⇒ 关掉加确认（回到 v6.2.3 的纯 EWMA 判定）。
+    fn confirm_ok(&self, instant_bps: Option<f64>) -> bool {
+        let need = self.confirm_samples();
+        if need <= 1 {
+            return true;
+        }
+        let writing_now = instant_bps.is_some_and(|r| r > SELF_IO_OVERLOAD_BPS);
+        writing_now && self.over_streak >= need
     }
 
     /// 喂一次累计写字节数 + 单调毫秒，返回此刻是否判过载。
     /// 第一次调用只建基准（无速率可算）返回 false；dt=0 不更新速率。
     pub fn observe(&mut self, write_bytes_total: u64, now_ms: u64) -> bool {
+        let mut instant_bps = None;
         if let (Some(prev_bytes), Some(prev_ms)) = (self.last_bytes, self.last_ms) {
             let dt_ms = now_ms.saturating_sub(prev_ms);
             if dt_ms > 0 {
@@ -569,14 +732,17 @@ impl SelfIoMeter {
                 } else {
                     SELF_IO_EWMA_ALPHA * rate + (1.0 - SELF_IO_EWMA_ALPHA) * self.ewma_bps
                 };
+                instant_bps = Some(rate);
             }
         }
         self.last_bytes = Some(write_bytes_total);
         self.last_ms = Some(now_ms);
         if self.ewma_bps > SELF_IO_OVERLOAD_BPS {
+            self.over_streak = self.over_streak.saturating_add(1);
             match self.over_since_ms {
                 Some(since) => {
-                    self.overloaded = now_ms.saturating_sub(since) >= SELF_IO_SUSTAIN_MS
+                    let sustained = now_ms.saturating_sub(since) >= SELF_IO_SUSTAIN_MS;
+                    self.overloaded = sustained && self.confirm_ok(instant_bps);
                 }
                 None => {
                     self.over_since_ms = Some(now_ms);
@@ -586,6 +752,7 @@ impl SelfIoMeter {
         } else {
             // 回落到阈值以下立即解除，不残留「曾经超标」
             self.over_since_ms = None;
+            self.over_streak = 0;
             self.overloaded = false;
         }
         self.overloaded
@@ -604,6 +771,7 @@ impl SelfIoMeter {
     /// 丢掉持续计时（采样源不可用时：无新证据就不保持降档）。
     pub fn clear_overload(&mut self) {
         self.over_since_ms = None;
+        self.over_streak = 0;
         self.overloaded = false;
     }
 }
@@ -1492,6 +1660,275 @@ mod tests {
         assert_eq!(m.level, Level::Eco);
     }
 
+    // --- Turbo 退出冷却（抖动 1：冷却只拦「因 CPU 变闲而晋升」） ---
+
+    /// 走一遍「进 Turbo → 满驻留 → CPU 19% 退出」，返回**离开 Turbo**的时刻。
+    fn cooldown_start(m: &mut Machine) -> u64 {
+        let since = enter_turbo(m);
+        let mut busy = turbo_sample();
+        busy.cpu_pct = 19.0; // >= 退出阈值 18
+        let exit_ms = since + TURBO_MIN_DWELL_MS;
+        assert!(m.step(&busy, None, exit_ms, 0), "满驻留后 CPU 19% 必须退出 Turbo");
+        assert_eq!(m.level, Level::Balanced);
+        exit_ms
+    }
+
+    /// 现场 `#3`→`#4`：退出 Turbo 6 s 后 CPU 掉到 5.7% 就又升回去。
+    /// 冷却期内必须挡住；冷却到期也只是「允许」，仍要走满 5 s 滞回。
+    #[test]
+    fn turbo_exit_cooldown_blocks_cpu_idle_promotion() {
+        let mut m = Machine::new();
+        let exit_ms = cooldown_start(&mut m);
+        let idle = turbo_sample(); // 接电 + 空闲 120 s + CPU 5%
+        // 6 s 后真的变闲了：仍不许回到 Turbo（这就是那次抖动）
+        assert!(!m.step(&idle, None, exit_ms + 6_000, 0));
+        assert_eq!(m.level, Level::Balanced, "冷却期内不得因 CPU 变闲重回 Turbo");
+        assert_eq!(m.candidate, None, "被冷却拦下的晋升不该留下候选计时");
+        // 差 1 ms 满冷却：仍不许
+        assert!(!m.step(&idle, None, exit_ms + TURBO_EXIT_COOLDOWN_SECS * 1_000 - 1, 0));
+        assert_eq!(m.level, Level::Balanced, "冷却没满不许晋升");
+        // 冷却结束：只是允许，不强制——第一个采样点只记候选
+        let expired = exit_ms + TURBO_EXIT_COOLDOWN_SECS * 1_000;
+        assert!(!m.step(&idle, None, expired, 0), "冷却到期也仍要凑满 5 s 滞回");
+        assert_eq!(m.candidate, Some(Level::Turbo));
+        assert!(m.step(&idle, None, expired + HYSTERESIS_MS, 0));
+        assert_eq!(m.level, Level::Turbo, "冷却结束后正常的晋升必须还能发生");
+    }
+
+    /// 冷却只拦「晋升」，绝不拦「更省资源」的降档：真全屏 / CPU≥70 必须立即让路。
+    #[test]
+    fn turbo_exit_cooldown_does_not_block_downgrades() {
+        // 真全屏（QUNS 3）：冷却期内也必须首轮立即 Freeze
+        let mut m = Machine::new();
+        let exit_ms = cooldown_start(&mut m);
+        let (full, quns) = fullscreen_sample(3);
+        assert!(m.step(&full, quns, exit_ms + 1_000, 0));
+        assert_eq!(m.level, Level::Freeze, "真全屏不受冷却影响（安全让路优先）");
+        assert_eq!(m.switches.back().unwrap().reason, "freeze_enter");
+        // CPU 持续 ≥70%：冷却期内也必须立即进 Eco
+        let mut m = Machine::new();
+        let exit_ms = cooldown_start(&mut m);
+        let mut hot = turbo_sample();
+        hot.cpu_pct = 72.0;
+        assert!(m.step(&hot, None, exit_ms + 1_000, 0));
+        assert_eq!(m.level, Level::Eco, "冷却只拦晋升，不许拦降档");
+        assert_eq!(m.switches.back().unwrap().reason, "conservative_immediate");
+    }
+
+    /// 冷却的判据是「因 CPU 变闲而晋升」，不是「target 恰好是 Turbo」：
+    /// 其它来源（用户回来、CPU 不够闲、电池、全屏）即使落在冷却期内也不该被拦。
+    #[test]
+    fn turbo_cooldown_only_blocks_cpu_idle_source() {
+        let enter = telemetry::CPU_TURBO_ENTER_BELOW_PCT;
+        let idle = turbo_sample(); // 接电 + 空闲 120 s + CPU 5%
+        assert!(is_cpu_idle_promotion(&idle, enter), "满足进入条件就是 CPU 变闲");
+        // 用户回来了（idle < 60）
+        let mut active = idle;
+        active.idle_secs = 0;
+        assert!(!is_cpu_idle_promotion(&active, enter));
+        // CPU 恰好等于进入阈值：level_for 要求严格小于
+        let mut borderline = idle;
+        borderline.cpu_pct = enter;
+        assert!(!is_cpu_idle_promotion(&borderline, enter));
+        // 电池供电 / 全屏：都不是「因 CPU 变闲」
+        let mut battery = idle;
+        battery.on_ac_power = false;
+        assert!(!is_cpu_idle_promotion(&battery, enter));
+        let mut full = idle;
+        full.fullscreen = true;
+        assert!(!is_cpu_idle_promotion(&full, enter));
+
+        // 状态机侧：冷却期内只有「CPU 变闲」被拦，其它样本放行
+        let mut m = Machine::new();
+        let exit_ms = cooldown_start(&mut m);
+        assert!(m.turbo_cooldown_blocks(&idle, exit_ms + 1), "CPU 变闲必须被拦");
+        assert!(!m.turbo_cooldown_blocks(&active, exit_ms + 1), "用户回来不该被拦");
+        assert!(!m.turbo_cooldown_blocks(&idle, exit_ms + 60_000), "冷却外不拦");
+        // 逃生口关掉冷却（RUST_SEEK_QOS_TURBO_EXIT_COOLDOWN_SECS=0）：立刻放行
+        let mut off = Machine::new();
+        off.turbo_exit_cooldown_override_ms = Some(0);
+        let exit_ms = cooldown_start(&mut off);
+        assert!(!off.turbo_cooldown_blocks(&idle, exit_ms + 1), "冷却=0 必须回到旧行为");
+    }
+
+    /// 冷却秒数的解析：默认 60，`0` = 关掉，越界/非数字回退默认（不 panic）。
+    #[test]
+    fn turbo_exit_cooldown_parsing() {
+        assert_eq!(TURBO_EXIT_COOLDOWN_SECS, 60, "默认冷却必须是 60 s");
+        assert_eq!(parse_turbo_exit_cooldown_secs(None), 60, "未设置 = 默认");
+        assert_eq!(parse_turbo_exit_cooldown_secs(Some(" 0 ")), 0, "0 = 关掉冷却");
+        assert_eq!(parse_turbo_exit_cooldown_secs(Some("15")), 15);
+        assert_eq!(parse_turbo_exit_cooldown_secs(Some("3600")), 3600);
+        for bad in ["3601", "99999", "-1", "abc", "", "1.5"] {
+            assert_eq!(
+                parse_turbo_exit_cooldown_secs(Some(bad)),
+                60,
+                "非法值必须回退默认: {bad}"
+            );
+        }
+        // 真实 env 读取路径：只验证「不 panic 且落在合法区间」，不动 env（并行会污染）
+        assert!(turbo_exit_cooldown_secs() <= TURBO_EXIT_COOLDOWN_SECS_MAX);
+    }
+
+    // --- 真实时间线重放（2026-12-15 生产 qos.json，32 分钟 8 次切换） ---
+
+    /// 生产实测的切换时间线：`(相对时刻 ms, cpu_pct, idle_secs)`。
+    ///
+    /// 原样抄录自 `%LOCALAPPDATA%\rust-seek\qos.json` 的 `switches`（相邻两次的
+    /// `gap` 秒数换算成相对时刻）。1 Hz 重放：每段内 CPU/空闲保持该段起点的读数。
+    const PROD_TIMELINE: [(u64, f32, u64); 8] = [
+        (0, 4.1, 55_922),      // #0 balanced → turbo   eager_upgrade_5s
+        (210_000, 9.2, 0),     // #1 turbo → balanced  conservative_immediate
+        (315_000, 5.0, 65),    // #2 balanced → turbo   eager_upgrade_5s
+        (545_000, 19.6, 294),  // #3 turbo → balanced  conservative_immediate
+        (551_000, 5.7, 300),   // #4 balanced → turbo   ← 抖动（距 #3 只有 6 s）
+        (1_718_000, 6.0, 0),   // #5 turbo → balanced  conservative_immediate
+        (1_897_000, 15.8, 50), // #6 balanced → eco     self_io_overload
+        (1_917_000, 27.9, 5),  // #7 eco → balanced     ← 抖动（距 #6 只有 20 s）
+    ];
+
+    /// 一次发布的写放大：`t = 1895 s` 起**单次** 512 MB 突发（只占一个 EWMA 采样点）。
+    const PUBLISH_BURST_AT_MS: u64 = 1_895_000;
+    const PUBLISH_BURST_BYTES: u64 = 512 * 1024 * 1024;
+
+    /// 按生产时间线 1 Hz 重放，返回推进完的状态机。
+    ///
+    /// 两个参数就是两个逃生口：`cooldown_ms = 0` + `confirm_samples = 1` 复现
+    /// v6.2.3 行为；默认值（60 s / 3）是修复后。
+    fn replay_production_timeline(cooldown_ms: u64, confirm_samples: u32) -> Machine {
+        let mut m = Machine::new();
+        m.turbo_exit_cooldown_override_ms = Some(cooldown_ms);
+        let mut meter = SelfIoMeter::new();
+        meter.confirm_override = Some(confirm_samples);
+        let end = PROD_TIMELINE[PROD_TIMELINE.len() - 1].0 + 120_000;
+        let mut t = 0u64;
+        while t <= end {
+            let idx = PROD_TIMELINE.iter().rposition(|r| r.0 <= t).unwrap_or(0);
+            let mut s = neutral();
+            s.cpu_pct = PROD_TIMELINE[idx].1;
+            s.idle_secs = PROD_TIMELINE[idx].2;
+            s.sampled_mono_ms = t;
+            let bytes = if t >= PUBLISH_BURST_AT_MS {
+                PUBLISH_BURST_BYTES
+            } else {
+                0
+            };
+            m.self_io_overload = meter.observe(bytes, t);
+            m.step(&s, None, t, t / 1_000);
+            t += 1_000;
+        }
+        m
+    }
+
+    /// 抖动判据：≤60 s 内「同一对档位来回」（A→B 之后又 B→A）。
+    fn short_round_trips(m: &Machine) -> Vec<String> {
+        let sw = m.recent(SWITCH_RING);
+        sw.windows(2)
+            .filter(|w| {
+                w[0].to == w[1].from
+                    && w[1].to == w[0].from
+                    && w[1].mono_ms.saturating_sub(w[0].mono_ms) <= 60_000
+            })
+            .map(|w| {
+                format!(
+                    "{}→{}→{}（间隔 {} ms）",
+                    w[0].from,
+                    w[0].to,
+                    w[1].to,
+                    w[1].mono_ms - w[0].mono_ms
+                )
+            })
+            .collect()
+    }
+
+    fn switch_trace(m: &Machine) -> Vec<String> {
+        m.recent(SWITCH_RING)
+            .iter()
+            .map(|r| format!("{}ms {}→{} {}", r.mono_ms, r.from, r.to, r.reason))
+            .collect()
+    }
+
+    /// **最有说服力的那条**：把生产 32 分钟的 CPU/空闲时间线原样重放。
+    ///
+    /// - 修复前（冷却 0 / 确认 1 = v6.2.3）必须复现 `#3→#4` 与 `#6→#7` 两处抖动；
+    /// - 修复后同一时间线**一次 ≤60 s 的档位往返都不许有**；
+    /// - 同时证明不过度保守：`#0→#1`（idle=0 用户回来了）仍然当轮立即退出 Turbo。
+    #[test]
+    fn real_timeline_replay_removes_both_jitter_patterns() {
+        // ---- 修复前 = v6.2.3（两个逃生口都关掉） ----
+        let legacy = replay_production_timeline(0, 1);
+        let legacy_trips = short_round_trips(&legacy);
+        println!(
+            "[修复前] 切换 {} 次:\n{:#?}",
+            legacy.switches.len(),
+            switch_trace(&legacy)
+        );
+        println!(
+            "[修复前] ≤60 s 往返 {} 处: {:#?}",
+            legacy_trips.len(),
+            legacy_trips
+        );
+        assert_eq!(
+            legacy.switches.len(),
+            8,
+            "重放必须复现生产时间线的 8 次切换: {:?}",
+            switch_trace(&legacy)
+        );
+        assert!(
+            legacy_trips.len() >= 2,
+            "修复前必须复现 #3→#4 与 #6→#7 两处抖动: {legacy_trips:?}"
+        );
+        assert!(
+            legacy_trips
+                .iter()
+                .any(|p| p.contains("turbo→balanced→turbo")),
+            "缺 #3→#4（turbo 6 s 往返）: {legacy_trips:?}"
+        );
+        assert!(
+            legacy_trips
+                .iter()
+                .any(|p| p.contains("balanced→eco→balanced")),
+            "缺 #6→#7（eco 20 s 往返）: {legacy_trips:?}"
+        );
+
+        // ---- 修复后 = 默认值（冷却 60 s + 确认 3 个采样点） ----
+        let fixed = replay_production_timeline(
+            TURBO_EXIT_COOLDOWN_SECS * 1_000,
+            SELF_IO_OVERLOAD_CONFIRM_SAMPLES,
+        );
+        let fixed_trips = short_round_trips(&fixed);
+        println!(
+            "[修复后] 切换 {} 次:\n{:#?}",
+            fixed.switches.len(),
+            switch_trace(&fixed)
+        );
+        println!("[修复后] ≤60 s 往返 {} 处", fixed_trips.len());
+        assert!(
+            fixed_trips.is_empty(),
+            "修复后不许再有 ≤60 s 的档位往返: {fixed_trips:?}\n{:?}",
+            switch_trace(&fixed)
+        );
+        // 真实切换次数下降（8 → 6）：两处抖动被合并掉，其它切换全部保留
+        assert_eq!(
+            fixed.switches.len() + 2,
+            legacy.switches.len(),
+            "修复后应只少掉那两次抖动: {:?}",
+            switch_trace(&fixed)
+        );
+
+        // ---- 不过度保守：用户回来（idle=0）必须当轮立即退出 Turbo ----
+        let back = fixed
+            .switches
+            .iter()
+            .find(|r| r.mono_ms == 210_000)
+            .unwrap_or_else(|| panic!("idle=0 那轮必须切档: {:?}", switch_trace(&fixed)));
+        assert_eq!((back.from, back.to), (Level::Turbo, Level::Balanced));
+        assert_eq!(
+            back.reason, "conservative_immediate",
+            "用户回来必须立即让路，不能被冷却/滞回拖住"
+        );
+    }
+
     // --- QUNS_BUSY 逃生阀 ---
 
     #[test]
@@ -1699,6 +2136,103 @@ mod tests {
         assert!(m.step(&s, None, 5_000, 0));
         assert_eq!(m.level, Level::Balanced);
         assert_eq!(m.switches.back().unwrap().reason, "eager_upgrade_5s");
+    }
+
+    /// 抖动 2（现场 `#6`→`#7`）：**单次**大突发（512 MB 占一个采样点）不再降档。
+    ///
+    /// 旧行为（`RUST_SEEK_QOS_SELF_IO_CONFIRM=1`）在同一份数据上 3 s 持续一到就判
+    /// 过载 —— 那正是「一次发布 ⇒ 进 Eco 20 秒后自己再出来」的来源。
+    #[test]
+    fn self_io_single_burst_no_longer_overloads() {
+        const MB: u64 = 1024 * 1024;
+        // 1 s 一个采样点：t=0 静默，t=1000 突发 512 MB（= 512 MB/s），之后停写。
+        // 停写后 EWMA 要 ~15 个采样点才衰减回阈值以下，正是它把旧判据撑住的。
+        //
+        // 修复后（默认 3 个采样点确认）：单点尖峰永远凑不满 → 不降档
+        let mut fixed = SelfIoMeter::new();
+        assert!(!fixed.observe(0, 0), "首次采样只建基准");
+        assert!(
+            !fixed.observe(512 * MB, 1_000),
+            "单个采样点不算过载（3 s 持续还没到）"
+        );
+        assert!(
+            fixed.ewma_bps() > SELF_IO_OVERLOAD_BPS,
+            "尖峰确实把 EWMA 顶过阈值（旧判据挡不住的就是这里）"
+        );
+        // 停写后 EWMA 仍在阈值之上挂很久，但原始速率已经回到 0 → 确认永远凑不满
+        for i in 2..25u64 {
+            assert!(
+                !fixed.observe(512 * MB, i * 1_000),
+                "停写后的衰减尾巴不得判过载: i={i} ewma={}",
+                fixed.ewma_bps()
+            );
+        }
+
+        // 逃生口 RUST_SEEK_QOS_SELF_IO_CONFIRM=1 = 旧行为：3 s 持续一到就降档
+        let mut legacy = SelfIoMeter::new();
+        legacy.confirm_override = Some(1);
+        let mut legacy_at = None;
+        for i in 0..25u64 {
+            let bytes = if i >= 1 { 512 * MB } else { 0 };
+            if legacy.observe(bytes, i * 1_000) {
+                legacy_at.get_or_insert(i * 1_000);
+            }
+        }
+        assert_eq!(
+            legacy_at,
+            Some(4_000),
+            "旧行为下 3 s 持续一到就判过载（这是要修的抖动）"
+        );
+    }
+
+    /// 加确认 ≠ 「永不降档」：**持续**写放大（每秒 8 MB）必须仍然进 Eco。
+    #[test]
+    fn self_io_sustained_write_still_overloads() {
+        const MB: u64 = 1024 * 1024;
+        let mut meter = SelfIoMeter::new();
+        let mut overloaded_at = None;
+        for i in 0..10u64 {
+            if meter.observe(i * 8 * MB, i * 1_000) {
+                overloaded_at.get_or_insert(i * 1_000);
+            }
+        }
+        let at = overloaded_at.expect("持续写放大必须判过载（否则真过载时永远进不了 Eco）");
+        assert!(at <= 4_000, "确认窗口不该超过 ~3 个采样点，实测 {at} ms");
+        // 接到状态机上：Balanced → Eco，reason 仍是 self_io_overload
+        let mut m = Machine::new();
+        m.self_io_overload = true;
+        assert!(m.step(&neutral(), None, at, 0));
+        assert_eq!(m.level, Level::Eco, "持续超载必须仍能进 Eco");
+        assert_eq!(m.switches.back().unwrap().reason, "self_io_overload");
+    }
+
+    /// 确认采样数的解析：默认 3，`1` = 关掉，越界/非数字回退默认（不 panic）。
+    #[test]
+    fn self_io_confirm_samples_parsing() {
+        assert_eq!(
+            SELF_IO_OVERLOAD_CONFIRM_SAMPLES, 3,
+            "默认确认必须是 3 个采样点"
+        );
+        assert_eq!(parse_self_io_confirm_samples(None), 3, "未设置 = 默认");
+        assert_eq!(
+            parse_self_io_confirm_samples(Some("1")),
+            1,
+            "1 = 关掉加确认（旧行为）"
+        );
+        assert_eq!(parse_self_io_confirm_samples(Some(" 5 ")), 5);
+        assert_eq!(
+            parse_self_io_confirm_samples(Some("100")),
+            SELF_IO_CONFIRM_SAMPLES_MAX
+        );
+        for bad in ["0", "101", "-3", "abc", ""] {
+            assert_eq!(
+                parse_self_io_confirm_samples(Some(bad)),
+                3,
+                "非法值必须回退默认: {bad}"
+            );
+        }
+        // 真实 env 读取路径：只验证「不 panic 且落在合法区间」，不动 env（并行会污染）
+        assert!((1..=SELF_IO_CONFIRM_SAMPLES_MAX).contains(&self_io_confirm_samples()));
     }
 
     // --- qos.json 契约 ---
