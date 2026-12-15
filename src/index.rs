@@ -19,7 +19,7 @@ use crate::integration;
 use crate::searcher::{path_in_noise_dir, path_is_system_root};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -2680,12 +2680,61 @@ pub struct IndexStats {
     /// 注意这是**进程内**计数器（不是 stats.json 的持久值）：读者进程不做刷新，
     /// 所以 `--stats` 里读到的永远是 0。
     pub refresh_external_cpu_us: u64,
+
+    // ---------- R3：USN 水位自诊断（2026-12-15） ----------
+    //
+    // 为什么要有这一组：回答「USN 增量到底还能不能用」原先要手工做三件事——
+    // ① PowerShell 打开 `index-v1.bin` 读偏移 56 的 `usn_count`、再从文件尾倒推读每项
+    // 24 B（`u8 盘符 + 7B pad + u64 journal_id + i64 next_usn`）拿**持久化**水位；
+    // ② `fsutil usn queryjournal C:` 拿 `FirstUsn` / `NextUsn` / `Usn Journal ID`；
+    // ③ 手工比较 `journal_id` 是否一致、`start >= first_usn`、`start <= next_usn`。
+    // 下面这些字段就是那三步的机器版，一条 `--stats --json` 全给。
+    //
+    // 三组数的读法（**这是本组字段存在的全部理由**）：
+    // - `usn_saved_*`：**落盘**在 `index-v1.bin` 尾部的水位（读者进程从这里起步）；
+    // - `usn_mem_*`  ：**内存** `Index.usn` 的水位（写者刷完之后内存里有、落盘要等整份重写）；
+    // - `usn_live_*` ：当前卷日志的实时状态（诊断用，走 45 s TTL 缓存）。
+    // `saved ≠ mem` 就是「内存修好了但没落盘」；`saved == mem` 且 `can_resume=false`
+    // 才是「两边都没跟上」。此前只能靠推理区分这两种局面。
+    /// `usn_saved_c_journal_id`：持久化水位里 C: 的 journal_id（`"0x…"`，没有则 `"0"`）
+    pub usn_saved_c_journal_id: crate::usn::HexId,
+    /// `usn_saved_c_next_usn`：持久化水位里 C: 的 next_usn（没有则 0）
+    pub usn_saved_c_next_usn: u64,
+    /// `usn_live_c_first_usn`：当前 C: 日志的 `FirstUsn`（取不到填 0）
+    pub usn_live_c_first_usn: u64,
+    /// `usn_live_c_next_usn`：当前 C: 日志的 `NextUsn`（取不到填 0）
+    pub usn_live_c_next_usn: u64,
+    /// `usn_live_c_journal_id`：当前 C: 日志的 journal_id（`"0x…"`，取不到 `"0"`）
+    pub usn_live_c_journal_id: crate::usn::HexId,
+    /// `usn_can_resume_c`：把上面四个值喂给 [`crate::usn::can_resume`] 的结果。
+    /// **这就是「增量还能不能用」的最终答案**（`false` ⇒ 下次仍要全盘巡）。
+    pub usn_can_resume_c: bool,
+    /// `usn_saved_watermark_age_mb`：`(FirstUsn − saved_next_usn) / 1MiB` 的**带符号**整数。
+    /// \> 0 = 持久化水位落后日志起点多少 MB（这数就是「要补多少」，也必然 `can_resume=false`）；
+    /// < 0 = saved 比 `FirstUsn` 新，即水位已经落在日志窗口内（**这是健康态**，实测 D: = −157）；
+    /// 任一侧读不到时 0（不可比，不是「刚好追上」）。
+    /// 真正「跑到未来」的异常（saved > NextUsn）同样算负，但会被 `can_resume=false` 抓住。
+    pub usn_saved_watermark_age_mb: i64,
+    /// `usn_mem_next_usn_c`：**内存** `Index.usn` 里 C: 的 next_usn（无索引/无水位填 0）。
+    /// 与 `usn_saved_c_next_usn` 配对：不等 ⇒ 内存已推进但还没落盘。
+    pub usn_mem_next_usn_c: u64,
+    /// 同上一套，给 D:（日志 id / 起点 / 终点 / 判定 / 落差都加 `_d` 后缀）
+    pub usn_saved_d_journal_id: crate::usn::HexId,
+    pub usn_saved_d_next_usn: u64,
+    pub usn_live_d_first_usn: u64,
+    pub usn_live_d_next_usn: u64,
+    pub usn_live_d_journal_id: crate::usn::HexId,
+    pub usn_can_resume_d: bool,
+    /// D: 的落差（字段名带 `_d` 后缀，理由同上：`usn_saved_watermark_age_mb` 本身没有盘符）
+    pub usn_saved_watermark_age_mb_d: i64,
+    /// `usn_mem_next_usn_d`：内存水位里 D: 的 next_usn
+    pub usn_mem_next_usn_d: u64,
 }
 
 impl IndexStats {
     /// 单行 JSON（字段名与结构体同名）。全部是数字或固定短串，不需要转义。
     pub fn to_json(&self) -> String {
-        format!(
+        let mut out = format!(
             concat!(
                 "{{\"entries\":{},\"dirs\":{},\"cache_bytes\":{},\"built_unix\":{},",
                 "\"mode\":\"{}\",\"delta_len\":{},\"tombstone_len\":{},",
@@ -2840,12 +2889,83 @@ impl IndexStats {
             self.refresh_inplace_calls,
             // R2d：轮外 inplace CPU（末尾追加，不改既有字段顺序）。
             self.refresh_external_cpu_us,
+        );
+        // R3：USN 水位自诊断。**只在末尾追加**——上面那条 `format!` 的参数是按位置对应的，
+        // 往里插一个就整段错位（历史上正是这么坏过），所以新字段走独立的一段，
+        // 用命名访问，再加字段也不必动既有参数的位置。
+        out.pop(); // 去掉收尾的 '}'
+        out.push_str(&self.usn_watermark_json());
+        out.push('}');
+        out
+    }
+
+    /// R3：USN 水位自诊断字段的 JSON 尾巴（以 `,` 开头，不含收尾 `}`）。
+    fn usn_watermark_json(&self) -> String {
+        format!(
+            concat!(
+                ",\"usn_saved_c_journal_id\":\"{}\",\"usn_saved_c_next_usn\":{},",
+                "\"usn_live_c_first_usn\":{},\"usn_live_c_next_usn\":{},",
+                "\"usn_live_c_journal_id\":\"{}\",\"usn_can_resume_c\":{},",
+                "\"usn_saved_watermark_age_mb\":{},\"usn_mem_next_usn_c\":{},",
+                "\"usn_saved_d_journal_id\":\"{}\",\"usn_saved_d_next_usn\":{},",
+                "\"usn_live_d_first_usn\":{},\"usn_live_d_next_usn\":{},",
+                "\"usn_live_d_journal_id\":\"{}\",\"usn_can_resume_d\":{},",
+                "\"usn_saved_watermark_age_mb_d\":{},\"usn_mem_next_usn_d\":{}"
+            ),
+            self.usn_saved_c_journal_id,
+            self.usn_saved_c_next_usn,
+            self.usn_live_c_first_usn,
+            self.usn_live_c_next_usn,
+            self.usn_live_c_journal_id,
+            self.usn_can_resume_c,
+            self.usn_saved_watermark_age_mb,
+            self.usn_mem_next_usn_c,
+            self.usn_saved_d_journal_id,
+            self.usn_saved_d_next_usn,
+            self.usn_live_d_first_usn,
+            self.usn_live_d_next_usn,
+            self.usn_live_d_journal_id,
+            self.usn_can_resume_d,
+            self.usn_saved_watermark_age_mb_d,
+            self.usn_mem_next_usn_d,
+        )
+    }
+
+    /// R3：`to_lines()` 的 USN 水位尾巴（以换行开头，键名与 JSON 完全一致）。
+    fn usn_watermark_lines(&self) -> String {
+        format!(
+            concat!(
+                "\nusn_saved_c_journal_id: {}\nusn_saved_c_next_usn: {}",
+                "\nusn_live_c_first_usn: {}\nusn_live_c_next_usn: {}",
+                "\nusn_live_c_journal_id: {}\nusn_can_resume_c: {}",
+                "\nusn_saved_watermark_age_mb: {}\nusn_mem_next_usn_c: {}",
+                "\nusn_saved_d_journal_id: {}\nusn_saved_d_next_usn: {}",
+                "\nusn_live_d_first_usn: {}\nusn_live_d_next_usn: {}",
+                "\nusn_live_d_journal_id: {}\nusn_can_resume_d: {}",
+                "\nusn_saved_watermark_age_mb_d: {}\nusn_mem_next_usn_d: {}"
+            ),
+            self.usn_saved_c_journal_id,
+            self.usn_saved_c_next_usn,
+            self.usn_live_c_first_usn,
+            self.usn_live_c_next_usn,
+            self.usn_live_c_journal_id,
+            self.usn_can_resume_c,
+            self.usn_saved_watermark_age_mb,
+            self.usn_mem_next_usn_c,
+            self.usn_saved_d_journal_id,
+            self.usn_saved_d_next_usn,
+            self.usn_live_d_first_usn,
+            self.usn_live_d_next_usn,
+            self.usn_live_d_journal_id,
+            self.usn_can_resume_d,
+            self.usn_saved_watermark_age_mb_d,
+            self.usn_mem_next_usn_d,
         )
     }
 
     /// `key: value` 逐行（CLI 不带 `--json` 时的输出）。
     pub fn to_lines(&self) -> String {
-        format!(
+        let mut out = format!(
             "entries: {}\ndirs: {}\ncache_bytes: {}\nbuilt_unix: {}\nmode: {}\ndelta_len: {}\ntombstone_len: {}\nlast_refresh_us: {}\nlast_query_us: {}\nlast_scanned: {}\nfull_scans: {}\npublish_count: {}\npublish_bytes: {}\npublish_deferred: {}\npublish_deferred_bounded: {}\npublish_paused_ms: {}\nload_ms: {}\ndelta_segments: {}\ndelta_bytes: {}\ndelta_degraded: {}\ncompactions: {}\ndelta_compactions: {}\noverlay_entries: {}\nlast_repack_ms: {}\nlast_compact_ms: {}\nlast_sweep_ms: {}\npending_dirty: {}\nrefresh_rounds: {}\ndrain_rounds: {}\nlast_window_ms: {}\nkeeper_wakes: {}\nslot_busy: {}\nrefresh_skipped: {}\nrate_limited: {}\nchurn_cooling: {}\nsweeps_deferred: {}\nquery_lock_us: {}\nquery_lock_max_us: {}\next_index: {}\next_index_ms: {}\next_index_postings: {}\nexcluded_rules: {}\nutf8_verify: {}\ncache_corrupt: {}\njournal_bytes: {}\njournal_cap: {}\njournal_base: {}\nneed_full_scan: {}\ndirty_dropped_total: {}\ndirty_overflowed_total: {}\nusn_poll_wakes: {}\nusn_backoff_ms: {}\nbuild_paced: {}\nbuild_threads: {}\nbuild_pace_factor: {}\nusn_poll_outcome: {}\nuntrusted_recover_tries: {}\nuntrusted_recover_throttled: {}\nwatch_overflow_total: {}\nwatch_fail_total: {}\nwatch_zero_total: {}\nneed_full_scan_set_total: {}\nneed_full_scan_cleared_total: {}\nneed_full_scan_set_watch_overflow: {}\nneed_full_scan_set_watch_fail: {}\nneed_full_scan_set_watch_start_fail: {}\nneed_full_scan_set_watch_zero: {}\nneed_full_scan_set_usn_stale: {}\nneed_full_scan_set_other: {}\nwatch_buffer_kb: {}\ndirs_enumerated_total: {}\nentries_enumerated_total: {}\nrefresh_cpu_us: {}\ndelta_need_compaction_reason: {}\ndk_reason_segments: {}\ndk_reason_bytes: {}\ndk_reason_identity: {}\ndk_reason_corrupt: {}\ndk_reason_iofail: {}\ndk_reason_nobase: {}\nuntrusted_sweep_total: {}\ncompact_entries_total: {}\ndk_reason_qos_retry: {}\ndk_reason_persist_fallback: {}\ndk_reason_overlay_limit: {}\ndk_reason_escalate_base: {}\ndk_reason_unattributed: {}\ndk_retry_rebuild_total: {}\ndk_retry_iofail_attempts: {}\ndk_retry_enabled: {}\nrefresh_round_cpu_us: {}\nrefresh_inplace_calls: {}\nrefresh_external_cpu_us: {}",
             self.entries,
             self.dirs,
@@ -2941,15 +3061,186 @@ impl IndexStats {
             self.refresh_inplace_calls,
             // R2d：轮外 inplace CPU（末尾追加）。
             self.refresh_external_cpu_us,
-        )
+        );
+        // R3：USN 水位自诊断（同样只在末尾追加；键名与 JSON 完全一致）。
+        out.push_str(&self.usn_watermark_lines());
+        out
     }
+}
+
+// ---------- R3：USN 水位自诊断 ----------
+
+/// 诊断固定覆盖的盘符。**不是**配置项：这两块盘的增量水位是线上问题的全部来源
+/// （C: 系统盘日志回收最快、D: 是大仓库盘），做成动态的反而会让 JSON 键名不稳定，
+/// 破坏「扁平固定字段」的既有契约。
+const USN_DIAG_DRIVES: [char; 2] = ['C', 'D'];
+
+/// 落盘水位读数的 TTL（毫秒）。与 `crate::usn::PROBE_TTL_MS` 同量级、同一理由：
+/// 落盘水位只在**整份重写**时才变（实测几小时一次），40 s 的缓存绝不会漏掉一次变化；
+/// 而 `stats()` 会被 GUI/MCP 面板高频调用，绝不能每次去 open + seek 一遍 800MB 的
+/// `index-v1.bin`。两侧都是慢变量，且都只用于诊断展示，不参与正确性判定。
+const USN_SAVED_TTL_MS: u64 = 40_000;
+
+/// 落盘水位的缓存：`(取到的进程毫秒, [C 的水位, D 的水位])`。
+/// 两个盘共用一次文件读取（头 + 尾部都在同一个文件里）。
+static USN_SAVED_CACHE: Mutex<Option<(u64, [Option<(u64, i64)>; 2])>> = Mutex::new(None);
+/// 真正读过缓存文件的次数（测试据此断言「1000 次 stats() 不会读 1000 次文件」）。
+static STATS_USN_SAVED_READS: AtomicU64 = AtomicU64::new(0);
+
+/// 内存水位：`Index.usn` 里该盘的 `next_usn`（没有索引 / 该盘没有水位 ⇒ `None`）。
+fn mem_usn_next(index: &Index, drive: char) -> Option<i64> {
+    index
+        .usn
+        .iter()
+        .find(|c| c.drive.eq_ignore_ascii_case(&drive))
+        .map(|c| c.next_usn)
+}
+
+/// 一块盘的水位诊断视图（全部是已取到的快照值，纯计算）。
+#[derive(Clone, Copy, Debug, Default)]
+struct UsnDiag {
+    saved_id: crate::usn::HexId,
+    saved_next: u64,
+    live_first: u64,
+    live_next: u64,
+    live_id: crate::usn::HexId,
+    can_resume: bool,
+    age_mb: i64,
+    mem_next: u64,
+}
+
+/// 把「落盘水位 / 实时日志 / 内存水位」拼成一组可读结论。
+///
+/// 语义（单测钉住的正是这几条）：
+/// - `can_resume` 逐字复用 [`crate::usn::can_resume`]，不另立判据——否则统计口径与
+///   实际增量路径会分叉，那正是 v6.2.3 那场「谎报可续接」的事故模式；
+/// - 任一侧缺读数 ⇒ `can_resume = false`（保守：缺证据不算「可用」）；
+/// - `age_mb = (FirstUsn − saved_next_usn) / 1MiB`，带符号；任一侧缺读数 ⇒ 0（不可比）。
+///   正 = 水位被日志回收甩在身后（要补多少 MB，必然 `can_resume=false`）；负 = 水位已在
+///   日志窗口内（**正常**，实测健康盘 D: 就是 −157）。用 `i128` 中转，避免 `u64` 相减
+///   在负方向上回绕成天文数字。
+fn usn_diag(
+    saved: Option<(u64, i64)>,
+    live: Option<crate::usn::JournalInfo>,
+    mem_next: Option<i64>,
+) -> UsnDiag {
+    const MIB: i128 = 1024 * 1024;
+    let saved_id = crate::usn::HexId::from_opt(saved.map(|(id, _)| id));
+    let saved_next = saved.map_or(0, |(_, next)| next.max(0) as u64);
+    let live_first = live.map_or(0, |i| i.first_usn.max(0) as u64);
+    let live_next = live.map_or(0, |i| i.next_usn.max(0) as u64);
+    let live_id = crate::usn::HexId::from_opt(live.map(|i| i.journal_id));
+    let can_resume = match (saved, live) {
+        (Some((id, next_usn)), Some(info)) => crate::usn::can_resume(&info, id, next_usn),
+        _ => false,
+    };
+    let age_mb = match (saved, live) {
+        (Some((_, next_usn)), Some(info)) => {
+            let diff = info.first_usn as i128 - next_usn as i128;
+            (diff / MIB) as i64
+        }
+        _ => 0,
+    };
+    UsnDiag {
+        saved_id,
+        saved_next,
+        live_first,
+        live_next,
+        live_id,
+        can_resume,
+        age_mb,
+        mem_next: mem_next.map_or(0, |n| n.max(0) as u64),
+    }
+}
+
+/// 落盘水位（带 TTL 缓存）。
+fn saved_usn_watermarks() -> [Option<(u64, i64)>; 2] {
+    saved_usn_watermarks_at(proc_ms())
+}
+
+/// 带缓存时刻注入的实现（单测不必真的等 40 s）。
+fn saved_usn_watermarks_at(now_ms: u64) -> [Option<(u64, i64)>; 2] {
+    let mut guard = USN_SAVED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at_ms, cached)) = *guard {
+        if now_ms.saturating_sub(at_ms) < USN_SAVED_TTL_MS {
+            return cached;
+        }
+    }
+    STATS_USN_SAVED_READS.fetch_add(1, Ordering::Relaxed);
+    let fresh = read_saved_usn_watermarks();
+    *guard = Some((now_ms, fresh));
+    fresh
+}
+
+/// 读 `index-v1.bin` **尾部**的水位段（每项 24 B：`u8 盘符 + 7B pad + u64 journal_id + i64 next_usn`）。
+///
+/// 只读「头 80 B + 尾部 n×24 B」，不 mmap 整份文件：这是一条诊断路径，不该把
+/// 800MB 的页都碰一遍。任何一步不符合预期都返回「没读到」，绝不猜一个水位。
+fn read_saved_usn_watermarks() -> [Option<(u64, i64)>; 2] {
+    let mut out: [Option<(u64, i64)>; 2] = [None, None];
+    let Some(path) = cache_path() else { return out };
+    let Ok(mut file) = std::fs::File::open(&path) else { return out };
+    let Ok(meta) = file.metadata() else { return out };
+    let len = meta.len();
+    // 头：v8 需要 80 B（v5/v7 64 B，v4 56 B；不够就按 v4 之外的情形一律判「读不到」）
+    let mut hdr = [0u8; HDR_V8];
+    let hdr_read = read_at_most(&mut file, &mut hdr);
+    let Some(h) = parse_cache_header(&hdr[..hdr_read]) else { return out };
+    let n = h.usn_count.min(64) as usize;
+    if n == 0 {
+        return out; // v4 或还没种过水位
+    }
+    let tail_bytes = (n * USN_BYTES) as u64;
+    if len < tail_bytes || file.seek(SeekFrom::Start(len - tail_bytes)).is_err() {
+        return out;
+    }
+    let mut tail = [0u8; 64 * USN_BYTES];
+    let got = read_at_most(&mut file, &mut tail[..n * USN_BYTES]);
+    if got != n * USN_BYTES {
+        return out;
+    }
+    for i in 0..n {
+        let off = i * USN_BYTES;
+        let drive = tail[off] as char;
+        for (slot, want) in out.iter_mut().zip(USN_DIAG_DRIVES) {
+            if slot.is_none() && drive.eq_ignore_ascii_case(&want) {
+                let journal_id = u64::from_le_bytes(tail[off + 8..off + 16].try_into().unwrap());
+                let next_usn = i64::from_le_bytes(tail[off + 16..off + 24].try_into().unwrap());
+                *slot = Some((journal_id, next_usn));
+            }
+        }
+    }
+    out
+}
+
+/// 读满 `buf` 或读到 EOF 为止，返回实际读到的字节数（文件比 `buf` 短时不报错）。
+fn read_at_most(file: &mut std::fs::File, buf: &mut [u8]) -> usize {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    filled
 }
 
 /// 索引指标快照。持索引锁只取字段、立即释放；`cache_bytes` / `reader_mode`
 /// 的 IO 都在锁外做（锁内不做任何 IO）。
 pub fn stats() -> IndexStats {
-    let (entries, dirs, built_unix, overlay_entries, ext_index, ext_index_ms, ext_index_postings) =
-        match lock().as_ref() {
+    let (
+        entries,
+        dirs,
+        built_unix,
+        overlay_entries,
+        ext_index,
+        ext_index_ms,
+        ext_index_postings,
+        mem_c,
+        mem_d,
+    ) = match lock().as_ref() {
             Some(ix) => {
                 // T1.2：倒排是惰性构建的，stats 只报告当前状态，不触发构建。
                 let (state, ms, postings) = match ix.ext_index.get() {
@@ -2968,15 +3259,25 @@ pub fn stats() -> IndexStats {
                     state,
                     ms,
                     postings,
+                    // R3：内存水位（`Index.usn`）。与落盘水位分开取——正是这个差值
+                    // 才能回答「内存修好了但没落盘」还是「内存也没修好」。
+                    mem_usn_next(ix, USN_DIAG_DRIVES[0]),
+                    mem_usn_next(ix, USN_DIAG_DRIVES[1]),
                 )
             }
-            None => (0, 0, 0, 0, "none", 0, 0),
+            None => (0, 0, 0, 0, "none", 0, 0, None, None),
         };
     // 阶段 C：归因快照必须在同一个「先 entries 后 reasons」的顺序里取，否则并发下
     // 差集可能瞬时为负、被饱和成 0，把真实缺口藏掉。这里取一次就够（同一份快照内部自洽）。
     let compact_entries_total = COMPACT_ENTRIES_TOTAL.load(Ordering::Relaxed);
     let buckets = dk_reason_buckets();
     let reasons_sum = buckets.iter().fold(0u64, |a, b| a.saturating_add(*b));
+    // R3：USN 水位自诊断。两处读数都走 TTL 缓存（落盘水位读缓存文件的头+尾，
+    // 实时水位开卷查 journal），所以 `stats()` 连调也不会变成 IO 热点，
+    // 详见 `USN_SAVED_TTL_MS` 与 `crate::usn::PROBE_TTL_MS` 的注释。
+    let saved_usn = saved_usn_watermarks();
+    let diag_c = usn_diag(saved_usn[0], crate::usn::journal_info_cached(USN_DIAG_DRIVES[0]), mem_c);
+    let diag_d = usn_diag(saved_usn[1], crate::usn::journal_info_cached(USN_DIAG_DRIVES[1]), mem_d);
     IndexStats {
         entries,
         dirs,
@@ -3089,6 +3390,23 @@ pub fn stats() -> IndexStats {
         refresh_inplace_calls: STATS_REFRESH_INPLACE_CALLS.load(Ordering::Relaxed),
         // R2d：轮外 inplace CPU（同一位置追加；读者进程不刷新 ⇒ 恒 0）。
         refresh_external_cpu_us: STATS_REFRESH_EXTERNAL_CPU_US.load(Ordering::Relaxed),
+        // R3：USN 水位自诊断（14 个盘级字段 + 2 个内存水位字段，全部追加在末尾）。
+        usn_saved_c_journal_id: diag_c.saved_id,
+        usn_saved_c_next_usn: diag_c.saved_next,
+        usn_live_c_first_usn: diag_c.live_first,
+        usn_live_c_next_usn: diag_c.live_next,
+        usn_live_c_journal_id: diag_c.live_id,
+        usn_can_resume_c: diag_c.can_resume,
+        usn_saved_watermark_age_mb: diag_c.age_mb,
+        usn_mem_next_usn_c: diag_c.mem_next,
+        usn_saved_d_journal_id: diag_d.saved_id,
+        usn_saved_d_next_usn: diag_d.saved_next,
+        usn_live_d_first_usn: diag_d.live_first,
+        usn_live_d_next_usn: diag_d.live_next,
+        usn_live_d_journal_id: diag_d.live_id,
+        usn_can_resume_d: diag_d.can_resume,
+        usn_saved_watermark_age_mb_d: diag_d.age_mb,
+        usn_mem_next_usn_d: diag_d.mem_next,
     }
 }
 
@@ -3125,20 +3443,37 @@ pub fn try_load() -> bool {
     let Some(_slot) = BuildSlot::acquire() else {
         return false;
     };
-    // 只读进程（CLI --stats / --search 与 MCP reader）载入时连 delta 覆盖层一起叠上：
-    // 否则 stats 看不到 delta 指标，查询也拿不到增量段的变更。写者载入只取 base
-    // （它自己会按 journal/USN 补变化，混入覆盖层会破坏刷新时的不变量）。
-    let loaded = if reader_mode() { load_cache_with_delta() } else { load_cache() };
+    // 写者与读者载入**同一份内容**：base + 同目录 delta 覆盖层。
+    //
+    // 旧实现写者只取 base，理由写在这里是「它自己会按 journal/USN 补变化，混入覆盖层
+    // 会破坏刷新时的不变量」。那个担心有一半是真的（见 `refresh_in_place_impl`：非 delta
+    // 模式的小表会**直接丢掉**覆盖层），但「只读 base」的代价是：delta 里那几千条变更
+    // 永远补不回来 —— `reset_journal_after_delta()` 每追加一段成功就把 journal 清成
+    // 只剩未进 delta 的 pending，于是重启后写者 = 旧 base + 几个目录，
+    // 对已删文件报存在（假阳性）、对新增文件报不存在（假阴性），直到下一次全盘巡
+    // （实测 132–395 s，还可能被 backlog 推迟到 30 min 以上）。
+    //
+    // 正确的解法是载入后**立刻把覆盖层折进内存 base**（`materialize_overlay`）：内存
+    // 内容从此自洽、覆盖层清空，刷新时的不变量自然成立。只读进程维持原行为。
+    let loaded: Option<(Index, DeltaTrust)> = if reader_mode() {
+        // 只读进程（CLI --stats / --search 与 MCP reader）：连 delta 覆盖层一起叠上，
+        // 否则 stats 看不到 delta 指标、查询也拿不到增量段的变更。
+        load_cache_with_delta().map(|ix| (ix, DeltaTrust::Complete))
+    } else {
+        load_cache_for_writer()
+    };
     let ok = loaded.is_some();
-    let built = loaded.as_ref().map_or(0, |ix| ix.built_unix);
+    let (built, trust) = loaded
+        .as_ref()
+        .map_or((0, DeltaTrust::Complete), |(ix, t)| (ix.built_unix, *t));
     {
         let mut guard = lock();
-        if let Some(index) = loaded {
+        if let Some((index, _)) = loaded {
             *guard = Some(Box::new(index));
         }
     }
     if ok {
-        adopt_cache(built);
+        adopt_cache(built, trust);
     }
     ok
 }
@@ -3147,7 +3482,7 @@ pub fn try_load() -> bool {
 ///
 /// 回放成功 ⇒ 我们相信自己对文件系统的了解是完整的 ⇒ 不用再做全量 stat 巡
 /// （316k 目录约 10-15s，这是新进程首次查询慢的唯一原因）。
-fn adopt_cache(cache_unix: u64) {
+fn adopt_cache(cache_unix: u64, trust: DeltaTrust) {
     if cache_unix == 0 {
         return;
     }
@@ -3157,7 +3492,39 @@ fn adopt_cache(cache_unix: u64) {
         // T1.1h：journal 回放只能给出「哪个目录变过」，没有具体名字 ⇒ 一律整目录重枚举
         // （不能让它和监听给的名字混在同一个目录上，否则会漏掉回放那部分变更）。
         requeue_dirs_full(dirs);
-        clear_need_full_scan(Ordering::Relaxed);
+        // 兜底：journal 头匹配**不等于**索引完整。delta 有内容但没能完整载入时
+        // （`DeltaTrust::Incomplete`），内存里只有 base ⇒ 必须保持 NEED_FULL_SCAN，
+        // 让下一次全盘巡补齐；否则就退回到本函数原来那个缺陷。
+        if trust.may_clear_full_scan() {
+            clear_need_full_scan(Ordering::Relaxed);
+        }
+    }
+}
+
+/// 写者启动载入的「可信度」结论，唯一用途：能不能清掉 `NEED_FULL_SCAN`。
+///
+/// # 不变量（写者内存内容）
+///
+/// 写者内存里的内容 = base + **已载入的** delta。只有两种合法状态：
+/// 1. delta 完整载入（已折进内存 base，可与 journal 回放给出的整目录重枚举叠加）
+///    ⇒ 可以认为「变更已全部知道」，清 `NEED_FULL_SCAN`；
+/// 2. delta 有内容但没能完整载入（身份失配 / 结构损坏 / 文件变短 / 段 seq 不连续 /
+///    路径池折不下）⇒ **必须**保持 `NEED_FULL_SCAN=true`，靠全盘巡补齐。
+///
+/// **绝不允许**第三种状态：「delta 里有变更、却没载入、又认为新鲜」。那正是重启后
+/// 长期假阳性/假阴性的根因（journal 头匹配就清标志，完全不看 delta）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeltaTrust {
+    /// delta 不存在/为空/只有半截首段头，或全部段完整载入并已折进内存 base。
+    Complete,
+    /// delta 有内容但没能完整载入：内存内容只是 base，不完整。
+    Incomplete,
+}
+
+impl DeltaTrust {
+    /// 是否允许据此清掉 `NEED_FULL_SCAN`（即「我们认为变更已全部知道」）。
+    fn may_clear_full_scan(self) -> bool {
+        matches!(self, DeltaTrust::Complete)
     }
 }
 
@@ -3340,9 +3707,55 @@ fn clear_delta_attachment(ix: &mut Index) {
 /// 读读者视角：base（mmap）+ 同目录 delta 覆盖层。
 fn load_cache_with_delta() -> Option<Index> {
     let path = cache_path()?;
-    let mut ix = load_cache_from(&path)?;
-    attach_delta_overlay(&mut ix, &path);
+    load_cache_with_delta_from(&path)
+}
+
+/// [`load_cache_with_delta`] 的本体：路径显式传入（单测用临时目录，绝不动真实缓存）。
+fn load_cache_with_delta_from(path: &Path) -> Option<Index> {
+    let mut ix = load_cache_from(path)?;
+    attach_delta_overlay(&mut ix, path);
     Some(ix)
+}
+
+/// 写者启动载入：base + 覆盖层，并**立刻**把覆盖层折进内存 base。
+///
+/// 为什么必须折、不能只把覆盖层挂着（这是旧注释「混入覆盖层会破坏刷新时的不变量」
+/// 的正确解法，正面处理而不是回避）：
+/// 1. `refresh_in_place_impl` 在**非 delta 模式的小表**上会直接
+///    `index.overlay = DeltaOverlay::default()` 并置 `NEED_FULL_SCAN` —— 只挂覆盖层的话，
+///    第一轮刷新就把 delta 里的变更丢掉了，等于没修；
+/// 2. 即便大表走 delta 模式、刷新本身是覆盖层感知的，仍有若干只读 base 表的口径
+///    （`items()` 计数、整份发布前的状态判定）会把覆盖层当成不存在。
+///
+/// 折进去之后：内存 = base+delta（自洽的完整真相），覆盖层清空；之后本进程自己的增量
+/// 照旧进覆盖层、照旧 append 到 delta，行为与原来一致。`delta_*` 记账字段保留本次载入的
+/// 结果（那些字节确实已经反映到内存里了），`delta_applied_bytes` 仍可用于将来的增量挂载。
+fn load_cache_for_writer() -> Option<(Index, DeltaTrust)> {
+    let path = cache_path()?;
+    load_cache_for_writer_from(&path)
+}
+
+/// [`load_cache_for_writer`] 的本体：路径显式传入（单测用临时目录，绝不动真实缓存）。
+fn load_cache_for_writer_from(path: &Path) -> Option<(Index, DeltaTrust)> {
+    let mut ix = load_cache_from(path)?;
+    attach_delta_overlay(&mut ix, path);
+    // `attach_delta_overlay` 自己会安全退化：不可用时覆盖层为空、状态标 Stale/Degraded。
+    // 退化**不丢 base 结果**，但内存内容就不再完整 —— 那是 `Incomplete`。
+    let trust = match ix.delta_state {
+        // Absent = 没 delta / 空文件 / 只有半截首段头：没有可丢的内容。
+        DeltaState::Absent | DeltaState::Loaded => DeltaTrust::Complete,
+        // 换代失配 / 结构损坏：覆盖层不可信，内存里只有 base。
+        DeltaState::Stale | DeltaState::Degraded => DeltaTrust::Incomplete,
+    };
+    if trust == DeltaTrust::Complete && !ix.overlay.is_empty() && !materialize_overlay(&mut ix) {
+        // 路径池溢出等不可恢复情形：materialize 已把覆盖层原样放回 ⇒ 内存不是完整真相。
+        return Some((ix, DeltaTrust::Incomplete));
+    }
+    debug_assert!(
+        trust != DeltaTrust::Complete || ix.overlay.is_empty(),
+        "写者载入后覆盖层必须已折进 base，否则写者视图会再次与读者分歧"
+    );
+    Some((ix, trust))
 }
 
 /// 读者刷新：base/delta 都没变就什么都不做；base 变了重新映射（约 30ms，零拷贝）；
@@ -3895,7 +4308,8 @@ fn spawn_build(slot: BuildSlot) {
             }
             // 锁外发布；失败也不洗白代数，周期维护会重试
             let _ = publish_cache();
-            adopt_cache(built_unix);
+            // 刚整盘建完的索引就是当前文件系统的完整真相 ⇒ Complete（无需全盘巡兜底）。
+            adopt_cache(built_unix, DeltaTrust::Complete);
         }
     });
 }
@@ -3939,7 +4353,8 @@ pub fn build_sync() -> bool {
             bump_content_gen();
         }
         let _ = publish_cache();
-        adopt_cache(built);
+        // 刚整盘建完 ⇒ 完整真相（同 spawn_build）。
+        adopt_cache(built, DeltaTrust::Complete);
     }
     ok
 }
@@ -3982,7 +4397,8 @@ pub fn build_and_match(
                 bump_content_gen();
             }
             let _ = publish_cache();
-            adopt_cache(built);
+            // 刚整盘建完 ⇒ 完整真相（同 spawn_build）。
+            adopt_cache(built, DeltaTrust::Complete);
             Some((hits, entries, complete))
         }
         None => None,
@@ -10280,10 +10696,6 @@ fn write_exclusion_stamp_to(cache: &Path, fingerprint: &str) {
     }
 }
 
-fn load_cache() -> Option<Index> {
-    load_cache_from(&cache_path()?)
-}
-
 fn load_cache_from(path: &Path) -> Option<Index> {
     load_cache_from_mode(path).map(|(ix, _)| ix)
 }
@@ -13308,12 +13720,15 @@ mod tests {
 
     /// 实机探针（默认忽略）：量一下载入 790MB 缓存到底花在哪。
     /// 运行：cargo test --release live_cache_load_timing -- --ignored --nocapture
+    ///
+    /// 注意：这里量的是**只读 base** 的载入成本（原来的 `load_cache()` 已被删除 ——
+    /// 写者也必须走 `load_cache_for_writer()`，别再引入只载 base 的入口）。
     #[test]
     #[ignore]
     fn live_cache_load_timing() {
         for i in 0..3 {
             let t = std::time::Instant::now();
-            let ix = load_cache();
+            let ix = cache_path().and_then(|p| load_cache_from(&p));
             println!(
                 "load {i}: {:?} entries={:?}",
                 t.elapsed(),
@@ -16601,6 +17016,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // ---- 写者启动载入 delta（wload）----
+
+    /// 条目是否在**base 表**里（不看覆盖层）。写者「内存 base 折进 delta」后，
+    /// 这一条必须与有效视图一致。
+    fn t11w_base_has(ix: &Index, path: &str) -> bool {
+        item_index_of(ix.blob(), ix.items(), path).is_some()
+    }
+
+    /// 有效视图（base + 覆盖层）里该路径是否可见 —— 与查询侧口径一致。
+    fn t11w_visible(ix: &Index, path: &str) -> bool {
+        if ix.overlay.removed.contains(path) {
+            return false;
+        }
+        if ix.overlay.find(path).is_some() {
+            return true;
+        }
+        t11w_base_has(ix, path)
+    }
+
+    /// 有效视图的完整路径集（排序后）：写者与读者必须逐一相等。
+    fn t11w_effective_paths(ix: &Index) -> Vec<String> {
+        let mut out: Vec<String> =
+            ix.items().iter().map(|it| path_of(ix.blob(), it).to_string()).collect();
+        out.retain(|p| !ix.overlay.removed.contains(p.as_str()));
+        for (p, _, _, _) in &ix.overlay.added {
+            if !out.iter().any(|q| q == p) {
+                out.push(p.clone());
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// A：同一进程内连续 N 次 delta 追加、每次只增量 attach，覆盖层必须与
     /// 「一次全量解析」完全等价（added/removed 集合一致、应用的字节数=文件长度）。
     #[test]
@@ -16731,6 +17179,217 @@ mod tests {
         assert_eq!(reader.delta_applied_bytes, first_len + second.len() as u64);
         assert!(reader.overlay.find("D:/t11c/two.txt").is_some());
         t11c_cleanup(&dir);
+    }
+
+    /// **写者/读者视图必须一致**（这条缺陷的验收用例）。
+    ///
+    /// 同一份缓存上：delta 追加了「新增 `new.txt` + 删除 `one.txt`」，base 还没整份重写。
+    /// 修复前写者只载 base ⇒ 看到 `one.txt`（假阳性）、看不到 `new.txt`（假阴性），
+    /// 与读者相反（RED 阶段的原始输出记录在交接说明里）。
+    /// 修复后写者载入 delta 并把它折进内存 base ⇒ 与读者逐条相等。
+    #[test]
+    fn writer_load_applies_delta() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = t11c_publish_base("wload-delta");
+        let gone = "C:/a/one.txt"; // base 里存在；delta 里被删除
+        let born = "C:/a/new.txt"; // base 里不存在；delta 里新增
+        assert_eq!(
+            append_delta_to(&path, &[DeltaOp::set(born, 9, 9, false), DeltaOp::del(gone)]),
+            DeltaAppend::Ok
+        );
+
+        // 读者路径（与生产 `load_cache_with_delta()` 完全同一份实现）。
+        let reader = load_cache_with_delta_from(&path).expect("读者载入 base 失败");
+        assert!(!t11w_visible(&reader, gone), "读者：delta 里的删除必须生效");
+        assert!(t11w_visible(&reader, born), "读者：delta 里的新增必须可见");
+
+        // 写者路径（生产 `try_load` 的非只读分支）。
+        let (writer, trust) = load_cache_for_writer_from(&path).expect("写者载入 base 失败");
+        assert_eq!(trust, DeltaTrust::Complete, "delta 完整载入时必须判 Complete");
+        assert!(trust.may_clear_full_scan(), "完整载入才允许清 NEED_FULL_SCAN");
+
+        // 1) 缺陷本身：写者的答案必须与读者一致（不再假阳性/假阴性）。
+        assert!(
+            t11w_base_has(&writer, born),
+            "写者：delta 里的新增必须进 base 表（假阴性已修）"
+        );
+        assert!(
+            !t11w_base_has(&writer, gone),
+            "写者：delta 里的删除必须从 base 表消失（假阳性已修）"
+        );
+        assert!(!t11w_visible(&writer, gone));
+        assert!(t11w_visible(&writer, born));
+
+        // 2) 覆盖层已折进内存 base（这正是旧注释担心的「刷新时不变量」）。
+        assert!(
+            writer.overlay.is_empty(),
+            "写者载入后覆盖层必须清空（否则小表刷新会把它丢掉）"
+        );
+
+        // 3) 条目计数与读者有效视图一致（base 3 条 − 1 删 + 1 增）。
+        let reader_effective = t11w_effective_paths(&reader);
+        assert_eq!(
+            t11w_effective_paths(&writer),
+            reader_effective,
+            "写者与读者的有效路径集必须逐条相等"
+        );
+        assert_eq!(
+            writer.items().len(),
+            reader_effective.len(),
+            "写者 base 表条数必须等于读者有效视图条数"
+        );
+        t11c_cleanup(&dir);
+    }
+
+    /// 兜底：delta 有内容但**没能完整载入**时，写者必须判 `Incomplete`
+    /// ⇒ 不许清 `NEED_FULL_SCAN`（否则又退回「有变更但没载入却认为新鲜」这个缺陷），
+    /// 且内存内容只能是 base —— 绝不能只叠一半覆盖层。
+    #[test]
+    fn writer_load_marks_incomplete_when_delta_unusable() {
+        let _g = PUBLISH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // (a) 结构损坏（段头魔数错 ⇒ scan 失败 ⇒ Degraded）
+        let (dir, path) = t11c_publish_base("wload-corrupt");
+        let dpath = delta_path_for(&path);
+        std::fs::write(&dpath, b"NOT-A-DELTA-FILE-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").unwrap();
+        let (ix, trust) = load_cache_for_writer_from(&path).expect("载入 base 失败");
+        assert_eq!(trust, DeltaTrust::Incomplete, "损坏的 delta 必须判 Incomplete");
+        assert!(
+            !trust.may_clear_full_scan(),
+            "Incomplete 绝不允许清 NEED_FULL_SCAN（兜底的核心）"
+        );
+        assert_eq!(ix.delta_state, DeltaState::Degraded);
+        assert!(ix.overlay.is_empty(), "损坏时必须严格按 base 作答");
+        assert!(t11w_visible(&ix, "C:/a/one.txt"), "退化不得丢 base 内容");
+        t11c_cleanup(&dir);
+
+        // (b) 换代失配：段本身完整，但 base 身份不是当前这份 ⇒ Stale ⇒ Incomplete
+        let (dir2, path2) = t11c_publish_base("wload-stale");
+        let dpath2 = delta_path_for(&path2);
+        let (built, tag) = read_base_identity(&path2).expect("base 头可读");
+        let stale = encode_delta_segment(
+            1,
+            built + 1,
+            tag,
+            &[DeltaOp::set("C:/a/new.txt", 9, 9, false)],
+        );
+        std::fs::write(&dpath2, &stale).unwrap();
+        let (ix2, trust2) = load_cache_for_writer_from(&path2).expect("载入 base 失败");
+        assert_eq!(trust2, DeltaTrust::Incomplete, "换代失配必须判 Incomplete");
+        assert!(!trust2.may_clear_full_scan());
+        assert_eq!(ix2.delta_state, DeltaState::Stale);
+        assert!(!t11w_visible(&ix2, "C:/a/new.txt"), "失配的 delta 不得应用");
+        t11c_cleanup(&dir2);
+    }
+
+    /// 成本探针（默认忽略，只为取一次数）：写者启动「载入 delta + 折进 base」在
+    /// **生产规模**下的代价。全部用内存合成，不动磁盘、不碰真实缓存。
+    ///
+    /// 运行：cargo test --release --lib live_writer_load_cost -- --ignored --nocapture
+    ///
+    /// 两段分别测，因为它们的量纲不同：
+    /// 1. `materialize_overlay`：O(条目数) 重建条目表/目录表（生产 355 万条 + 3548 条覆盖层）；
+    /// 2. `load_delta_overlay`：整份解析 delta 文件（按 32 MB / 8192 段的**上限**造）。
+    /// 不在这里测的是 `ensure_owned()` 的 memcpy（blob ~470 MB + items ~110 MB），
+    /// 它只是把「第一次 compaction 才付的拷贝」提前到启动 —— 见交接说明里的估算。
+    #[test]
+    #[ignore]
+    fn live_writer_load_cost() {
+        const N: usize = 3_550_000;
+        const OPS: usize = 3_548;
+        let mut blob = String::with_capacity(N * 34);
+        let mut items = Vec::with_capacity(N);
+        for i in 0..N {
+            let path = format!("C:/bench/d{:04}/file{:07}.txt", i % 1000, i);
+            let path_off = blob.len() as u32;
+            let rel = path.rfind('/').map_or(0, |j| j + 1) as u32;
+            blob.push_str(&path);
+            items.push(Item {
+                path_off,
+                path_len: path.len() as u32,
+                name_off: path_off + rel,
+                name_len: path.len() as u32 - rel,
+                size: 1,
+                mtime: 1,
+            });
+        }
+        let mut index = Index {
+            payload: Index::new_owned(blob, items, String::new(), Vec::new()),
+            usn: Vec::new(),
+            built_unix: now_unix(),
+            complete: true,
+            incomplete_dirs: false,
+            overlay: DeltaOverlay::default(),
+            delta_applied_bytes: 0,
+            delta_guard: 0,
+            delta_segments: 0,
+            delta_state: DeltaState::Absent,
+            delta_mtime_nanos: 0,
+            delta_last_seq: 0,
+            fresh_unix: 0,
+            ext_index: OnceLock::new(),
+        };
+        let mut ops: Vec<DeltaOp> = Vec::with_capacity(OPS + 48);
+        for i in 0..OPS {
+            ops.push(DeltaOp::set(&format!("C:/bench/new/n{i:07}.tmp"), 1, 1, false));
+        }
+        for i in 0..48 {
+            ops.push(DeltaOp::del(&format!("C:/bench/d0000/file{i:07}.txt")));
+        }
+        index.overlay = DeltaOverlay::from_ops(&ops);
+        let t = Instant::now();
+        assert!(materialize_overlay(&mut index), "materialize 失败");
+        println!(
+            "materialize_overlay: {:?}（{N} 条 base + {} 条覆盖层；结果 {} 条）",
+            t.elapsed(),
+            OPS + 48,
+            index.items().len()
+        );
+        drop(index); // 先放掉 355 万条，免得和下面的 32 MB delta 抢内存
+
+        // ---- 2) 整份解析 32 MB / 8192 段（上限）----
+        let (dir, base) = t11c_publish_base("wload-cost");
+        let (bu, tag) = read_base_identity(&base).expect("base 头可读");
+        let dpath = delta_path_for(&base);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&dpath).unwrap();
+            let mut seq = 0u64;
+            let mut written = 0usize;
+            while seq < 8192 && written < 32 * 1024 * 1024 {
+                let ops: Vec<DeltaOp> = (0..48)
+                    .map(|i| DeltaOp::set(&format!("C:/bench/delta/seg{seq}/f{i}.txt"), 1, 1, false))
+                    .collect();
+                let buf = encode_delta_segment(seq + 1, bu, tag, &ops);
+                written += buf.len();
+                f.write_all(&buf).unwrap();
+                seq += 1;
+            }
+            f.flush().unwrap();
+        }
+        let dlen = std::fs::metadata(&dpath).unwrap().len();
+        let t2 = Instant::now();
+        let load = load_delta_overlay(&dpath, bu, tag);
+        println!(
+            "load_delta_overlay: {:?}（{} B / {} 段 / {} 条 op / state={:?}）",
+            t2.elapsed(),
+            dlen,
+            load.segments,
+            load.overlay.entries(),
+            load.state
+        );
+        assert_eq!(load.state, DeltaState::Loaded);
+        t11c_cleanup(&dir);
+
+        // ---- 3) ensure_owned 的量级参照：mapped 索引折覆盖层前要把 blob+items 拷成自有 ----
+        // （生产 blob ~470 MB + items ~110 MB ≈ 580 MB；这里测一半再×2，避免和并发编译抢内存）
+        let big = vec![7u8; 290 * 1024 * 1024];
+        let t3 = Instant::now();
+        let copy = big.clone();
+        std::hint::black_box(&copy); // 防止 release 把这次拷贝整体优化掉
+        let half = t3.elapsed();
+        println!("290 MB memcpy: {half:?} ⇒ 580 MB 约 {:?}（ensure_owned 的量级参照）", half * 2);
+        drop((big, copy));
     }
 
     /// C：脏目录超过硬上限时，journal 回放必须返回「未回放」标记而不是 None；
@@ -22293,5 +22952,232 @@ mod tests {
             assert!(dk_retry_enabled());
         }
         assert!(dk_retry_enabled(), "守卫释放后必须回到默认");
+    }
+
+    // ---------- R3：USN 水位自诊断 ----------
+
+    /// 这两个用例共用：`stats()` 与 `saved_usn_watermarks_at()` 摸的是同一份进程级缓存，
+    /// 让它们互相串行，断言才不会被并行测试的注入时刻搅乱。
+    static USN_DIAG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 线上真机的一组数（2026-12-15，PID 49392，生产机实测）：
+    /// 持久化水位 `C: next_usn=0xafc14c410`，而卷日志当前
+    /// `First Usn=0x0b12800000` / `Next Usn=0x0b14953110` / `Journal ID=0x01dcbcd39692c909`。
+    ///
+    /// 这组数就是「持久化水位被日志回收甩在身后」的现场，本字段要能自动把结论算出来。
+    /// **注意落差**：`(0x0b12800000 − 0x0afc14c410) = 376,126,448 B = 358 MiB`（358.68，
+    /// 整除截断为 358）。任务描述里写的是「约 268 MB、允许 ±1」，与这组数自身算出来的
+    /// 结果不符（268 MiB 需要 first−saved ≈ 281 MB）；这里钉的是**同一组数的算术真值**，
+    /// 不为了让某个数字好看去改公式。结论部分（`can_resume=false`、age>0）不受影响。
+    #[test]
+    fn usn_diag_real_c_numbers_show_stale_watermark() {
+        const ID: u64 = 0x01dc_bcd3_9692_c909;
+        const SAVED_NEXT: i64 = 0x0afc14c410;
+        const FIRST: i64 = 0x0b12800000;
+        const NEXT: i64 = 0x0b14953110;
+        let live = crate::usn::JournalInfo {
+            journal_id: ID,
+            first_usn: FIRST,
+            next_usn: NEXT,
+            lowest_valid: 0,
+        };
+        // 内存水位已经追到日志尾（`Index.usn` 在内存里是更新的），落盘水位还停在旧值。
+        let d = usn_diag(Some((ID, SAVED_NEXT)), Some(live), Some(NEXT));
+        assert!(!d.can_resume, "saved < first_usn ⇒ 增量不可用（这就是要暴露的结论）");
+        assert_eq!(d.age_mb, 358, "落差 = 376,126,448 B / 1 MiB = 358（截断）");
+        assert!(d.age_mb > 0, "落后必须是正数");
+        assert_eq!(d.saved_id.to_string(), "0x01dcbcd39692c909");
+        assert_eq!(d.live_id.to_string(), "0x01dcbcd39692c909", "两侧 journal_id 一致");
+        assert_eq!(d.saved_next, 0x0afc14c410);
+        assert_eq!(d.live_first, 0x0b12800000);
+        assert_eq!(d.live_next, 0x0b14953110);
+        assert_eq!(d.mem_next, 0x0b14953110, "内存水位已到日志尾 ⇒ 与 saved 不等");
+
+        // 反证：把落盘水位换成内存里那个值，同一份日志立刻变成「可续接」且不落后。
+        let d2 = usn_diag(Some((ID, NEXT)), Some(live), Some(NEXT));
+        assert!(d2.can_resume, "起点在 [first, next] 内 ⇒ 可续接");
+        assert_eq!(
+            d2.age_mb, -33,
+            "saved=next ⇒ first − saved = −34,943,248 B ⇒ −33 MiB（负 = 水位已在窗口内，正常向）"
+        );
+        assert!(d2.age_mb <= 0, "brief 的口径：窗口内 ⇒ age ≤ 0");
+    }
+
+    /// 水位落在窗口内 ⇒ 可续接；超前于 `FirstUsn`（`saved > first`）⇒ age 为负（异常）。
+    #[test]
+    fn usn_diag_accepts_watermark_inside_window_and_flags_future_watermark() {
+        let live = crate::usn::JournalInfo {
+            journal_id: 7,
+            first_usn: 1_000,
+            next_usn: 2_000,
+            lowest_valid: 0,
+        };
+        let inside = usn_diag(Some((7, 1_500)), Some(live), None);
+        assert!(inside.can_resume);
+        assert_eq!(inside.age_mb, 0, "1 MiB 内的落差整除成 0");
+        assert_eq!(inside.mem_next, 0, "没有内存水位时填 0");
+
+        let ahead = usn_diag(Some((7, 1_000 + 8 * 1024 * 1024)), Some(live), None);
+        assert!(!ahead.can_resume, "起点在未来 ⇒ 不可续接");
+        assert_eq!(ahead.age_mb, -8, "saved 跑到 NextUsn 之后 ⇒ 必须给负数，不能回绕成天文数字；判定仍为 false");
+    }
+
+    /// journal_id 不一致（日志被重建）⇒ 即使起点落在窗口内也不可续接。
+    #[test]
+    fn usn_diag_rejects_recreated_journal() {
+        let live = crate::usn::JournalInfo {
+            journal_id: 0x1111,
+            first_usn: 1_000,
+            next_usn: 2_000,
+            lowest_valid: 0,
+        };
+        let d = usn_diag(Some((0x2222, 1_500)), Some(live), None);
+        assert!(!d.can_resume, "journal_id 不同 ⇒ 旧水位无意义");
+        assert_eq!(d.saved_id.to_string(), "0x0000000000002222");
+        assert_eq!(d.live_id.to_string(), "0x0000000000001111");
+    }
+
+    /// 缺读数一律保守：不可续接、落差 0（不可比）、id 渲染成 `"0"`。
+    #[test]
+    fn usn_diag_missing_readings_are_conservative() {
+        let live = crate::usn::JournalInfo { journal_id: 9, first_usn: 0, next_usn: 10, lowest_valid: 0 };
+        let no_saved = usn_diag(None, Some(live), Some(5));
+        assert!(!no_saved.can_resume, "没有落盘水位 ⇒ 不能说可用");
+        assert_eq!(no_saved.age_mb, 0, "缺一侧就不可比，给 0 而不是一个巨大的假落差");
+        assert_eq!(no_saved.saved_id.to_string(), "0");
+        assert_eq!(no_saved.saved_next, 0);
+        assert_eq!(no_saved.mem_next, 5);
+
+        let no_live = usn_diag(Some((9, 5)), None, Some(5));
+        assert!(!no_live.can_resume, "读不到卷日志 ⇒ 不能说可用");
+        assert_eq!(no_live.live_id.to_string(), "0");
+        assert_eq!(no_live.live_first, 0);
+        assert_eq!(no_live.live_next, 0);
+
+        let neither = usn_diag(None, None, None);
+        assert!(!neither.can_resume);
+        assert_eq!(neither.age_mb, 0);
+        assert_eq!(neither.mem_next, 0);
+    }
+
+    /// 字段必须在四处齐全：结构体 / `to_json` / `to_lines` / `stats()`，且追加在末尾。
+    #[test]
+    fn stats_exposes_usn_watermark_fields() {
+        let st = stats();
+        let json = st.to_json();
+        let v: serde_json::Value = serde_json::from_str(&json)
+            .unwrap_or_else(|e| panic!("stats JSON 必须合法：{e}: {json}"));
+        assert!(json.ends_with('}'));
+        for key in [
+            "usn_saved_c_journal_id",
+            "usn_saved_c_next_usn",
+            "usn_live_c_first_usn",
+            "usn_live_c_next_usn",
+            "usn_live_c_journal_id",
+            "usn_can_resume_c",
+            "usn_saved_watermark_age_mb",
+            "usn_mem_next_usn_c",
+            "usn_saved_d_journal_id",
+            "usn_saved_d_next_usn",
+            "usn_live_d_first_usn",
+            "usn_live_d_next_usn",
+            "usn_live_d_journal_id",
+            "usn_can_resume_d",
+            "usn_saved_watermark_age_mb_d",
+            "usn_mem_next_usn_d",
+        ] {
+            assert!(v.get(key).is_some(), "JSON 必须暴露 {key}：{json}");
+        }
+        assert!(v["usn_saved_c_journal_id"].is_string(), "journal_id 必须是十六进制字符串");
+        assert!(v["usn_live_c_journal_id"].is_string());
+        assert!(v["usn_can_resume_c"].is_boolean(), "can_resume 必须是布尔值");
+        assert!(v["usn_can_resume_d"].is_boolean());
+        for key in ["usn_saved_c_next_usn", "usn_live_c_first_usn", "usn_live_c_next_usn", "usn_mem_next_usn_c"] {
+            assert!(v[key].is_u64(), "{key} 必须是无符号整数：{}", v[key]);
+        }
+        for key in ["usn_saved_watermark_age_mb", "usn_saved_watermark_age_mb_d"] {
+            assert!(v[key].as_i64().is_some(), "{key} 必须是带符号整数：{}", v[key]);
+        }
+        assert_eq!(v["usn_can_resume_c"].as_bool(), Some(st.usn_can_resume_c), "结构体与 JSON 必须同源");
+        assert_eq!(v["usn_saved_watermark_age_mb"].as_i64(), Some(st.usn_saved_watermark_age_mb));
+
+        let lines = st.to_lines();
+        let pos = |key: &str| {
+            lines
+                .find(&format!("\n{key}: "))
+                .unwrap_or_else(|| panic!("逐行输出必须带 {key}：{lines}"))
+        };
+        // 追加在末尾：既有最后一组字段（refresh_external_cpu_us）之前，新增字段内部次序稳定。
+        assert!(pos("refresh_external_cpu_us") < pos("usn_saved_c_journal_id"));
+        assert!(pos("usn_saved_c_journal_id") < pos("usn_live_c_journal_id"));
+        assert!(pos("usn_live_c_journal_id") < pos("usn_saved_watermark_age_mb"));
+        assert!(pos("usn_saved_watermark_age_mb") < pos("usn_mem_next_usn_c"));
+        assert!(pos("usn_mem_next_usn_c") < pos("usn_saved_d_journal_id"));
+        assert!(pos("usn_can_resume_d") < pos("usn_saved_watermark_age_mb_d"));
+        assert!(pos("usn_saved_watermark_age_mb_d") < pos("usn_mem_next_usn_d"));
+    }
+
+    /// 硬性性能要求：`stats()` 连调 1000 次，**不许**开 1000 次卷 / 读 1000 次缓存文件。
+    ///
+    /// 断言的量是增量：两条盘各最多 1 次开卷（TTL 窗口内），落盘水位最多读 1 次文件。
+    #[test]
+    fn stats_usn_watermark_probes_are_cached_not_per_call() {
+        let _g = USN_DIAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let misses0: Vec<u64> =
+            USN_DIAG_DRIVES.iter().map(|d| crate::usn::probe_counters_for(*d).1).collect();
+        let reads0 = STATS_USN_SAVED_READS.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        for _ in 0..1000 {
+            let _ = stats();
+        }
+        let elapsed = t0.elapsed();
+        let misses1: Vec<u64> =
+            USN_DIAG_DRIVES.iter().map(|d| crate::usn::probe_counters_for(*d).1).collect();
+        let reads1 = STATS_USN_SAVED_READS.load(Ordering::Relaxed);
+        println!(
+            "1000 次 stats(): 合计 {:?}（{:.4} ms/次），C/D 开卷 {}/{}，读缓存文件 {} 次",
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / 1000.0,
+            misses1[0] - misses0[0],
+            misses1[1] - misses0[1],
+            reads1 - reads0
+        );
+        for (i, d) in USN_DIAG_DRIVES.iter().enumerate() {
+            assert!(
+                misses1[i] - misses0[i] <= 1,
+                "{d}: 1000 次 stats() 只允许开卷 ≤1 次，实际 {} 次",
+                misses1[i] - misses0[i]
+            );
+        }
+        assert!(
+            reads1 - reads0 <= 1,
+            "1000 次 stats() 只允许读 ≤1 次缓存文件，实际 {} 次",
+            reads1 - reads0
+        );
+    }
+
+    /// 落盘水位的 TTL 缓存：同一时刻连调只读一次文件，过期后必须重读。
+    #[test]
+    fn saved_usn_watermark_cache_honours_ttl() {
+        let _g = USN_DIAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = 10_000_000_000u64; // 远大于进程毫秒数：保证首调一定未命中
+        let before = STATS_USN_SAVED_READS.load(Ordering::Relaxed);
+        let a = saved_usn_watermarks_at(now);
+        let mid = STATS_USN_SAVED_READS.load(Ordering::Relaxed);
+        assert_eq!(mid - before, 1, "首调必须真的读一次文件");
+        for _ in 0..64 {
+            assert_eq!(saved_usn_watermarks_at(now), a, "缓存窗口内必须返回同一份读数");
+        }
+        assert_eq!(
+            STATS_USN_SAVED_READS.load(Ordering::Relaxed),
+            mid,
+            "TTL 窗口内的重复调用不得再读文件"
+        );
+        let _ = saved_usn_watermarks_at(now + USN_SAVED_TTL_MS);
+        assert_eq!(
+            STATS_USN_SAVED_READS.load(Ordering::Relaxed),
+            mid + 1,
+            "TTL 到期必须重读（否则水位会永久冻结在启动那一刻）"
+        );
     }
 }
